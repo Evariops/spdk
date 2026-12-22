@@ -22,17 +22,19 @@ lib/nvme/nvme_ctrlr.c       lib/nvme/nvme_ctrlr.c
 lib/nvme/nvme_ns.c          lib/nvme/nvme_ns.c
 lib/nvme/nvme_local.c       lib/nvme/nvme_local.c
 lib/nvme/nvme_tcp.c         lib/nvme/nvme_tcp.c
+lib/nvmf/ctrlr.c            lib/nvmf/ctrlr.c
 lib/nvmf/local.c            lib/nvmf/local.c
+lib/nvmf/nvmf.c             lib/nvmf/nvmf.c lib/nvmf/subsystem.c
 lib/nvmf/subsystem.c        lib/nvmf/subsystem.c
 lib/nvmf/nvmf_rpc.c         -
-lib/nvmf/nvmf_pause_rpc.c   -
+lib/nvmf/nvmf_pause_rpc.c   lib/nvmf/nvmf_pause_rpc.c lib/nvmf/subsystem.c
 lib/rpc/                    lib/rpc/rpc.c
 lib/thread/iobuf.c          lib/thread/iobuf.c
-lib/ublk/                   -
+lib/ublk/                   lib/ublk/ublk.c
 lib/util/bit_array.c        lib/util/bit_array.c
 module/blob/bdev/           lib/blob/blob_bdev.c
-module/bdev/lvol/           lib/bdev/vbdev_lvol.c
+module/bdev/lvol/           lib/bdev/vbdev_lvol.c lib/bdev/vbdev_lvol_tier.c lib/bdev/vbdev_lvol_quiesce.c
 module/bdev/nvme/           lib/bdev/nvme/bdev_nvme.c
-module/bdev/raid/           lib/bdev/raid/bdev_raid.c lib/bdev/raid/bdev_raid_sb.c lib/bdev/raid/raid0.c lib/bdev/raid/raid1.c lib/bdev/raid/raid5f.c lib/bdev/raid/concat.c
-module/bdev/uring/          -
+module/bdev/raid/           lib/bdev/raid/bdev_raid.c lib/bdev/raid/bdev_raid_sb.c lib/bdev/raid/bdev_raid_envelopes.c lib/bdev/raid/bdev_raid_repair.c lib/bdev/raid/raid0.c lib/bdev/raid/raid1.c lib/bdev/raid/raid5f.c lib/bdev/raid/concat.c
+module/bdev/uring/          lib/bdev/bdev_uring.c
 app/spdk_dd/                -

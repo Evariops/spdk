@@ -2,11 +2,7 @@
 vendor/spdk/
 
 # Test binaries & debug symbols
-module/bdev/cbt/test_cbt_bitmap
-module/bdev/cbt/test_cbt_props
-module/bdev/cbt/test_cbt_resilience
-module/bdev/cbt/test_cbt_postfix
-module/bdev/cbt/*.dSYM/
+module/bdev/*/ut/vbdev_*_ut
 module/bdev/tier/test/test_tier_sb
 module/bdev/tier/test/test_tier_units
 module/bdev/tier/test/*.dSYM/
