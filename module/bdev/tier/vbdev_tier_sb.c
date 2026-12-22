@@ -21,6 +21,7 @@ void
 tier_sb_serialize(struct vbdev_tier *t, struct tier_band *self, uint64_t seq,
 		  uint64_t created_epoch_sec, struct tier_superblock *sb)
 {
+	uint32_t md_down = __atomic_load_n(&t->md_down, __ATOMIC_ACQUIRE);
 	struct tier_band *b;
 	uint32_t i = 0;
 
@@ -46,6 +47,10 @@ tier_sb_serialize(struct vbdev_tier *t, struct tier_band *self, uint64_t seq,
 		sb->bands[i].band_id = b->band_id;
 		sb->bands[i].tier = b->tier;
 		sb->bands[i].state = tier_band_state(b);
+		if (b->band_id == t->md_mirror_a || b->band_id == t->md_mirror_b) {
+			sb->bands[i].state = b->band_id == md_down ? TIER_BAND_DEGRADED :
+					     TIER_BAND_ACTIVE;
+		}
 		sb->bands[i].lba_start = b->lba_start;
 		sb->bands[i].num_blocks = b->num_blocks;
 		snprintf(sb->bands[i].wwn, sizeof(sb->bands[i].wwn), "%s", b->wwn);
@@ -113,15 +118,21 @@ tier_sb_select(const void *reserve_buf, size_t reserve_len)
  * queue their callback on t->sb_pending_cbs and coalesce into ONE follow-up
  * fan-out of the latest in-memory state. The generation is RESERVED (t->seq++)
  * at fan-out start, so a partially-failed fan-out can never share a seq with a
- * later, different table. Only ACTIVE bands are written (a DEGRADED band's write
- * always fails, which would pin the fan-out status at -EIO forever), and each
- * copy is FLUSHed: a "committed" seq sitting in a volatile write cache is not a
- * commit. */
+ * later, different table. Only ACTIVE bands are written, and each copy is
+ * FLUSHed: a "committed" seq sitting in a volatile write cache is not a commit.
+ *
+ * Two durable copies commit a generation (one, on a composite of one ACTIVE band):
+ * the highest seq wins at reassembly wherever it lies, and a copy survives the loss
+ * of any one disk, which is all the mirrored metadata survives too. To ask for every
+ * copy would let one sick disk refuse every retirement and every resync. */
 
 struct tier_sb_write_ctx {
 	struct vbdev_tier	*t;
 	int			remaining;
-	int			status;
+	int			status;		/* why a copy is missing, 0 if none is */
+	uint32_t		targets;	/* ACTIVE bands */
+	uint32_t		durable;	/* copies written and flushed */
+	uint32_t		md_down;	/* the mirror they all call degraded */
 	TAILQ_HEAD(, tier_sb_pending_cb) cbs;	/* callbacks served by THIS fan-out */
 };
 
@@ -132,6 +143,8 @@ struct tier_sb_band_write {
 	void			*buf;
 	uint64_t		slot_off_blocks;	/* this generation's slot */
 	uint32_t		slot_blocks;
+	uint32_t		band_id;
+	struct spdk_bdev_io_wait_entry io_wait;
 };
 
 static void tier_sb_write_start(struct vbdev_tier *t);
@@ -141,7 +154,19 @@ tier_sb_fanout_complete(struct tier_sb_write_ctx *ctx)
 {
 	struct vbdev_tier *t = ctx->t;
 	struct tier_sb_pending_cb *p;
-	int status = ctx->status;
+	int status = 0;
+
+	if (ctx->durable == 0 || ctx->durable < spdk_min(2u, ctx->targets)) {
+		status = ctx->status != 0 ? ctx->status : -EIO;
+		SPDK_ERRLOG("tier '%s': superblock persist left %u durable copies over %u "
+			    "ACTIVE bands: not durable\n", t->bdev.name, ctx->durable,
+			    ctx->targets);
+	} else if (ctx->md_down != UINT32_MAX &&
+		   ctx->md_down == __atomic_load_n(&t->md_down, __ATOMIC_ACQUIRE)) {
+		/* A mirror brought back since has a generation of its own coming, and none
+		 * can be degraded again before it. */
+		__atomic_store_n(&t->md_down_durable, true, __ATOMIC_RELEASE);
+	}
 
 	/* Run the callbacks queued behind this fan-out. A callback may request a
 	 * teardown (bdev_tier_delete) — that is DEFERRED, never run synchronously
@@ -167,16 +192,21 @@ tier_sb_fanout_complete(struct tier_sb_write_ctx *ctx)
 }
 
 static void
-tier_sb_band_io_done(struct tier_sb_band_write *bw, bool success)
+tier_sb_band_io_done(struct tier_sb_band_write *bw, int rc)
 {
 	struct tier_sb_write_ctx *ctx = bw->parent;
+
+	if (rc == 0) {
+		ctx->durable++;
+	} else {
+		SPDK_ERRLOG("tier '%s': superblock copy on band %u failed: %s\n",
+			    ctx->t->bdev.name, bw->band_id, spdk_strerror(-rc));
+		ctx->status = rc;
+	}
 
 	spdk_put_io_channel(bw->ch);
 	spdk_dma_free(bw->buf);
 	free(bw);
-	if (!success) {
-		ctx->status = -EIO;
-	}
 	if (--ctx->remaining == 0) {
 		tier_sb_fanout_complete(ctx);
 	}
@@ -186,18 +216,44 @@ static void
 tier_sb_flush_band_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 {
 	spdk_bdev_free_io(bdev_io);
-	tier_sb_band_io_done(cb_arg, success);
+	tier_sb_band_io_done(cb_arg, success ? 0 : -EIO);
+}
+
+/* Submit again when there is a bdev_io: the layer being short of them says nothing of the
+ * disk. */
+static int
+tier_sb_wait_for_bdev_io(struct tier_sb_band_write *bw, spdk_bdev_io_wait_cb fn)
+{
+	bw->io_wait.bdev = spdk_bdev_desc_get_bdev(bw->desc);
+	bw->io_wait.cb_fn = fn;
+	bw->io_wait.cb_arg = bw;
+	return spdk_bdev_queue_io_wait(bw->io_wait.bdev, bw->ch, &bw->io_wait);
+}
+
+static void
+tier_sb_flush_band(void *arg)
+{
+	struct tier_sb_band_write *bw = arg;
+	int rc;
+
+	rc = spdk_bdev_flush_blocks(bw->desc, bw->ch, bw->slot_off_blocks, bw->slot_blocks,
+				    tier_sb_flush_band_done, bw);
+	if (rc == -ENOMEM) {
+		rc = tier_sb_wait_for_bdev_io(bw, tier_sb_flush_band);
+	}
+	if (rc != 0) {
+		tier_sb_band_io_done(bw, rc);
+	}
 }
 
 static void
 tier_sb_write_band_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 {
 	struct tier_sb_band_write *bw = cb_arg;
-	int rc;
 
 	spdk_bdev_free_io(bdev_io);
 	if (!success) {
-		tier_sb_band_io_done(bw, false);
+		tier_sb_band_io_done(bw, -EIO);
 		return;
 	}
 	/* Flush before calling this copy durable. A base bdev without FLUSH support
@@ -205,13 +261,25 @@ tier_sb_write_band_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg
 	 * instead of failing the whole persist. */
 	if (!spdk_bdev_io_type_supported(spdk_bdev_desc_get_bdev(bw->desc),
 					 SPDK_BDEV_IO_TYPE_FLUSH)) {
-		tier_sb_band_io_done(bw, true);
+		tier_sb_band_io_done(bw, 0);
 		return;
 	}
-	rc = spdk_bdev_flush_blocks(bw->desc, bw->ch, bw->slot_off_blocks, bw->slot_blocks,
-				    tier_sb_flush_band_done, bw);
+	tier_sb_flush_band(bw);
+}
+
+static void
+tier_sb_write_band(void *arg)
+{
+	struct tier_sb_band_write *bw = arg;
+	int rc;
+
+	rc = spdk_bdev_write_blocks(bw->desc, bw->ch, bw->buf, bw->slot_off_blocks, bw->slot_blocks,
+				    tier_sb_write_band_done, bw);
+	if (rc == -ENOMEM) {
+		rc = tier_sb_wait_for_bdev_io(bw, tier_sb_write_band);
+	}
 	if (rc != 0) {
-		tier_sb_band_io_done(bw, false);
+		tier_sb_band_io_done(bw, rc);
 	}
 }
 
@@ -262,17 +330,17 @@ tier_sb_write_start(struct vbdev_tier *t)
 	/* Generation N lands in slot N%2 — a torn write only hurts one slot. */
 	slot_off_blocks = (uint64_t)tier_sb_slot_for_seq(target_seq) * slot_blocks;
 	now_sec = (uint64_t)time(NULL);
-
-	int launched = 0;
+	/* Before the table is serialized: a mirror degraded meanwhile may miss some copies. */
+	ctx->md_down = __atomic_load_n(&t->md_down, __ATOMIC_ACQUIRE);
 
 	TAILQ_FOREACH(b, &t->bands, link) {
 		struct tier_sb_band_write *bw;
-		int rc;
 
 		/* ACTIVE bands only. */
 		if (tier_band_state(b) != TIER_BAND_ACTIVE || b->desc == NULL) {
 			continue;
 		}
+		ctx->targets++;
 		bw = calloc(1, sizeof(*bw));
 		if (bw == NULL) {
 			ctx->status = -ENOMEM;
@@ -280,6 +348,7 @@ tier_sb_write_start(struct vbdev_tier *t)
 		}
 		bw->parent = ctx;
 		bw->desc = b->desc;
+		bw->band_id = b->band_id;
 		bw->slot_off_blocks = slot_off_blocks;
 		bw->slot_blocks = slot_blocks;
 		bw->buf = spdk_dma_zmalloc(bufsz, t->blocklen, NULL);
@@ -297,27 +366,14 @@ tier_sb_write_start(struct vbdev_tier *t)
 			continue;
 		}
 		ctx->remaining++;
-		rc = spdk_bdev_write_blocks(b->desc, bw->ch, bw->buf, slot_off_blocks, slot_blocks,
-					    tier_sb_write_band_done, bw);
-		if (rc != 0) {
-			ctx->remaining--;
-			ctx->status = rc;
-			spdk_put_io_channel(bw->ch);
-			spdk_dma_free(bw->buf);
-			free(bw);
-			continue;
-		}
-		launched++;
+		tier_sb_write_band(bw);
 	}
 
 	/* Zero copies written must NOT complete rc == 0: callers read rc == 0 as "the
 	 * state is on disk". With every band skipped (all DEGRADED/RETIRED/desc-less),
 	 * a retire acked as durable would silently resurrect after a reboot from the
 	 * old highest-seq superblocks. */
-	if (launched == 0 && ctx->status == 0) {
-		SPDK_ERRLOG("tier '%s': superblock persist wrote ZERO copies (no "
-			    "ACTIVE band with an open desc) — reporting not durable\n",
-			    t->bdev.name);
+	if (ctx->targets == 0) {
 		ctx->status = -ENODEV;
 	}
 

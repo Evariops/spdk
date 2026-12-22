@@ -77,6 +77,14 @@ spdk_bdev_read_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
 }
 
 int
+spdk_bdev_queue_io_wait(struct spdk_bdev *bdev, struct spdk_io_channel *ch,
+			struct spdk_bdev_io_wait_entry *entry)
+{
+	(void)bdev; (void)ch; (void)entry;
+	return -EINVAL;		/* no mock submission runs out of bdev_ios */
+}
+
+int
 spdk_bdev_flush_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
 		       uint64_t offset_blocks, uint64_t num_blocks,
 		       spdk_bdev_io_completion_cb cb, void *cb_arg)
@@ -154,6 +162,7 @@ make_composite(struct vbdev_tier *t)
 	t->md_num_blocks = 4096;			/* cluster-aligned */
 	t->md_mirror_a = 0;
 	t->md_mirror_b = 1;
+	t->md_down = UINT32_MAX;
 	t->seq = 41;
 	for (i = 0; i < TIER_SB_GEN_UUID_LEN; i++) {
 		t->gen_uuid[i] = (uint8_t)(0xA0 + i);

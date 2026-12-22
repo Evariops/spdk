@@ -176,6 +176,19 @@ static const struct spdk_json_object_decoder rpc_tier_name_decoders[] = {
 };
 
 static void
+rpc_tier_register_done(void *cb_arg, int rc)
+{
+	struct spdk_jsonrpc_request *request = cb_arg;
+
+	if (rc != 0) {
+		spdk_jsonrpc_send_error_response_fmt(request, rc, "register failed: %s",
+						     spdk_strerror(-rc));
+		return;
+	}
+	spdk_jsonrpc_send_bool_response(request, true);
+}
+
+static void
 rpc_bdev_tier_register(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
 {
 	struct rpc_tier_name req = {};
@@ -195,22 +208,34 @@ rpc_bdev_tier_register(struct spdk_jsonrpc_request *request, const struct spdk_j
 		spdk_jsonrpc_send_error_response(request, -ENODEV, "tier not found");
 		return;
 	}
-	rc = vbdev_tier_register(t);
+	rc = vbdev_tier_register(t, rpc_tier_register_done, request);
 	if (rc != 0) {
-		spdk_jsonrpc_send_error_response_fmt(request, rc, "register failed: %s", spdk_strerror(-rc));
-		return;
+		rpc_tier_register_done(request, rc);
 	}
-	spdk_jsonrpc_send_bool_response(request, true);
 }
 SPDK_RPC_REGISTER("bdev_tier_register", rpc_bdev_tier_register, SPDK_RPC_RUNTIME)
 
 /* ---- bdev_tier_delete {name} ------------------------------------------------- */
 
 static void
+rpc_tier_delete_done(void *cb_arg, int rc)
+{
+	struct spdk_jsonrpc_request *request = cb_arg;
+
+	if (rc != 0) {
+		spdk_jsonrpc_send_error_response_fmt(request, rc, "delete failed: %s",
+						     spdk_strerror(-rc));
+		return;
+	}
+	spdk_jsonrpc_send_bool_response(request, true);
+}
+
+static void
 rpc_bdev_tier_delete(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
 {
 	struct rpc_tier_name req = {};
 	struct vbdev_tier *t;
+	int rc;
 
 	if (spdk_json_decode_object(params, rpc_tier_name_decoders,
 				    SPDK_COUNTOF(rpc_tier_name_decoders), &req)) {
@@ -227,8 +252,10 @@ rpc_bdev_tier_delete(struct spdk_jsonrpc_request *request, const struct spdk_jso
 		spdk_jsonrpc_send_error_response(request, -ENODEV, "tier not found");
 		return;
 	}
-	vbdev_tier_delete(t);
-	spdk_jsonrpc_send_bool_response(request, true);
+	rc = vbdev_tier_delete(t, rpc_tier_delete_done, request);
+	if (rc != 0) {
+		rpc_tier_delete_done(request, rc);
+	}
 }
 SPDK_RPC_REGISTER("bdev_tier_delete", rpc_bdev_tier_delete, SPDK_RPC_RUNTIME)
 

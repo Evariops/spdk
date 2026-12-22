@@ -8,7 +8,7 @@ This module removes that cost. It sits between the target and the RAID bdev as a
 
 ## How it works
 
-The CBT vbdev intercepts every write, unmap and write_zeroes I/O flowing through it and marks the corresponding bits in an in-memory bitmap. The bitmap is indexed by *chunks* — configurable regions of 4 KB to 64 MB, 64 KB by default — so a 2 TB volume costs 4 MB of memory at the default granularity. Chunk size is forced to a power of two, so a chunk index is a shift rather than a division.
+The CBT vbdev intercepts every write, unmap and write_zeroes I/O flowing through it and marks the corresponding bits in an in-memory bitmap. The bitmap is indexed by *chunks* — configurable regions of 4 KB to 64 MB, 64 KB by default — so a bitmap of a 2 TB volume is 4 MB at the default granularity, and two are kept at all times (the live one and the previous window). Chunk size is forced to a power of two, so a chunk index is a shift rather than a division.
 
 The bitmap is never explicitly started or stopped: it accumulates from the moment the vbdev is created. This guarantees no missed writes whenever a failure is detected, and the orchestrator never has to race the first write.
 
@@ -16,7 +16,7 @@ Multiple I/O threads set bits concurrently with `__atomic_fetch_or` under relaxe
 
 ## The epoch protocol
 
-An *epoch* represents a single backend outage and its recovery. Up to four epochs coexist, so backends failing at different times are tracked independently. Each holds its own frozen bitmap, so peak memory is `5 × bitmap_size` (live plus four frozen).
+An *epoch* represents a single backend outage and its recovery. Up to four epochs coexist, so backends failing at different times are tracked independently. Each holds its own frozen bitmap, so peak memory is `6 × bitmap_size` (live, previous window, four frozen).
 
 Per-RPC preconditions, error codes, idempotence and crash behaviour are specified in `docs/RPC-CONTRACT.md`; this section explains the shape of the protocol, not its contract.
 
@@ -29,17 +29,23 @@ The shape is **open → freeze → get_dirty_ranges → close**:
 | get_dirty_ranges | `bdev_cbt_epoch_get_dirty_ranges` | that snapshot reads back as coalesced `{offset, length}` pairs — a FIXED set the copier can work through |
 | close | `bdev_cbt_epoch_close` | the epoch is released without losing history: an unconsumed delta is merged back into the live bitmap first |
 
-`bdev_cbt_epoch_invalidate` sits beside that spine as a state marker: this epoch is unrecoverable and the backend needs a full rebuild. The FROZEN → REBUILDING transition is not a separate call — the rebuild RPCs make it themselves. (`bdev_cbt_epoch_rebuild_start` is declared in `vbdev_cbt.h` and defined in `vbdev_cbt.c`, but it is bound to no RPC and has no caller: dead surface, to expose or remove.)
+`bdev_cbt_epoch_invalidate` sits beside that spine as a state marker: this epoch is unrecoverable and the backend needs a full rebuild. The FROZEN → REBUILDING transition is not a separate call — the rebuild RPCs make it themselves.
 
 Two invariants are worth understanding before calling anything:
 
 **A frozen delta is never dropped until a rebuild proves it copied.** Bits exchanged out of the live bitmap exist only in the frozen buffer. Any path that would discard that buffer without a completed rebuild — a re-freeze after a failed one, a close, an eviction — first ORs it back into the live bitmap, so the next snapshot is exactly (unconsumed delta ∪ new writes). A failed iteration therefore loses nothing; already-copied chunks are pessimistically re-copied.
 
+**Discarding a delta takes a proof about its member.** `bdev_cbt_epoch_close` in `consumed` mode asks the raid for the outcome its `rebuild_token` names: succeeded, verified, about the epoch's own member, on the raid under this cbt, started since the epoch opened. The verified outcome of another member, or of an earlier attempt, is refused. `stale_backend_id` is therefore the member's UUID.
+
 **An aborted rebuild is not a completed one.** Only a rebuild answering `completed` licenses discarding the delta it consumed; anything that stops early, fails or is cancelled leaves the frozen bitmap in force and its delta is folded back. A freeze racing an in-flight write is harmless for the same reason: the dirty bit is set at submission AND re-set at completion before the host ack, so a chunk consumed at submit time lands in the next delta and no host-I/O drain is needed around freeze.
+
+**An epoch whose base bdev grew has no complete delta.** It is marked `truncated`, its rebuild is refused with `-ERANGE`, and one running at that moment ends failed with the same error: copying the delta it has would leave the growth out and call the member synced.
 
 ## Copying and converging
 
 `bdev_cbt_partial_rebuild` copies asynchronously inside the SPDK process, reading dirty chunks from the CBT bdev and writing them to a target bdev under an optional bandwidth cap and queue depth. It does not issue one I/O per chunk: it coalesces up to 16 consecutive dirty chunks into a single read+write pair (`CBT_REBUILD_MAX_COALESCE_CHUNKS = 16`), which at the default chunk size means I/Os of up to 1 MiB — the sweet spot for NVMe-oF TCP, where per-command overhead dominates at small sizes.
+
+The cap is a budget per one-second window: once it is spent, the rest of the delta waits for the next window. `chunks_copied` and `total_chunks` are both in chunks, whatever was coalesced. A rebuild short of `bdev_io`s waits for one and goes on; an I/O error fails it and keeps the delta.
 
 The orchestrator drives the loop: freeze, copy, read `residual_dirty_ratio` from the response — the fraction dirtied by writes that arrived during the copy — then re-freeze and copy again. Each pass is smaller than the last, so the loop converges geometrically:
 
@@ -63,4 +69,4 @@ The companion patch (`patches/0001-raid-add-skip_rebuild-parameter.patch`) adds 
 
 ## Build and tests
 
-In the SPDK tree (`make`) the module builds into `spdk_tgt`; the Dockerfile copies the source in, registers it in the bdev Makefile via `sed`, applies the patch series and builds. `make -f Makefile.test` runs standalone ASAN/UBSAN tests with no SPDK dependency, covering the bitmap primitives, randomized property checks, the epoch lifecycle and concurrent marking across 8 threads.
+In the SPDK tree (`make`) the module builds into `spdk_tgt`; the Dockerfile copies the source in, registers it in the bdev Makefile via `sed`, applies the patch series and builds. The unit tests, in `ut/`, compile the module's own `vbdev_cbt.c` over the tree's `lib/bdev` and `lib/thread`, with disks in RAM (`module/bdev/ut/ut_ramdisk.h`) that fail, hold or run out of `bdev_io`s on demand: tracking against a reference bitmap, epochs, and rebuilds checked by the target's content. `images/spdk/unit-tests.sh` runs them with the suites of the patch series, under ASAN and UBSAN.

@@ -307,6 +307,7 @@ struct tier_band {
 						 * deferred its channel put; atomic, released from
 						 * reactor threads */
 	bool			close_deferred;	/* close requested while pinned; runs at unpin */
+	bool			removed;	/* its base bdev is gone */
 	uint32_t		desc_pins;	/* engines using this desc; app-thread only */
 	void			(*drain_cb)(void *cb_arg, int rc);
 	void			*drain_cb_arg;
@@ -365,6 +366,14 @@ struct vbdev_tier {
 	uint64_t		md_num_blocks;	/* size of the mirrored md region, in blocks */
 	uint32_t		md_mirror_a;
 	uint32_t		md_mirror_b;
+	/* The mirror that is not ACTIVE, UINT32_MAX when both are. Taken by compare-and-swap
+	 * from any reactor: a failed write degrades a mirror only if it gets it, so never the
+	 * second one. This, and not its state, is what the superblock records of a mirror: the
+	 * last one, unplugged, is DEGRADED too and still holds the metadata. */
+	uint32_t		md_down;
+	/* A durable superblock says so. Until then a write that only the other mirror took is
+	 * not acknowledged: after a restart the stale mirror would pass for a good one. */
+	bool			md_down_durable;
 
 	uint32_t		blocklen;	/* common block size of all bands (must match) */
 	uint32_t		sb_blocks;	/* reserved superblock blocks at the start of EACH base bdev */
@@ -379,6 +388,12 @@ struct vbdev_tier {
 						 * ("highest seq wins"), duplicates are fatal. */
 	uint64_t		total_num_blocks;	/* md region + Σ data bands (excludes per-disk sb reserve) */
 	bool			registered;
+	/* A registration is reading the superblocks, or writing the first one. */
+	bool			registering;
+	/* The table in memory takes the superblocks of the disks into account: it may be
+	 * written over them. Before, it would forget the bands of absent disks, at a
+	 * generation of its own. */
+	bool			sb_ready;
 	/* At least one band was placed by assemble_band (stored geometry). From then
 	 * on add_band may only append a plain concat band: the md-leg auto-promotion
 	 * branches would hand a NEW device an md slot left empty by an ABSENT disk
@@ -405,6 +420,15 @@ struct vbdev_tier {
 	 * deferred here: tearing down now would free `t` and its bands under the
 	 * in-flight op. Honored once every async op drains. */
 	bool			delete_pending;
+	/* A teardown is under way, or waits as above. Its caller is answered once the base
+	 * disks are free. */
+	bool			deleting;
+	void			(*delete_cb)(void *cb_arg, int rc);
+	void			*delete_cb_arg;
+	/* The mirror a resync is about to bring back, UINT32_MAX if none: a channel opened
+	 * from now on needs it. Set before the channels that exist are given it, and read by
+	 * a channel being created on any reactor. */
+	uint32_t		md_joining;
 	/* In-flight composite async ops whose context holds pointers into `t`
 	 * (bands/descs) but which do NOT run through `t`'s io_device, so nothing else
 	 * defers the teardown for them: relocate copies, md resyncs, register-time seq
@@ -522,14 +546,22 @@ int vbdev_tier_retire_band(struct vbdev_tier *t, uint32_t band_id,
 /* Resync the mirrored md region onto a DEGRADED md leg (typically a replacement
  * disk assembled DEGRADED into an md slot), then activate it and persist. Runs
  * under a quiesce of the composite md range, which is identity-mapped, so held
- * writes replay to BOTH legs after activation. On failure the leg stays DEGRADED. */
+ * writes replay to BOTH legs after activation. If the copy fails the leg stays DEGRADED.
+ * If only the superblock does, the leg is in sync and serves, and the caller must retry:
+ * on an ACTIVE leg this only writes the superblock again. */
 int vbdev_tier_resync_md(struct vbdev_tier *t, uint32_t target_band_id,
 			 void (*cb)(void *cb_arg, int rc), void *cb_arg);
-/* Register the composite bdev once its bands are configured. */
-int vbdev_tier_register(struct vbdev_tier *t);
+/* Register the composite bdev once its bands are configured. Reads the superblock of every
+ * disk first, and an assembled composite takes from the newest what the caller did not
+ * give: its generation, and the bands whose disks are absent, DEGRADED (or RETIRED) in
+ * their slots. -EPROTO if the assembly contradicts it. The bdev appears once the first
+ * superblock is durable. cb is called once, unless the call itself returns an error; after
+ * a failure the composite can be registered again. */
+int vbdev_tier_register(struct vbdev_tier *t, void (*cb)(void *cb_arg, int rc), void *cb_arg);
 /* Tear down + unregister. If an SB fan-out is in flight the teardown is deferred
- * (see delete_pending). */
-int vbdev_tier_delete(struct vbdev_tier *t);
+ * (see delete_pending). cb, which may be NULL, is called once the base disks are free.
+ * -EALREADY if a teardown is under way. */
+int vbdev_tier_delete(struct vbdev_tier *t, void (*cb)(void *cb_arg, int rc), void *cb_arg);
 /* Called by tier_sb_write_all's fan-out completion once the fan-out has drained.
  * Runs any teardown deferred behind it (a pending delete, or a hot-removed band's
  * channel-drain+close). Returns true if a deferred delete consumed the composite —
@@ -558,8 +590,8 @@ const struct tier_superblock *tier_sb_select(const void *reserve_buf, size_t res
 /* Async-write the serialized superblock to every ACTIVE band (DEGRADED bands are
  * excluded — their stale copy is out-voted by seq at reassembly), then FLUSH the
  * written slot. Serialized: a call while a fan-out is in flight queues cb and
- * coalesces into one follow-up fan-out of the LATEST state. cb fires once, rc != 0
- * if any band failed. cb may be NULL. */
+ * coalesces into one follow-up fan-out of the LATEST state. cb fires once, rc == 0
+ * when two copies are durable (one, over a single ACTIVE band). cb may be NULL. */
 int tier_sb_write_all(struct vbdev_tier *t, void (*cb)(void *cb_arg, int rc), void *cb_arg);
 /* Async-read BOTH superblock slots from a base bdev desc; cb receives the best
  * valid slot per tier_sb_select (NULL + rc on failure). The sb pointer is only

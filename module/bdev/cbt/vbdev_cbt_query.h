@@ -49,6 +49,29 @@ int vbdev_cbt_query_latest_epoch(const char *bdev_name, struct vbdev_cbt_epoch_f
  */
 int vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id);
 
+/**
+ * How many epochs were frozen in this process so far. The raid module reads it once a member it
+ * attached receives every write, and gives it back to vbdev_cbt_epoch_covers_member. App thread
+ * only.
+ */
+uint64_t vbdev_cbt_freeze_seq(void);
+
+/**
+ * Whether the frozen delta of an epoch of the cbt bdev named \c bdev_name is the one a member of
+ * the bdev named \c base_bdev_name is owed. The raid module asks before it seeds the member's
+ * rebuild with it: any other delta would leave stale blocks under a member it promotes.
+ *
+ * \param member_id the member's UUID, which names it in the epoch (stale_backend_id).
+ * \param attached_seq vbdev_cbt_freeze_seq() when the member was attached.
+ * \return 0; -ENODEV or -ENOENT when there is no such cbt bdev or epoch; -EXDEV when the cbt sits
+ *         on another bdev, or the epoch is another member's; -EINVAL when the epoch was not
+ *         frozen since the member was attached: freeze it (again), and its delta takes in what
+ *         the member missed meanwhile. App thread only.
+ */
+int vbdev_cbt_epoch_covers_member(const char *bdev_name, const char *epoch_id,
+				  const char *base_bdev_name, const char *member_id,
+				  uint64_t attached_seq);
+
 /* One dirty range of an epoch, in blocks of the cbt bdev: the raid's own, since
  * a cbt bdev passes its LBAs through. */
 struct vbdev_cbt_range {
@@ -67,6 +90,7 @@ struct vbdev_cbt_range {
  *            truncated, it would not be a smaller delta but a wrong one.
  * \return 0 with \c *out allocated (the caller frees it; NULL when \c *count is
  *         0); -ENODEV, -ENOENT or -EINVAL as bdev_cbt_epoch_get_dirty_ranges;
+ *         -ENODATA when the epoch is truncated: only a full rebuild is safe;
  *         -E2BIG; -ENOMEM. App thread only.
  */
 int vbdev_cbt_query_epoch_ranges(const char *bdev_name, const char *epoch_id, uint32_t max,

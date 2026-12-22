@@ -75,6 +75,10 @@ static TAILQ_HEAD(, cbt_bdev_name) g_bdev_names =
 static TAILQ_HEAD(, vbdev_cbt) g_cbt_nodes =
 	TAILQ_HEAD_INITIALIZER(g_cbt_nodes);
 
+/* The freezes of this process, whatever the epoch: the raid module orders them against the
+ * attachment of its members. A clock would not tell two of them apart. App thread only. */
+static uint64_t g_freeze_seq;
+
 /* Per-IO context (embedded in spdk_bdev_io->driver_ctx). */
 struct cbt_bdev_io {
 	struct spdk_io_channel         *ch;
@@ -323,6 +327,7 @@ cbt_queue_io(struct spdk_bdev_io *bdev_io)
 	io_ctx->bdev_io_wait.bdev   = bdev_io->bdev;
 	io_ctx->bdev_io_wait.cb_fn  = cbt_resubmit_io;
 	io_ctx->bdev_io_wait.cb_arg = bdev_io;
+	io_ctx->bdev_io_wait.dep_unblock = false;	/* driver_ctx is not zeroed */
 
 	rc = spdk_bdev_queue_io_wait(bdev_io->bdev, cbt_ch->base_ch,
 				     &io_ctx->bdev_io_wait);
@@ -599,6 +604,48 @@ vbdev_cbt_query_latest_epoch(const char *bdev_name, struct vbdev_cbt_epoch_facts
 	return 0;
 }
 
+uint64_t
+vbdev_cbt_freeze_seq(void)
+{
+	assert(spdk_get_thread() == spdk_thread_get_app_thread());
+
+	return g_freeze_seq;
+}
+
+/* Cross-module query — whether an epoch's delta is the one a member of the raid is owed (see
+ * vbdev_cbt_query.h). */
+int
+vbdev_cbt_epoch_covers_member(const char *bdev_name, const char *epoch_id,
+			      const char *base_bdev_name, const char *member_id,
+			      uint64_t attached_seq)
+{
+	struct vbdev_cbt *cbt;
+	struct cbt_epoch *ep;
+
+	assert(spdk_get_thread() == spdk_thread_get_app_thread());
+
+	cbt = cbt_find_by_name(bdev_name);
+	if (cbt == NULL) {
+		return -ENODEV;
+	}
+	ep = cbt_find_epoch(cbt, epoch_id);
+	if (ep == NULL) {
+		return -ENOENT;
+	}
+	if (cbt->base_bdev == NULL ||
+	    strcmp(spdk_bdev_get_name(cbt->base_bdev), base_bdev_name) != 0 ||
+	    strcasecmp(ep->stale_backend_id, member_id) != 0) {
+		return -EXDEV;
+	}
+	/* The writes between the freeze and the attachment are in the live bitmap only: neither
+	 * in the frozen delta, nor sent to the member. */
+	if (ep->freeze_seq <= attached_seq) {
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 /* Cross-module query — the delta of an epoch for the raid module's seeded
  * rebuild (see vbdev_cbt_query.h): the ranges bdev_cbt_epoch_get_dirty_ranges
  * walks, in the query's own type, refused whole when they do not all fit. */
@@ -610,6 +657,8 @@ vbdev_cbt_query_epoch_ranges(const char *bdev_name, const char *epoch_id, uint32
 	struct vbdev_cbt_range *copy = NULL;
 	uint64_t dirty_chunks, total_chunks;
 	uint32_t num_ranges = 0, chunk_size_kb, i;
+	struct vbdev_cbt *cbt;
+	struct cbt_epoch *ep;
 	bool truncated = false;
 	int rc;
 
@@ -617,6 +666,13 @@ vbdev_cbt_query_epoch_ranges(const char *bdev_name, const char *epoch_id, uint32
 
 	*out = NULL;
 	*count = 0;
+
+	/* The base grew under this epoch: its ranges read as a delta, and are not one. */
+	cbt = cbt_find_by_name(bdev_name);
+	ep = cbt != NULL ? cbt_find_epoch(cbt, epoch_id) : NULL;
+	if (ep != NULL && ep->truncated) {
+		return -ENODATA;
+	}
 
 	rc = bdev_cbt_epoch_get_dirty_ranges(bdev_name, epoch_id, max, &ranges, &num_ranges,
 					     &dirty_chunks, &total_chunks, &chunk_size_kb, &truncated);
@@ -1161,6 +1217,7 @@ bdev_cbt_epoch_open(const char *cbt_name, const char *epoch_id,
 			snprintf(ep->stale_backend_id, sizeof(ep->stale_backend_id),
 				 "%s", stale_backend_id);
 			snprintf(ep->nonce, sizeof(ep->nonce), "%s", nonce ? nonce : "");
+			ep->opened_ticks = spdk_get_ticks();
 			ep->state = CBT_EPOCH_OPEN;
 			return 0;
 		}
@@ -1222,7 +1279,10 @@ bdev_cbt_epoch_open(const char *cbt_name, const char *epoch_id,
 		 "%s", stale_backend_id);
 	snprintf(ep->nonce, sizeof(ep->nonce), "%s", nonce ? nonce : "");
 	ep->generation = generation;
+	ep->opened_ticks = spdk_get_ticks();
 	ep->state = CBT_EPOCH_OPEN;
+	/* The base bdev grew since the bitmap was sized. */
+	ep->truncated = spdk_bdev_get_num_blocks(cbt->base_bdev) > cbt->total_blocks;
 
 	TAILQ_INSERT_TAIL(&cbt->epochs, ep, link);
 	cbt->epoch_count++;
@@ -1304,6 +1364,7 @@ bdev_cbt_epoch_freeze(const char *cbt_name, const char *epoch_id)
 			       epoch_id);
 	}
 	ep->state = CBT_EPOCH_FROZEN;
+	ep->freeze_seq = ++g_freeze_seq;
 
 	SPDK_NOTICELOG("CBT: epoch_freeze '%s' (dirty=%lu/%lu, live_after=%lu)\n",
 		       epoch_id,
@@ -1321,6 +1382,7 @@ bdev_cbt_epoch_close(const char *cbt_name, const char *epoch_id,
 {
 	struct vbdev_cbt *cbt;
 	struct cbt_epoch *ep;
+	const char *why;
 
 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
 
@@ -1346,19 +1408,24 @@ bdev_cbt_epoch_close(const char *cbt_name, const char *epoch_id,
 	}
 
 	/* CONSUMED deliberately discards the frozen delta, so the caller must prove
-	 * the copy happened: the token must name a local rebuild outcome in state
-	 * succeeded and verified. Without that proof, -EPERM — never a silent
-	 * downgrade to PRESERVE. */
+	 * the copy happened: the token must name a local rebuild outcome, succeeded
+	 * and verified, about the member this epoch was opened for (its UUID), on the
+	 * raid under this cbt, and started since then. Without that proof, -EPERM —
+	 * never a silent downgrade to PRESERVE. */
 	if (mode == CBT_EPOCH_CLOSE_CONSUMED) {
 		if (rebuild_token == NULL || rebuild_token[0] == '\0') {
 			SPDK_ERRLOG("CBT: epoch_close '%s' mode=consumed refused: no "
 				    "rebuild token (-EPERM)\n", epoch_id);
 			return -EPERM;
 		}
-		if (!raid_rebuild_outcome_is_succeeded_verified(rebuild_token)) {
+		if (cbt->base_bdev == NULL ||
+		    !raid_rebuild_outcome_proves(rebuild_token, spdk_bdev_get_uuid(cbt->base_bdev),
+						 ep->stale_backend_id, ep->opened_ticks, &why)) {
 			SPDK_ERRLOG("CBT: epoch_close '%s' mode=consumed refused: token "
-				    "'%s' is not a succeeded+verified rebuild outcome "
-				    "(-EPERM)\n", epoch_id, rebuild_token);
+				    "'%s' does not prove member '%s' in sync since the epoch "
+				    "opened: %s (-EPERM)\n", epoch_id, rebuild_token,
+				    ep->stale_backend_id,
+				    cbt->base_bdev == NULL ? "the base bdev is gone" : why);
 			return -EPERM;
 		}
 		SPDK_NOTICELOG("CBT: epoch_close '%s' CONSUMED under token '%s' — "
@@ -1410,33 +1477,6 @@ bdev_cbt_epoch_invalidate(const char *cbt_name, const char *epoch_id)
 
 	ep->state = CBT_EPOCH_INVALID;
 	SPDK_WARNLOG("CBT: epoch_invalidate '%s' → full rebuild required\n", epoch_id);
-	return 0;
-}
-
-int
-bdev_cbt_epoch_rebuild_start(const char *cbt_name, const char *epoch_id)
-{
-	struct vbdev_cbt *cbt;
-	struct cbt_epoch *ep;
-
-	assert(spdk_get_thread() == spdk_thread_get_app_thread());
-
-	cbt = cbt_find_by_name(cbt_name);
-	if (!cbt) {
-		return -ENODEV;
-	}
-
-	ep = cbt_find_epoch(cbt, epoch_id);
-	if (!ep) {
-		return -ENOENT;
-	}
-
-	if (ep->state != CBT_EPOCH_FROZEN) {
-		return -EINVAL;
-	}
-
-	ep->state = CBT_EPOCH_REBUILDING;
-	SPDK_NOTICELOG("CBT: epoch_rebuild_start '%s'\n", epoch_id);
 	return 0;
 }
 
@@ -1540,7 +1580,13 @@ bdev_cbt_epoch_get_dirty_ranges(const char *cbt_name, const char *epoch_id,
 /* Partial rebuild — async copy of dirty chunks                       */
 /* ================================================================== */
 
+struct cbt_rebuild_ctx;
+
 struct cbt_rebuild_io_slot {
+	struct cbt_rebuild_ctx         *ctx;
+	/* Queued on the bdev layer after an -ENOMEM; the slot stays in use, and its
+	 * I/O counted as outstanding, until it is submitted. */
+	struct spdk_bdev_io_wait_entry  io_wait;
 	void     *buf;
 	uint64_t  chunk_offset_blocks;
 	uint64_t  chunk_length_blocks;
@@ -1562,11 +1608,8 @@ struct cbt_rebuild_ctx {
 	struct spdk_io_channel   *src_ch;
 	struct spdk_io_channel   *dst_ch;
 
-	/* Bitmap to walk (frozen bitmap or override ranges) */
+	/* The epoch's frozen bitmap */
 	const uint8_t            *bitmap;
-	struct cbt_rebuild_range *override_ranges;
-	uint32_t                  num_ranges;
-	uint32_t                  current_range_idx;
 
 	/* Bitmap scan position */
 	uint64_t                  current_bit;
@@ -1584,6 +1627,8 @@ struct cbt_rebuild_ctx {
 	uint64_t                  bytes_this_window;
 	uint64_t                  window_start_tsc;
 	struct spdk_poller       *throttle_poller;
+	/* The budget of the current window is spent and work is left: the poller
+	 * resumes it. Not an end, whatever is in flight. */
 	bool                      throttled;
 
 	/* DMA buffer slots */
@@ -1595,6 +1640,8 @@ struct cbt_rebuild_ctx {
 	void                     *cb_arg;
 	bool                      aborted;
 	bool                      cancelled;  /* graceful cancel (drain, don't abort) */
+	bool                      submitting; /* submit_next is on the stack */
+	bool                      finishing;  /* the terminal path has begun, once */
 	int                       error;
 
 	/* ── Async model (Phase 2) ── */
@@ -1615,6 +1662,7 @@ struct cbt_rebuild_ctx {
 	uint64_t                  qd_sum;
 	uint64_t                  qd_samples;
 	uint64_t                  ios_coalesced;
+	uint64_t                  ios_copied;
 };
 
 /* ── Global rebuild registry ── */
@@ -1653,9 +1701,6 @@ cbt_rebuild_find_active_for_epoch(const struct vbdev_cbt *cbt, const char *epoch
 static void
 cbt_rebuild_registry_cleanup(struct cbt_rebuild_ctx *ctx)
 {
-	if (ctx->throttle_poller) {
-		spdk_poller_unregister(&ctx->throttle_poller);
-	}
 	if (ctx->src_ch) {
 		spdk_put_io_channel(ctx->src_ch);
 	}
@@ -1681,8 +1726,6 @@ cbt_rebuild_registry_cleanup(struct cbt_rebuild_ctx *ctx)
 	}
 	free(ctx->slots);
 	ctx->slots = NULL;
-	free(ctx->override_ranges);
-	ctx->override_ranges = NULL;
 }
 
 static int
@@ -1768,6 +1811,8 @@ cbt_rebuild_base_event_cb(enum spdk_bdev_event_type type,
  * this caps a rebuild I/O at 1 MiB, which suits NVMe-oF TCP. */
 #define CBT_REBUILD_MAX_COALESCE_CHUNKS  16
 
+#define CBT_REBUILD_THROTTLE_PERIOD_US   100000
+
 /* Find the next contiguous run of dirty bits starting from ctx->current_bit.
  * Returns the starting bit and the run length (in chunks), up to max_chunks.
  * Returns false if no more dirty bits. */
@@ -1817,116 +1862,127 @@ found_start:
 	return true;
 }
 
-/* Find the next range to copy when using override_ranges. */
-static bool
-cbt_rebuild_find_next_range(struct cbt_rebuild_ctx *ctx,
-			    uint64_t *out_offset, uint64_t *out_length)
+/* The I/O of a slot is over: written, failed, or not worth submitting any more. */
+static void
+cbt_rebuild_slot_done(struct cbt_rebuild_io_slot *slot, int error)
 {
-	if (ctx->current_range_idx >= ctx->num_ranges) {
-		return false;
+	struct cbt_rebuild_ctx *ctx = slot->ctx;
+
+	if (error != 0) {
+		ctx->error = error;
+		ctx->aborted = true;
 	}
-	*out_offset = ctx->override_ranges[ctx->current_range_idx].offset_blocks;
-	*out_length = ctx->override_ranges[ctx->current_range_idx].length_blocks;
-	ctx->current_range_idx++;
-	return true;
+	slot->in_use = false;
+	ctx->outstanding_ios--;
+	cbt_rebuild_submit_next(ctx);
+}
+
+/* Run fn(slot) when the bdev layer has a bdev_io to give. */
+static void
+cbt_rebuild_slot_wait(struct cbt_rebuild_io_slot *slot, struct spdk_bdev_desc *desc,
+		      struct spdk_io_channel *ch, spdk_bdev_io_wait_cb fn)
+{
+	int rc;
+
+	slot->io_wait.bdev = spdk_bdev_desc_get_bdev(desc);
+	slot->io_wait.cb_fn = fn;
+	slot->io_wait.cb_arg = slot;
+	rc = spdk_bdev_queue_io_wait(slot->io_wait.bdev, ch, &slot->io_wait);
+	if (rc != 0) {
+		cbt_rebuild_slot_done(slot, rc);
+	}
 }
 
 static void
 cbt_rebuild_write_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 {
-	struct cbt_rebuild_ctx *ctx = cb_arg;
-	struct cbt_rebuild_io_slot *slot = NULL;
-
-	/* The slot is identified by its DMA buffer — the bdev_io carries no back
-	 * pointer to it. */
-	for (int i = 0; i < ctx->num_slots; i++) {
-		if (ctx->slots[i].in_use && ctx->slots[i].buf == bdev_io->iov.iov_base) {
-			slot = &ctx->slots[i];
-			break;
-		}
-	}
+	struct cbt_rebuild_io_slot *slot = cb_arg;
+	struct cbt_rebuild_ctx *ctx = slot->ctx;
 
 	spdk_bdev_free_io(bdev_io);
-	ctx->outstanding_ios--;
 
-	if (!success) {
-		ctx->error = -EIO;
-		ctx->aborted = true;
-	} else if (slot) {
+	if (success) {
 		uint64_t write_tsc = spdk_get_ticks() - slot->write_start_tsc;
 		ctx->total_write_tsc += write_tsc;
 		if (write_tsc > ctx->max_write_tsc) {
 			ctx->max_write_tsc = write_tsc;
 		}
 
-		ctx->chunks_copied++;
+		ctx->ios_copied++;
+		/* The last chunk of the device may be a short one. */
+		ctx->chunks_copied += SPDK_CEIL_DIV(slot->chunk_length_blocks,
+						    ctx->cbt->chunk_size_blocks);
 		ctx->bytes_copied += slot->chunk_length_blocks *
 				     ctx->cbt->cbt_bdev.blocklen;
-		ctx->bytes_this_window += slot->chunk_length_blocks *
-					  ctx->cbt->cbt_bdev.blocklen;
 	}
+	cbt_rebuild_slot_done(slot, success ? 0 : -EIO);
+}
 
-	if (slot) {
-		slot->in_use = false;
-	}
+static void
+cbt_rebuild_slot_write(void *arg)
+{
+	struct cbt_rebuild_io_slot *slot = arg;
+	struct cbt_rebuild_ctx *ctx = slot->ctx;
+	int rc;
 
-	if ((ctx->aborted || ctx->cancelled) && ctx->outstanding_ios == 0) {
-		cbt_rebuild_finish(ctx);
+	if (ctx->aborted || ctx->cancelled) {
+		cbt_rebuild_slot_done(slot, 0);
 		return;
 	}
-
-	cbt_rebuild_submit_next(ctx);
+	slot->write_start_tsc = spdk_get_ticks();
+	/* In bytes: the target may have another block size. */
+	rc = spdk_bdev_write(ctx->dst_desc, ctx->dst_ch, slot->buf,
+			     slot->chunk_offset_blocks * ctx->cbt->cbt_bdev.blocklen,
+			     slot->chunk_length_blocks * ctx->cbt->cbt_bdev.blocklen,
+			     cbt_rebuild_write_cb, slot);
+	if (rc == -ENOMEM) {
+		cbt_rebuild_slot_wait(slot, ctx->dst_desc, ctx->dst_ch, cbt_rebuild_slot_write);
+	} else if (rc != 0) {
+		cbt_rebuild_slot_done(slot, rc);
+	}
 }
 
 static void
 cbt_rebuild_read_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 {
-	struct cbt_rebuild_ctx *ctx = cb_arg;
-	struct cbt_rebuild_io_slot *slot = NULL;
-	int rc;
-
-	for (int i = 0; i < ctx->num_slots; i++) {
-		if (ctx->slots[i].in_use && ctx->slots[i].buf == bdev_io->iov.iov_base) {
-			slot = &ctx->slots[i];
-			break;
-		}
-	}
+	struct cbt_rebuild_io_slot *slot = cb_arg;
+	struct cbt_rebuild_ctx *ctx = slot->ctx;
+	uint64_t read_tsc = spdk_get_ticks() - slot->read_start_tsc;
 
 	spdk_bdev_free_io(bdev_io);
 
-	if (!success || !slot) {
-		ctx->outstanding_ios--;
-		if (slot) {
-			slot->in_use = false;
-		}
-		ctx->error = -EIO;
-		ctx->aborted = true;
-		if (ctx->outstanding_ios == 0) {
-			cbt_rebuild_finish(ctx);
-		}
+	if (!success) {
+		cbt_rebuild_slot_done(slot, -EIO);
 		return;
 	}
 
-	uint64_t read_tsc = spdk_get_ticks() - slot->read_start_tsc;
 	ctx->total_read_tsc += read_tsc;
 	if (read_tsc > ctx->max_read_tsc) {
 		ctx->max_read_tsc = read_tsc;
 	}
+	cbt_rebuild_slot_write(slot);
+}
 
-	slot->write_start_tsc = spdk_get_ticks();
-	rc = spdk_bdev_write(ctx->dst_desc, ctx->dst_ch,
-			     slot->buf,
-			     slot->chunk_offset_blocks * ctx->cbt->cbt_bdev.blocklen,
-			     slot->chunk_length_blocks * ctx->cbt->cbt_bdev.blocklen,
-			     cbt_rebuild_write_cb, ctx);
-	if (rc != 0) {
-		slot->in_use = false;
-		ctx->outstanding_ios--;
-		ctx->error = rc;
-		ctx->aborted = true;
-		if (ctx->outstanding_ios == 0) {
-			cbt_rebuild_finish(ctx);
-		}
+static void
+cbt_rebuild_slot_read(void *arg)
+{
+	struct cbt_rebuild_io_slot *slot = arg;
+	struct cbt_rebuild_ctx *ctx = slot->ctx;
+	int rc;
+
+	if (ctx->aborted || ctx->cancelled) {
+		cbt_rebuild_slot_done(slot, 0);
+		return;
+	}
+	slot->read_start_tsc = spdk_get_ticks();
+	rc = spdk_bdev_read(ctx->src_desc, ctx->src_ch, slot->buf,
+			    slot->chunk_offset_blocks * ctx->cbt->cbt_bdev.blocklen,
+			    slot->chunk_length_blocks * ctx->cbt->cbt_bdev.blocklen,
+			    cbt_rebuild_read_cb, slot);
+	if (rc == -ENOMEM) {
+		cbt_rebuild_slot_wait(slot, ctx->src_desc, ctx->src_ch, cbt_rebuild_slot_read);
+	} else if (rc != 0) {
+		cbt_rebuild_slot_done(slot, rc);
 	}
 }
 
@@ -1935,36 +1991,42 @@ cbt_rebuild_throttle_poller_fn(void *arg)
 {
 	struct cbt_rebuild_ctx *ctx = arg;
 	uint64_t now = spdk_get_ticks();
-	uint64_t elapsed_us = (now - ctx->window_start_tsc) * 1000000 / cbt_get_tsc_hz();
+	bool new_window = now - ctx->window_start_tsc >= cbt_get_tsc_hz();
 
 	/* The bandwidth budget is per one-second window. */
-	if (elapsed_us >= 1000000) {
+	if (new_window) {
 		ctx->bytes_this_window = 0;
 		ctx->window_start_tsc = now;
-		if (ctx->throttled) {
-			ctx->throttled = false;
-			/* submit_next may drain the last outstanding I/O and free ctx, so do
-			 * NOT dereference ctx after this call. Returning BUSY is safe:
-			 * finalize has already unregistered this poller. */
-			cbt_rebuild_submit_next(ctx);
-			return SPDK_POLLER_BUSY;
-		}
 	}
-
-	/* Not reached via submit_next → ctx is alive here. */
-	return ctx->throttled ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
+	/* Nothing may be in flight to notice a cancel or a hot-remove: a throttled
+	 * rebuild is stopped from here, without waiting for its next window. */
+	if (ctx->throttled && (new_window || ctx->aborted || ctx->cancelled)) {
+		/* May end the rebuild and free ctx: do not dereference it afterwards. */
+		cbt_rebuild_submit_next(ctx);
+		return SPDK_POLLER_BUSY;
+	}
+	return SPDK_POLLER_IDLE;
 }
 
+/* Fill the pipeline, or end the rebuild: called at the start, on every completion and,
+ * while throttled, by the poller. The rebuild is over when nothing is in flight and
+ * nothing is left to submit, or it was told to stop. */
 static void
 cbt_rebuild_submit_next(struct cbt_rebuild_ctx *ctx)
 {
 	struct cbt_rebuild_io_slot *slot;
-	uint64_t offset_blocks, length_blocks;
-	int rc;
+	uint64_t start_bit, run_len, offset_blocks, length_blocks;
 
+	/* A slot that fails at submission comes back here from the loop below: the
+	 * loop goes on, and ends the rebuild itself. */
+	if (ctx->submitting) {
+		return;
+	}
+	ctx->submitting = true;
 	ctx->submit_calls++;
 	ctx->qd_sum += (uint64_t)ctx->outstanding_ios;
 	ctx->qd_samples++;
+	ctx->throttled = false;
 
 	while (!ctx->aborted && !ctx->cancelled &&
 	       ctx->outstanding_ios < ctx->max_outstanding) {
@@ -1972,7 +2034,14 @@ cbt_rebuild_submit_next(struct cbt_rebuild_ctx *ctx)
 		    ctx->bytes_this_window >= ctx->max_bytes_per_sec) {
 			ctx->throttled = true;
 			ctx->submit_throttled++;
-			break;
+			/* The limit may have been set on a rebuild started without one. */
+			if (ctx->throttle_poller == NULL) {
+				ctx->throttle_poller = SPDK_POLLER_REGISTER(
+						cbt_rebuild_throttle_poller_fn, ctx,
+						CBT_REBUILD_THROTTLE_PERIOD_US);
+			}
+			ctx->submitting = false;
+			return;
 		}
 
 		slot = cbt_rebuild_get_free_slot(ctx);
@@ -1981,53 +2050,26 @@ cbt_rebuild_submit_next(struct cbt_rebuild_ctx *ctx)
 			break;
 		}
 
-		if (ctx->override_ranges) {
-			if (!cbt_rebuild_find_next_range(ctx, &offset_blocks, &length_blocks)) {
-				goto done_scanning;
-			}
-		} else {
-			uint64_t start_bit, run_len;
-			if (!cbt_rebuild_find_next_dirty_run(ctx, &start_bit, &run_len)) {
-				goto done_scanning;
-			}
-			offset_blocks = start_bit * ctx->cbt->chunk_size_blocks;
-			length_blocks = run_len * ctx->cbt->chunk_size_blocks;
-			/* Clamp to device size. */
-			if (offset_blocks + length_blocks > ctx->cbt->total_blocks) {
-				length_blocks = ctx->cbt->total_blocks - offset_blocks;
-			}
-			if (run_len > 1) {
-				ctx->ios_coalesced += run_len - 1;
-			}
+		if (!cbt_rebuild_find_next_dirty_run(ctx, &start_bit, &run_len)) {
+			break;
 		}
+		offset_blocks = start_bit * ctx->cbt->chunk_size_blocks;
+		length_blocks = run_len * ctx->cbt->chunk_size_blocks;
+		/* Clamp to device size. */
+		if (offset_blocks + length_blocks > ctx->cbt->total_blocks) {
+			length_blocks = ctx->cbt->total_blocks - offset_blocks;
+		}
+		ctx->ios_coalesced += run_len - 1;
 
 		slot->in_use = true;
 		slot->chunk_offset_blocks = offset_blocks;
 		slot->chunk_length_blocks = length_blocks;
-		slot->read_start_tsc = spdk_get_ticks();
 		ctx->outstanding_ios++;
-
-		rc = spdk_bdev_read(ctx->src_desc, ctx->src_ch,
-				    slot->buf,
-				    offset_blocks * ctx->cbt->cbt_bdev.blocklen,
-				    length_blocks * ctx->cbt->cbt_bdev.blocklen,
-				    cbt_rebuild_read_cb, ctx);
-		if (rc != 0) {
-			slot->in_use = false;
-			ctx->outstanding_ios--;
-			ctx->error = rc;
-			ctx->aborted = true;
-			break;
-		}
+		ctx->bytes_this_window += length_blocks * ctx->cbt->cbt_bdev.blocklen;
+		cbt_rebuild_slot_read(slot);
 	}
+	ctx->submitting = false;
 
-	if (ctx->outstanding_ios == 0) {
-		cbt_rebuild_finish(ctx);
-	}
-	return;
-
-done_scanning:
-	/* No more dirty bits/ranges. Wait for outstanding IOs to drain. */
 	if (ctx->outstanding_ios == 0) {
 		cbt_rebuild_finish(ctx);
 	}
@@ -2055,6 +2097,12 @@ cbt_rebuild_flush_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 static void
 cbt_rebuild_finish(struct cbt_rebuild_ctx *ctx)
 {
+	assert(!ctx->finishing);
+	ctx->finishing = true;
+	/* The flush below is in flight for a while: the poller must not find a rebuild
+	 * to resume meanwhile. */
+	spdk_poller_unregister(&ctx->throttle_poller);
+
 	/* No flush on an aborted run: it must reach finalize with error == 0 so it
 	 * classifies ABORTED (resumable) rather than FAILED, and durability of a
 	 * partial copy is moot since the resume re-copies the merged-back delta. */
@@ -2088,6 +2136,12 @@ cbt_rebuild_finalize(struct cbt_rebuild_ctx *ctx)
 	uint64_t avg_read_us, avg_write_us, max_read_us, max_write_us, avg_qd;
 	uint64_t new_dirty;
 
+	if (ctx->error == 0 && !ctx->cancelled && !ctx->aborted && ctx->epoch->truncated) {
+		/* The base bdev grew meanwhile: every chunk of the delta is copied, and the
+		 * delta is not everything the target lacks. */
+		ctx->error = -ERANGE;
+	}
+
 	result.chunks_copied = ctx->chunks_copied;
 	result.bytes_copied = ctx->bytes_copied;
 	result.duration_ms = elapsed_tsc * 1000 / hz;
@@ -2098,10 +2152,10 @@ cbt_rebuild_finalize(struct cbt_rebuild_ctx *ctx)
 	result.completed = (ctx->error == 0 && !ctx->cancelled && !ctx->aborted);
 
 	/* ── Instrumentation report ── */
-	avg_read_us = ctx->chunks_copied ?
-		(ctx->total_read_tsc * 1000000 / hz) / ctx->chunks_copied : 0;
-	avg_write_us = ctx->chunks_copied ?
-		(ctx->total_write_tsc * 1000000 / hz) / ctx->chunks_copied : 0;
+	avg_read_us = ctx->ios_copied ?
+		(ctx->total_read_tsc * 1000000 / hz) / ctx->ios_copied : 0;
+	avg_write_us = ctx->ios_copied ?
+		(ctx->total_write_tsc * 1000000 / hz) / ctx->ios_copied : 0;
 	max_read_us = ctx->max_read_tsc * 1000000 / hz;
 	max_write_us = ctx->max_write_tsc * 1000000 / hz;
 	avg_qd = ctx->qd_samples ? ctx->qd_sum / ctx->qd_samples : 0;
@@ -2182,9 +2236,7 @@ static int
 cbt_rebuild_start(const char *cbt_name, const char *epoch_id,
 		  const char *target_bdev_name,
 		  const char *source_bdev_name,
-		  uint64_t max_bw_mb_sec, uint32_t queue_depth,
-		  const struct cbt_rebuild_range *override_ranges,
-		  uint32_t num_ranges, const char *rebuild_id,
+		  uint64_t max_bw_mb_sec, uint32_t queue_depth, const char *rebuild_id,
 		  cbt_rebuild_done_cb cb_fn, void *cb_arg)
 {
 	struct vbdev_cbt *cbt;
@@ -2210,6 +2262,11 @@ cbt_rebuild_start(const char *cbt_name, const char *epoch_id,
 	}
 	if (!ep->bitmap_frozen) {
 		return -EINVAL;
+	}
+	if (ep->truncated) {
+		SPDK_ERRLOG("CBT: rebuild of epoch '%s' refused: the base bdev grew, its delta "
+			    "does not cover the device — full rebuild required\n", epoch_id);
+		return -ERANGE;
 	}
 	/* One rebuild per (cbt, epoch): two concurrent rebuilds would share
 	 * ep->bitmap_frozen. */
@@ -2244,24 +2301,12 @@ cbt_rebuild_start(const char *cbt_name, const char *epoch_id,
 		snprintf(ctx->rebuild_id, sizeof(ctx->rebuild_id), "%s", rebuild_id);
 	}
 
-	if (override_ranges && num_ranges > 0) {
-		ctx->override_ranges = calloc(num_ranges, sizeof(*ctx->override_ranges));
-		if (!ctx->override_ranges) {
-			free(ctx);
-			return -ENOMEM;
-		}
-		memcpy(ctx->override_ranges, override_ranges,
-		       num_ranges * sizeof(*ctx->override_ranges));
-		ctx->num_ranges = num_ranges;
-	}
-
 	/* Without a source override, reads go through the CBT bdev itself. */
 	src_name = source_bdev_name ? source_bdev_name :
 		   spdk_bdev_get_name(&cbt->cbt_bdev);
 	rc = spdk_bdev_open_ext(src_name, false,
 				cbt_rebuild_base_event_cb, ctx, &ctx->src_desc);
 	if (rc != 0) {
-		free(ctx->override_ranges);
 		free(ctx);
 		return rc;
 	}
@@ -2274,7 +2319,6 @@ cbt_rebuild_start(const char *cbt_name, const char *epoch_id,
 					cbt_rebuild_base_event_cb, ctx, &ctx->cbt_pin_desc);
 		if (rc != 0) {
 			spdk_bdev_close(ctx->src_desc);
-			free(ctx->override_ranges);
 			free(ctx);
 			return rc;
 		}
@@ -2285,7 +2329,6 @@ cbt_rebuild_start(const char *cbt_name, const char *epoch_id,
 	if (rc != 0) {
 		if (ctx->cbt_pin_desc) spdk_bdev_close(ctx->cbt_pin_desc);
 		spdk_bdev_close(ctx->src_desc);
-		free(ctx->override_ranges);
 		free(ctx);
 		return rc;
 	}
@@ -2298,7 +2341,6 @@ cbt_rebuild_start(const char *cbt_name, const char *epoch_id,
 		if (ctx->cbt_pin_desc) spdk_bdev_close(ctx->cbt_pin_desc);
 		spdk_bdev_close(ctx->src_desc);
 		spdk_bdev_close(ctx->dst_desc);
-		free(ctx->override_ranges);
 		free(ctx);
 		return -ENOMEM;
 	}
@@ -2314,12 +2356,12 @@ cbt_rebuild_start(const char *cbt_name, const char *epoch_id,
 		if (ctx->cbt_pin_desc) spdk_bdev_close(ctx->cbt_pin_desc);
 		spdk_bdev_close(ctx->src_desc);
 		spdk_bdev_close(ctx->dst_desc);
-		free(ctx->override_ranges);
 		free(ctx);
 		return -ENOMEM;
 	}
 
 	for (int i = 0; i < ctx->num_slots; i++) {
+		ctx->slots[i].ctx = ctx;
 		ctx->slots[i].buf = spdk_dma_malloc(chunk_bytes, 4096, NULL);
 		if (!ctx->slots[i].buf) {
 			for (int j = 0; j < i; j++) {
@@ -2331,15 +2373,9 @@ cbt_rebuild_start(const char *cbt_name, const char *epoch_id,
 			if (ctx->cbt_pin_desc) spdk_bdev_close(ctx->cbt_pin_desc);
 			spdk_bdev_close(ctx->src_desc);
 			spdk_bdev_close(ctx->dst_desc);
-			free(ctx->override_ranges);
 			free(ctx);
 			return -ENOMEM;
 		}
-	}
-
-	if (ctx->max_bytes_per_sec > 0) {
-		ctx->throttle_poller = SPDK_POLLER_REGISTER(
-			cbt_rebuild_throttle_poller_fn, ctx, 100000); /* 100ms */
 	}
 
 	/* Precompute total dirty chunks for progress reporting. */
@@ -2372,13 +2408,10 @@ bdev_cbt_partial_rebuild(const char *cbt_name, const char *epoch_id,
 			 const char *target_bdev_name,
 			 const char *source_bdev_name,
 			 uint64_t max_bw_mb_sec, uint32_t queue_depth,
-			 const struct cbt_rebuild_range *override_ranges,
-			 uint32_t num_ranges,
 			 cbt_rebuild_done_cb cb_fn, void *cb_arg)
 {
 	return cbt_rebuild_start(cbt_name, epoch_id, target_bdev_name, source_bdev_name,
-				 max_bw_mb_sec, queue_depth, override_ranges, num_ranges,
-				 NULL, cb_fn, cb_arg);
+				 max_bw_mb_sec, queue_depth, NULL, cb_fn, cb_arg);
 }
 
 /* ================================================================== */
@@ -2404,7 +2437,7 @@ bdev_cbt_start_rebuild(const char *cbt_name, const char *epoch_id,
 
 	rc = cbt_rebuild_start(cbt_name, epoch_id, target_bdev_name,
 			       source_bdev_name, max_bw_mb_sec,
-			       queue_depth, NULL, 0, out_rebuild_id, NULL, NULL);
+			       queue_depth, out_rebuild_id, NULL, NULL);
 	if (rc != 0) {
 		/* No rebuild was created: clear the pre-stamped id so a caller that
 		 * ignores rc cannot query or persist a phantom one. */
@@ -2500,7 +2533,8 @@ bdev_cbt_cancel_rebuild(const char *rebuild_id, uint64_t *out_chunks_copied)
 	}
 
 	/* submit_next stops issuing new I/Os; the in-flight ones complete normally
-	 * and the last completion runs the terminal path. */
+	 * and the last completion runs the terminal path, or the throttle poller when
+	 * nothing is in flight. */
 	ctx->cancelled = true;
 	*out_chunks_copied = ctx->chunks_copied;
 
@@ -2606,6 +2640,7 @@ vbdev_cbt_init(void)
 static void
 vbdev_cbt_finish(void)
 {
+	struct cbt_rebuild_ctx *ctx;
 	struct cbt_bdev_name *name;
 
 	while ((name = TAILQ_FIRST(&g_bdev_names))) {
@@ -2613,6 +2648,14 @@ vbdev_cbt_finish(void)
 		free(name->bdev_name);
 		free(name->vbdev_name);
 		free(name);
+	}
+
+	/* Every cbt bdev is gone, hence every rebuild is over: only outcomes kept for
+	 * get_rebuild_status are left. The app thread does not exit under a poller. */
+	spdk_poller_unregister(&g_rebuild_gc_poller);
+	while ((ctx = TAILQ_FIRST(&g_rebuild_registry))) {
+		TAILQ_REMOVE(&g_rebuild_registry, ctx, registry_link);
+		free(ctx);
 	}
 }
 
