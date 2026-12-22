@@ -1,0 +1,2321 @@
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index 5d4ca65..7006155 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -5626,7 +5626,13 @@ nvmf_check_subsystem_active(struct spdk_nvmf_request *req)
+ 
+ 	if (spdk_unlikely(req->cmd->nvmf_cmd.opcode == SPDK_NVME_OPC_FABRIC ||
+ 			  nvmf_qpair_is_admin_queue(qpair))) {
+-		if (sgroup->state != SPDK_NVMF_SUBSYSTEM_ACTIVE) {
++		/* Evariops 0089: a pause may outlast the keep-alive timeout. A Keep Alive changes
++		 * nothing that a pause protects and completes at once: serve it, or the timer that
++		 * it feeds disconnects a host which is alive. */
++		if (sgroup->state != SPDK_NVMF_SUBSYSTEM_ACTIVE &&
++		    !(req->cmd->nvmf_cmd.opcode == SPDK_NVME_OPC_KEEP_ALIVE &&
++		      (sgroup->state == SPDK_NVMF_SUBSYSTEM_PAUSING ||
++		       sgroup->state == SPDK_NVMF_SUBSYSTEM_PAUSED))) {
+ 			/* The subsystem is not currently active. Queue this request. */
+ 			TAILQ_INSERT_TAIL(&sgroup->queued, req, link);
+ 			return false;
+diff --git a/lib/nvmf/nvmf.c b/lib/nvmf/nvmf.c
+index 0199ec6..206825b 100644
+--- a/lib/nvmf/nvmf.c
++++ b/lib/nvmf/nvmf.c
+@@ -2166,6 +2166,7 @@ nvmf_poll_group_resume_subsystem(struct spdk_nvmf_poll_group *group,
+ {
+ 	struct spdk_nvmf_request *req, *tmp;
+ 	struct spdk_nvmf_subsystem_poll_group *sgroup;
++	bool held;
+ 	int rc = 0;
+ 	uint32_t i;
+ 
+@@ -2185,14 +2186,26 @@ nvmf_poll_group_resume_subsystem(struct spdk_nvmf_poll_group *group,
+ 		goto fini;
+ 	}
+ 
++	/* Evariops 0089: the subsystem stays paused under its standing hold: only the namespaces
++	 * that the hold leaves out open again, with their I/O. */
++	held = subsystem->state == SPDK_NVMF_SUBSYSTEM_PAUSED;
++
+ 	for (i = 0; i < sgroup->num_ns; i++) {
+-		sgroup->ns_info[i].state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
++		sgroup->ns_info[i].state = held && i == subsystem->held_nsid - 1 ?
++					   SPDK_NVMF_SUBSYSTEM_PAUSED : SPDK_NVMF_SUBSYSTEM_ACTIVE;
+ 	}
+ 
+-	sgroup->state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
++	if (!held) {
++		sgroup->state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
++	}
+ 
+ 	/* Release all queued requests */
+ 	TAILQ_FOREACH_SAFE(req, &sgroup->queued, link, tmp) {
++		if (held && (req->cmd->nvmf_cmd.opcode == SPDK_NVME_OPC_FABRIC ||
++			     nvmf_qpair_is_admin_queue(req->qpair) ||
++			     req->cmd->nvme_cmd.nsid == subsystem->held_nsid)) {
++			continue;
++		}
+ 		TAILQ_REMOVE(&sgroup->queued, req, link);
+ 		if (spdk_nvmf_request_using_zcopy(req)) {
+ 			spdk_nvmf_request_zcopy_start(req);
+diff --git a/lib/nvmf/nvmf_internal.h b/lib/nvmf/nvmf_internal.h
+index 47db6db..192e67a 100644
+--- a/lib/nvmf/nvmf_internal.h
++++ b/lib/nvmf/nvmf_internal.h
+@@ -361,16 +361,33 @@ struct spdk_nvmf_ctrlr {
+ 
+ #define NVMF_MAX_LISTENERS_PER_SUBSYSTEM	16
+ 
++/* Evariops 0089: what a state change is to the subsystem's standing hold. */
++enum nvmf_subsystem_hold_op {
++	NVMF_SUBSYSTEM_HOLD_KEEP,
++	NVMF_SUBSYSTEM_HOLD_TAKE,
++	NVMF_SUBSYSTEM_HOLD_RELEASE,
++};
++
++typedef void (*nvmf_subsystem_hold_lost_cb)(void *cb_arg);
++
+ struct nvmf_subsystem_state_change_ctx {
+ 	struct spdk_nvmf_subsystem			*subsystem;
+ 	uint32_t					nsid;
++	enum nvmf_subsystem_hold_op			hold_op;
+ 
+ 	enum spdk_nvmf_subsystem_state			original_state;
+ 	enum spdk_nvmf_subsystem_state			requested_state;
+ 	int						status;
+ 	struct spdk_thread				*thread;
+ 
++	/* Evariops 0089: nvmf_subsystem_hold_cancel. Written under the subsystem's mutex. */
++	bool						settled;	/* past cancelling */
++	bool						cancelled;
++	bool						cancelling;	/* on the poll groups */
++	bool						completed;
++
+ 	spdk_nvmf_subsystem_state_change_done		cb_fn;
++	nvmf_subsystem_hold_lost_cb			hold_lost_fn;
+ 	void						*cb_arg;
+ 	TAILQ_ENTRY(nvmf_subsystem_state_change_ctx)	link;
+ };
+@@ -454,6 +471,12 @@ struct spdk_nvmf_subsystem {
+ 	TAILQ_HEAD(, nvmf_subsystem_state_change_ctx)	state_changes;
+ 	/* In-band authentication sequence number, protected by ->mutex */
+ 	uint32_t					auth_seqnum;
++	/* Evariops 0089: the namespace under a standing hold (nvmf_subsystem_hold), or 0. Written
++	 * as the state is, by the state change in progress. */
++	uint32_t					held_nsid;
++	/* Evariops 0089: whom to tell that a stop ended the hold. */
++	nvmf_subsystem_hold_lost_cb			hold_lost_fn;
++	void						*hold_lost_arg;
+ };
+ 
+ extern spdk_nvmf_custom_discovery_filter g_custom_discovery_filter;
+@@ -526,6 +549,27 @@ void nvmf_subsystem_remove_ctrlr(struct spdk_nvmf_subsystem *subsystem,
+ 				 struct spdk_nvmf_ctrlr *ctrlr);
+ void nvmf_subsystem_remove_all_listeners(struct spdk_nvmf_subsystem *subsystem,
+ 		bool stop);
++/*
++ * Evariops 0089: a standing hold. nvmf_subsystem_hold() pauses the subsystem as
++ * spdk_nvmf_subsystem_pause() does, and once paused it stays so for this namespace until
++ * nvmf_subsystem_release(): what the target changes meanwhile between a pause and a resume of its
++ * own (an RPC, a namespace that grows or goes away) takes effect, and its resume leaves the
++ * subsystem paused. The release completes with -ENOENT, and changes nothing, when the subsystem
++ * did not stay paused all along (Evariops 0089). lost_fn is called when the subsystem is stopped
++ * under the hold, before who stopped it knows: nothing may refer to the subsystem after it
++ * (Evariops 0089).
++ */
++int nvmf_subsystem_hold(struct spdk_nvmf_subsystem *subsystem, uint32_t nsid,
++			spdk_nvmf_subsystem_state_change_done cb_fn,
++			nvmf_subsystem_hold_lost_cb lost_fn, void *cb_arg);
++/*
++ * Evariops 0089: gives up the hold being taken, unless it just succeeded. It then completes with an
++ * error: at once when it waits behind another state change, else as soon as the poll groups stopped
++ * waiting for the I/O in flight, and with the subsystem back in the state it had.
++ */
++void nvmf_subsystem_hold_cancel(struct spdk_nvmf_subsystem *subsystem);
++int nvmf_subsystem_release(struct spdk_nvmf_subsystem *subsystem,
++			   spdk_nvmf_subsystem_state_change_done cb_fn, void *cb_arg);
+ struct spdk_nvmf_ctrlr *nvmf_subsystem_get_ctrlr(struct spdk_nvmf_subsystem *subsystem,
+ 		uint16_t cntlid);
+ bool nvmf_subsystem_host_auth_required(struct spdk_nvmf_subsystem *subsystem, const char *hostnqn);
+diff --git a/lib/nvmf/nvmf_pause_rpc.c b/lib/nvmf/nvmf_pause_rpc.c
+index 6952941..57177e7 100644
+--- a/lib/nvmf/nvmf_pause_rpc.c
++++ b/lib/nvmf/nvmf_pause_rpc.c
+@@ -13,6 +13,8 @@
+ #include "spdk/queue.h"
+ #include "spdk/uuid.h"          /* random per-process nonce */
+ 
++#include "nvmf_internal.h"      /* nvmf_subsystem_hold, nvmf_subsystem_release */
++
+ #define PAUSE_TTL_DEFAULT_MS  30000u
+ #define PAUSE_TTL_MAX_MS      60000u    /* 60 s ceiling; keep below the host io_timeout */
+ 
+@@ -21,20 +23,24 @@
+  * there, and nvmf calls a pause's or a resume's completion on the subsystem's
+  * thread, the one that created it, the RPC's. Each access asserts it. */
+ enum paused_state {
++	PSTATE_PAUSING,     /* Evariops 0089: draining, the TTL armed as its deadline */
+ 	PSTATE_PAUSED,      /* standing-paused, TTL armed */
+ 	PSTATE_RESUMING,    /* resume dispatched; freed (ok) or reverted (fail) in the completion cb */
+ };
+ 
++struct rpc_pause_ctx;
++struct rpc_resume_ctx;
++
+ struct paused_subsystem {
+ 	struct spdk_nvmf_subsystem    *subsystem;
+-	struct spdk_nvmf_tgt          *tgt;         /* re-resolve `subsystem` by NQN before the TTL
+-						     * resume dereferences it — a subsystem destroyed
+-						     * while paused would otherwise be a use-after-free */
+ 	char                           nqn[SPDK_NVMF_NQN_MAX_LEN + 1];
+ 	uint32_t                       nsid;
+ 	uint32_t                       ttl_ms;       /* remembered to re-arm the TTL on a failed resume */
+ 	uint64_t                       epoch;        /* identifies this standing pause (barrier token) */
+ 	enum paused_state              state;
++	bool                           lost;         /* stopped meanwhile: `subsystem` is gone */
++	struct rpc_pause_ctx          *pausing;      /* PSTATE_PAUSING: the pause to answer */
++	struct rpc_resume_ctx         *forcing;      /* the forced resume that gave its drain up */
+ 	struct spdk_poller            *ttl_poller;
+ 	TAILQ_ENTRY(paused_subsystem)  link;
+ };
+@@ -115,7 +121,7 @@ paused_begin_resume(struct paused_subsystem *p,
+ 
+ 	spdk_poller_unregister(&p->ttl_poller);   /* resume supersedes the TTL timer */
+ 	p->state = PSTATE_RESUMING;
+-	rc = spdk_nvmf_subsystem_resume(p->subsystem, done, cb_arg);
++	rc = nvmf_subsystem_release(p->subsystem, done, cb_arg);
+ 	if (rc) {
+ 		/* dispatch never started (cb won't fire) → not actually resuming;
+ 		 * revert + re-arm so the entry still self-heals. */
+@@ -125,11 +131,30 @@ paused_begin_resume(struct paused_subsystem *p,
+ 	return rc;
+ }
+ 
++/* Evariops 0089: the subsystem was stopped, and may be freed next, or its target: the entry holds
++ * its raw pointer, and goes first. A resume in flight still needs it, and frees it. */
++static void
++pause_lost(void *cb_arg)
++{
++	struct paused_subsystem *p = cb_arg;
++
++	SPDK_WARNLOG("nvmf pause: %s was stopped, which ended its pause\n", p->nqn);
++	p->lost = true;
++	if (p->state != PSTATE_RESUMING) {
++		paused_entry_free(p);
++	}
++}
++
+ /* ---- TTL auto-resume (leaked-pause self-heal) ---- */
+ static void
+ auto_resume_done(struct spdk_nvmf_subsystem *ss, void *cb_arg, int status)
+ {
+ 	struct paused_subsystem *p = cb_arg;
++	if (status == -ENOENT || p->lost) {
++		SPDK_WARNLOG("nvmf pause: the pause of %s had already ended\n", p->nqn);
++		paused_entry_free(p);
++		return;
++	}
+ 	if (status) {
+ 		/* resume failed; subsystem reverted to Paused → re-arm TTL to retry */
+ 		SPDK_ERRLOG("nvmf pause: auto-resume of %s failed (%s); re-arming TTL\n",
+@@ -146,16 +171,17 @@ static int
+ ttl_expired(void *arg)
+ {
+ 	struct paused_subsystem *p = arg;
+-	/* The registry holds only a raw subsystem pointer; the subsystem may have been
+-	 * stopped/destroyed since the pause was armed. Re-resolve by NQN and confirm
+-	 * identity before touching it — a vanished or replaced subsystem must be dropped,
+-	 * never resumed (that would dereference freed memory). */
+-	if (spdk_nvmf_tgt_find_subsystem(p->tgt, p->nqn) != p->subsystem) {
+-		SPDK_WARNLOG("nvmf pause: subsystem %s gone before TTL; dropping stale pause\n",
+-			     p->nqn);
+-		paused_entry_free(p);
++
++	if (p->state == PSTATE_PAUSING) {
++		/* Evariops 0089: an I/O that its bdev does not complete held the drain, and with it
++		 * the host's other I/O, for as long as it liked. pause_done() answers. */
++		SPDK_WARNLOG("nvmf pause: %s did not drain within %u ms; giving the pause up\n",
++			     p->nqn, p->ttl_ms);
++		spdk_poller_unregister(&p->ttl_poller);
++		nvmf_subsystem_hold_cancel(p->subsystem);
+ 		return SPDK_POLLER_BUSY;
+ 	}
++
+ 	/* one-shot: paused_begin_resume unregisters this poller (or, on the rare
+ 	 * dispatch failure, re-arms a fresh one). */
+ 	if (paused_begin_resume(p, auto_resume_done, p)) {
+@@ -171,12 +197,6 @@ struct rpc_pause_ctx {
+ 	char     *tgt_name;
+ 	uint32_t  nsid;          /* 0 => resolve to first namespace */
+ 	uint32_t  ttl_ms;
+-	struct spdk_nvmf_tgt *tgt;
+-	struct spdk_nvmf_subsystem *subsystem;
+-	/* Registry entry preallocated before the pause is dispatched: a Paused
+-	 * subsystem must always end up with an entry and a TTL, so the allocation
+-	 * has to be able to fail before the drain, never after it. */
+-	struct paused_subsystem *prealloc;
+ };
+ 
+ static const struct spdk_json_object_decoder rpc_pause_decoders[] = {
+@@ -189,39 +209,15 @@ static const struct spdk_json_object_decoder rpc_pause_decoders[] = {
+ static void
+ rpc_pause_ctx_free(struct rpc_pause_ctx *ctx)
+ {
+-	free(ctx->prealloc);	/* NULL once consumed by pause_done */
+ 	free(ctx->nqn); free(ctx->tgt_name); free(ctx);
+ }
+ 
+ static void
+-pause_done(struct spdk_nvmf_subsystem *ss, void *cb_arg, int status)
++pause_send_ack(struct paused_subsystem *p, struct rpc_pause_ctx *ctx)
+ {
+-	struct rpc_pause_ctx *ctx = cb_arg;
+-	struct paused_subsystem *p;
+ 	struct spdk_json_write_ctx *w;
++	char tok[48];
+ 
+-	if (status) {
+-		spdk_jsonrpc_send_error_response_fmt(ctx->request, status,
+-			"pause failed: %s", spdk_strerror(-status));
+-		rpc_pause_ctx_free(ctx);
+-		return;
+-	}
+-	/* Drain certified: in-flight I/O complete, new I/O now queued target-side. */
+-	p = paused_find(ss);
+-	if (p == NULL) {
+-		/* Preallocated before dispatch, so there is no allocation failure to
+-		 * handle here. */
+-		p = ctx->prealloc;
+-		ctx->prealloc = NULL;
+-		assert(p != NULL);
+-		p->subsystem = ss;
+-		p->tgt = ctx->tgt;
+-		p->nsid = ctx->nsid;
+-		p->epoch = ++g_epoch;   /* new barrier → new token */
+-		snprintf(p->nqn, sizeof(p->nqn), "%s", spdk_nvmf_subsystem_get_nqn(ss));
+-		TAILQ_INSERT_TAIL(&g_paused, p, link);
+-	}
+-	p->state  = PSTATE_PAUSED;
+ 	p->ttl_ms = ctx->ttl_ms;
+ 	paused_arm_ttl(p);   /* (re-)arm — refresh deadline on idempotent re-pause */
+ 
+@@ -231,16 +227,47 @@ pause_done(struct spdk_nvmf_subsystem *ss, void *cb_arg, int status)
+ 	spdk_json_write_named_uint32(w, "nsid", p->nsid);
+ 	spdk_json_write_named_bool(w, "paused", true);
+ 	spdk_json_write_named_uint32(w, "ttl_ms", ctx->ttl_ms);
+-	{
+-		char tok[48];
+-		snprintf(tok, sizeof(tok), "%" PRIu64 ":%" PRIu64, g_instance, p->epoch);
+-		spdk_json_write_named_string(w, "token", tok);
+-	}
++	snprintf(tok, sizeof(tok), "%" PRIu64 ":%" PRIu64, g_instance, p->epoch);
++	spdk_json_write_named_string(w, "token", tok);
+ 	spdk_json_write_object_end(w);
+ 	spdk_jsonrpc_end_result(ctx->request, w);
+ 	rpc_pause_ctx_free(ctx);
+ }
+ 
++static void forced_resume_go_on(struct paused_subsystem *p, int pause_status);
++
++static void
++pause_done(struct spdk_nvmf_subsystem *ss, void *cb_arg, int status)
++{
++	struct paused_subsystem *p = cb_arg;
++	struct rpc_pause_ctx *ctx = p->pausing;
++
++	p->pausing = NULL;
++	if (status == 0) {
++		/* Drain certified: in-flight I/O complete, new I/O now queued target-side. */
++		p->state = PSTATE_PAUSED;
++		p->epoch = ++g_epoch;   /* new barrier → new token */
++		pause_send_ack(p, ctx);
++	} else {
++		if (p->forcing != NULL) {
++			spdk_jsonrpc_send_error_response(ctx->request, -ECANCELED,
++				"pause given up while draining: forced resume");
++		} else if (p->ttl_poller == NULL) {
++			spdk_jsonrpc_send_error_response_fmt(ctx->request, -ETIMEDOUT,
++				"pause given up: no drain within ttl_ms (%u)", p->ttl_ms);
++		} else {
++			spdk_jsonrpc_send_error_response_fmt(ctx->request, status,
++				"pause failed: %s", spdk_strerror(-status));
++		}
++		rpc_pause_ctx_free(ctx);
++	}
++	if (p->forcing != NULL) {
++		forced_resume_go_on(p, status);
++	} else if (status != 0) {
++		paused_entry_free(p);
++	}
++}
++
+ static void
+ rpc_nvmf_subsystem_pause(struct spdk_jsonrpc_request *request,
+ 			 const struct spdk_json_val *params)
+@@ -281,11 +308,9 @@ rpc_nvmf_subsystem_pause(struct spdk_jsonrpc_request *request,
+ 	tgt = spdk_nvmf_get_tgt(ctx->tgt_name);   /* NULL name => the single default tgt */
+ 	if (!tgt) { spdk_jsonrpc_send_error_response(request, -ENODEV, "target not found");
+ 		    rpc_pause_ctx_free(ctx); return; }
+-	ctx->tgt = tgt;
+ 	ss = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
+ 	if (!ss)  { spdk_jsonrpc_send_error_response(request, -ENOENT, "subsystem not found");
+ 		    rpc_pause_ctx_free(ctx); return; }
+-	ctx->subsystem = ss;
+ 
+ 	/* nsid 0 → drain the backing namespace (our replicas expose exactly one) */
+ 	if (ctx->nsid == 0) {
+@@ -300,6 +325,14 @@ rpc_nvmf_subsystem_pause(struct spdk_jsonrpc_request *request,
+ 		return;
+ 	}
+ 
++	/* Evariops 0089: nor is a pause for a namespace that is not there. */
++	if (spdk_nvmf_subsystem_get_ns(ss, ctx->nsid) == NULL) {
++		spdk_jsonrpc_send_error_response_fmt(request, -EINVAL,
++			"subsystem has no namespace %u to drain", ctx->nsid);
++		rpc_pause_ctx_free(ctx);
++		return;
++	}
++
+ 	/* Audit the call: this pauses host I/O to a whole subsystem. */
+ 	{
+ 		char detail[320];
+@@ -309,34 +342,52 @@ rpc_nvmf_subsystem_pause(struct spdk_jsonrpc_request *request,
+ 		spdk_jsonrpc_request_audit(request, "nvmf_subsystem_pause", detail);
+ 	}
+ 
+-	/* Preallocate the registry entry so this can fail before the drain starts. */
+-	ctx->prealloc = calloc(1, sizeof(*ctx->prealloc));
+-	if (ctx->prealloc == NULL) {
+-		spdk_jsonrpc_send_error_response(request,
+-			SPDK_JSONRPC_ERROR_INTERNAL_ERROR, "out of memory");
+-		rpc_pause_ctx_free(ctx);
+-		return;
+-	}
+-
+ 	/* idempotent re-pause: already standing-paused → refresh TTL + ack.
+ 	 * But if a resume is in flight, the subsystem is leaving Paused: refuse with
+ 	 * -EAGAIN rather than ack a false barrier. */
+ 	p = paused_find(ss);
+ 	if (p != NULL) {
+-		if (p->state == PSTATE_RESUMING) {
+-			spdk_jsonrpc_send_error_response(request, -EAGAIN,
+-				"resume in progress; retry");
++		if (p->state == PSTATE_PAUSED && p->nsid != ctx->nsid) {
++			/* Evariops 0089: the pause that stands drained another namespace. */
++			spdk_jsonrpc_send_error_response_fmt(request, -EBUSY,
++				"already paused for namespace %u; resume it first", p->nsid);
+ 			rpc_pause_ctx_free(ctx);
+ 			return;
+ 		}
+-		pause_done(ss, ctx, 0);   /* refresh TTL + ack (no re-drain) */
++		if (p->state == PSTATE_PAUSED) {
++			pause_send_ack(p, ctx);   /* no re-drain */
++			return;
++		}
++		spdk_jsonrpc_send_error_response(request, -EAGAIN, p->state == PSTATE_PAUSING ?
++			"pause in progress; retry" : "resume in progress; retry");
++		rpc_pause_ctx_free(ctx);
+ 		return;
+ 	}
+ 
+-	rc = spdk_nvmf_subsystem_pause(ss, ctx->nsid, pause_done, ctx);
++	/* Evariops 0089: the entry and its TTL exist before the drain starts, so that nothing can
++	 * hold the host's I/O without a deadline, or out of a forced resume's reach. */
++	p = calloc(1, sizeof(*p));
++	if (p == NULL) {
++		spdk_jsonrpc_send_error_response(request,
++			SPDK_JSONRPC_ERROR_INTERNAL_ERROR, "out of memory");
++		rpc_pause_ctx_free(ctx);
++		return;
++	}
++	p->subsystem = ss;
++	p->nsid = ctx->nsid;
++	p->ttl_ms = ctx->ttl_ms;
++	p->state = PSTATE_PAUSING;
++	p->pausing = ctx;
++	snprintf(p->nqn, sizeof(p->nqn), "%s", spdk_nvmf_subsystem_get_nqn(ss));
++	TAILQ_INSERT_TAIL(&g_paused, p, link);
++	paused_arm_ttl(p);
++
++	/* Evariops 0089: a hold, which the target's own pause/resume pairs leave standing. */
++	rc = nvmf_subsystem_hold(ss, ctx->nsid, pause_done, pause_lost, p);
+ 	if (rc) {
+ 		spdk_jsonrpc_send_error_response_fmt(request, rc,
+ 			"pause dispatch failed: %s", spdk_strerror(-rc));
++		paused_entry_free(p);
+ 		rpc_pause_ctx_free(ctx);
+ 	}
+ }
+@@ -354,7 +405,7 @@ struct rpc_resume_ctx {
+ 	 * resume then reports resumed:false / barrier_intact:false, so its saga fails
+ 	 * cleanly and replays instead of trusting a broken freeze. */
+ 	bool  force;
+-	bool  barrier_intact;           /* computed at dispatch, reported in resume_done */
++	bool  barrier_intact;           /* the token matched; resume_done reports it */
+ 	struct paused_subsystem *entry;
+ };
+ 
+@@ -371,13 +422,38 @@ rpc_resume_ctx_free(struct rpc_resume_ctx *ctx)
+ 	free(ctx->nqn); free(ctx->tgt_name); free(ctx->token); free(ctx);
+ }
+ 
++static void
++resume_send_result(struct spdk_jsonrpc_request *request, bool resumed, bool barrier_intact)
++{
++	struct spdk_json_write_ctx *w = spdk_jsonrpc_begin_result(request);
++	spdk_json_write_object_begin(w);
++	spdk_json_write_named_bool(w, "resumed", resumed);
++	spdk_json_write_named_bool(w, "barrier_intact", barrier_intact);
++	spdk_json_write_object_end(w);
++	spdk_jsonrpc_end_result(request, w);
++}
++
++static void
++resume_send_noop(struct spdk_jsonrpc_request *request)
++{
++	resume_send_result(request, false, false);
++}
++
+ static void
+ resume_done(struct spdk_nvmf_subsystem *ss, void *cb_arg, int status)
+ {
+ 	struct rpc_resume_ctx *ctx = cb_arg;
+ 	struct paused_subsystem *p = ctx->entry;
+-	struct spdk_json_write_ctx *w;
+ 
++	if (status == -ENOENT || p->lost) {
++		/* Evariops 0089: the subsystem's own history says the freeze did not last until
++		 * now, whatever this registry holds. */
++		SPDK_WARNLOG("nvmf pause: the pause of %s had already ended\n", p->nqn);
++		paused_entry_free(p);
++		resume_send_noop(ctx->request);
++		rpc_resume_ctx_free(ctx);
++		return;
++	}
+ 	if (status) {
+ 		/* resume failed; subsystem reverted to Paused. Keep the entry but
+ 		 * re-arm its TTL so a lost retry still self-heals. */
+@@ -389,24 +465,69 @@ resume_done(struct spdk_nvmf_subsystem *ss, void *cb_arg, int status)
+ 		return;
+ 	}
+ 	paused_entry_free(p);
+-	w = spdk_jsonrpc_begin_result(ctx->request);
+-	spdk_json_write_object_begin(w);
+-	spdk_json_write_named_bool(w, "resumed", true);
+-	spdk_json_write_named_bool(w, "barrier_intact", ctx->barrier_intact);
+-	spdk_json_write_object_end(w);
+-	spdk_jsonrpc_end_result(ctx->request, w);
++	resume_send_result(ctx->request, true, ctx->barrier_intact);
+ 	rpc_resume_ctx_free(ctx);
+ }
+ 
++/* Evariops 0089: the drain that this forced resume gave up has ended, one way or the other. */
+ static void
+-resume_send_noop(struct spdk_jsonrpc_request *request)
++forced_resume_go_on(struct paused_subsystem *p, int pause_status)
+ {
+-	struct spdk_json_write_ctx *w = spdk_jsonrpc_begin_result(request);
+-	spdk_json_write_object_begin(w);
+-	spdk_json_write_named_bool(w, "resumed", false);
+-	spdk_json_write_named_bool(w, "barrier_intact", false);
+-	spdk_json_write_object_end(w);
+-	spdk_jsonrpc_end_result(request, w);
++	struct rpc_resume_ctx *ctx = p->forcing;
++	struct spdk_nvmf_subsystem *ss = p->subsystem;
++	int rc;
++
++	p->forcing = NULL;
++	if (pause_status == 0) {
++		/* The drain had just succeeded: the pause stands, and ends as any other. */
++		rc = paused_begin_resume(p, resume_done, ctx);
++		if (rc == 0) {
++			return;
++		}
++		spdk_jsonrpc_send_error_response_fmt(ctx->request, rc,
++			"resume dispatch failed: %s", spdk_strerror(-rc));
++	} else {
++		paused_entry_free(p);
++		if (ss->state == SPDK_NVMF_SUBSYSTEM_ACTIVE) {
++			resume_send_result(ctx->request, true, false);
++		} else {
++			spdk_jsonrpc_send_error_response(ctx->request, -EAGAIN,
++				"pause given up; another change still holds the subsystem");
++		}
++	}
++	rpc_resume_ctx_free(ctx);
++}
++
++/* "<instance>:<epoch>", and nothing else. */
++static bool
++token_parse(const char *token, uint64_t *instance, uint64_t *epoch)
++{
++	int end = 0;
++
++	return strspn(token, "0123456789:") == strlen(token) &&
++	       sscanf(token, "%" SCNu64 ":%" SCNu64 "%n", instance, epoch, &end) == 2 &&
++	       token[end] == '\0';
++}
++
++/* Evariops 0089: every resume thaws a host's I/O, or shows that somebody thought it frozen. The
++ * token as parsed: the caller's own text would write what it likes into the log. */
++static void
++resume_audit(const struct rpc_resume_ctx *ctx, const struct paused_subsystem *p, bool have_token,
++	     uint64_t tok_inst, uint64_t tok_epoch)
++{
++	char detail[448], token[48] = "none", standing[48] = "none";
++
++	if (have_token) {
++		snprintf(token, sizeof(token), "%" PRIu64 ":%" PRIu64, tok_inst, tok_epoch);
++	}
++	if (p != NULL && p->state == PSTATE_PAUSING) {
++		snprintf(standing, sizeof(standing), "draining");
++	} else if (p != NULL) {
++		snprintf(standing, sizeof(standing), "%" PRIu64 ":%" PRIu64, g_instance, p->epoch);
++	}
++	snprintf(detail, sizeof(detail), "nqn=%s force=%s token=%s standing=%s", ctx->nqn,
++		 ctx->force ? "true" : "false", token, standing);
++	spdk_jsonrpc_request_audit(ctx->request, "nvmf_subsystem_resume", detail);
+ }
+ 
+ static void
+@@ -442,10 +563,18 @@ rpc_nvmf_subsystem_resume(struct spdk_jsonrpc_request *request,
+ 	if (!ss)  { spdk_jsonrpc_send_error_response(request, -ENOENT, "subsystem not found");
+ 		    rpc_resume_ctx_free(ctx); return; }
+ 
+-	have_token = ctx->token != NULL &&
+-		     sscanf(ctx->token, "%" SCNu64 ":%" SCNu64, &tok_inst, &tok_epoch) == 2;
++	/* Evariops 0089: a token that is none names no pause: its caller lost its own, and the one
++	 * that stands may be another's. */
++	have_token = ctx->token != NULL && !ctx->force;
++	if (have_token && !token_parse(ctx->token, &tok_inst, &tok_epoch)) {
++		spdk_jsonrpc_send_error_response(request, -EINVAL,
++			"malformed token; omit it to resume whatever pause stands");
++		rpc_resume_ctx_free(ctx);
++		return;
++	}
+ 
+ 	p = paused_find(ss);
++	resume_audit(ctx, p, have_token, tok_inst, tok_epoch);
+ 	if (p == NULL || p->state == PSTATE_RESUMING) {
+ 		/* already resumed / TTL-healed / crash-cleared, or a resume is already in
+ 		 * flight → idempotent no-op. Bailing here (not dispatching) is what stops a
+@@ -455,21 +584,41 @@ rpc_nvmf_subsystem_resume(struct spdk_jsonrpc_request *request,
+ 		return;
+ 	}
+ 
+-	/* Evariops 0020: force-resume whatever barrier is standing. Loud and audited —
++	/* Evariops 0020: force-resume whatever barrier is standing. Loud —
+ 	 * this deliberately breaks a live barrier, whose own tokened resume reports it. */
+-	if (ctx->force) {
++	if (ctx->force && p->state == PSTATE_PAUSED) {
+ 		SPDK_WARNLOG("nvmf pause: FORCED resume of %s (fence path) — standing "
+ 			     "barrier epoch %" PRIu64 " is broken by design\n",
+ 			     ctx->nqn, p->epoch);
+-		spdk_jsonrpc_request_audit(request, "nvmf_subsystem_resume",
+-					   "forced (fence path)");
+-		have_token = false;
++	}
++
++	/* Evariops 0089: no token exists yet for a pause that still drains: one given here is an
++	 * older barrier's, which has ended. Without a token, only force gives the drain up. */
++	if (p->state == PSTATE_PAUSING && !have_token) {
++		if (!ctx->force) {
++			spdk_jsonrpc_send_error_response(request, -EAGAIN,
++				"pause in progress; retry, or force");
++			rpc_resume_ctx_free(ctx);
++			return;
++		}
++		if (p->forcing != NULL) {
++			spdk_jsonrpc_send_error_response(request, -EAGAIN,
++				"resume in progress; retry");
++			rpc_resume_ctx_free(ctx);
++			return;
++		}
++		SPDK_WARNLOG("nvmf pause: FORCED resume of %s (fence path) gives up a pause that "
++			     "still drains\n", ctx->nqn);
++		p->forcing = ctx;
++		nvmf_subsystem_hold_cancel(ss);
++		return;
+ 	}
+ 
+ 	/* With a pinned token, only resume the *matching* standing pause: a mismatch means
+ 	 * our barrier already ended (TTL, crash, someone else) and a different one may now
+ 	 * be live — report it broken and leave that one untouched. */
+-	intact = !have_token || (tok_inst == g_instance && tok_epoch == p->epoch);
++	intact = !have_token || (p->state == PSTATE_PAUSED && tok_inst == g_instance &&
++				 tok_epoch == p->epoch);
+ 	if (have_token && !intact) {
+ 		resume_send_noop(request);
+ 		rpc_resume_ctx_free(ctx);
+diff --git a/lib/nvmf/subsystem.c b/lib/nvmf/subsystem.c
+index 7875354..4fa2843 100644
+--- a/lib/nvmf/subsystem.c
++++ b/lib/nvmf/subsystem.c
+@@ -751,6 +751,11 @@ nvmf_subsystem_set_state(struct spdk_nvmf_subsystem *subsystem,
+ 		    state == SPDK_NVMF_SUBSYSTEM_PAUSING) {
+ 			expected_old_state = SPDK_NVMF_SUBSYSTEM_RESUMING;
+ 		}
++		/* Evariops 0089: this is for a pause given up before its drain ended. */
++		if (actual_old_state == SPDK_NVMF_SUBSYSTEM_PAUSING &&
++		    state == SPDK_NVMF_SUBSYSTEM_RESUMING) {
++			expected_old_state = SPDK_NVMF_SUBSYSTEM_PAUSING;
++		}
+ 		/* This is for the case when stopping paused subsystem */
+ 		if (actual_old_state == SPDK_NVMF_SUBSYSTEM_PAUSED &&
+ 		    state == SPDK_NVMF_SUBSYSTEM_DEACTIVATING) {
+@@ -760,6 +765,11 @@ nvmf_subsystem_set_state(struct spdk_nvmf_subsystem *subsystem,
+ 		__atomic_compare_exchange_n(&subsystem->state, &actual_old_state, state, false,
+ 					    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+ 	}
++	/* Evariops 0089: a hold stands on the PAUSED state: it ends with it, whoever ends it. */
++	if (actual_old_state == expected_old_state &&
++	    (state == SPDK_NVMF_SUBSYSTEM_ACTIVE || state == SPDK_NVMF_SUBSYSTEM_INACTIVE)) {
++		subsystem->held_nsid = 0;
++	}
+ 	return actual_old_state - expected_old_state;
+ }
+ 
+@@ -770,6 +780,7 @@ _nvmf_subsystem_state_change_complete(void *_ctx)
+ {
+ 	struct nvmf_subsystem_state_change_ctx *next, *ctx = _ctx;
+ 	struct spdk_nvmf_subsystem *subsystem = ctx->subsystem;
++	nvmf_subsystem_hold_lost_cb lost_fn;
+ 
+ 	pthread_mutex_lock(&subsystem->mutex);
+ 	assert(TAILQ_FIRST(&subsystem->state_changes) == ctx);
+@@ -777,6 +788,15 @@ _nvmf_subsystem_state_change_complete(void *_ctx)
+ 	next = TAILQ_FIRST(&subsystem->state_changes);
+ 	pthread_mutex_unlock(&subsystem->mutex);
+ 
++	/* Evariops 0089: before cb_fn, which may destroy the subsystem. */
++	if (subsystem->hold_lost_fn != NULL && subsystem->held_nsid == 0) {
++		lost_fn = subsystem->hold_lost_fn;
++		subsystem->hold_lost_fn = NULL;
++		if (ctx->hold_op != NVMF_SUBSYSTEM_HOLD_RELEASE) {
++			lost_fn(subsystem->hold_lost_arg);
++		}
++	}
++
+ 	if (ctx->cb_fn != NULL) {
+ 		ctx->cb_fn(subsystem, ctx->cb_arg, ctx->status);
+ 	}
+@@ -790,8 +810,37 @@ _nvmf_subsystem_state_change_complete(void *_ctx)
+ static void
+ nvmf_subsystem_state_change_complete(struct nvmf_subsystem_state_change_ctx *ctx, int status)
+ {
++	bool cancelling;
++
++	if (status == 0 && ctx->hold_op == NVMF_SUBSYSTEM_HOLD_TAKE) {
++		ctx->subsystem->held_nsid = ctx->nsid;
++		ctx->subsystem->hold_lost_fn = ctx->hold_lost_fn;
++		ctx->subsystem->hold_lost_arg = ctx->cb_arg;
++	}
++
++	pthread_mutex_lock(&ctx->subsystem->mutex);
+ 	ctx->status = status;
+-	spdk_thread_exec_msg(ctx->thread, _nvmf_subsystem_state_change_complete, ctx);
++	ctx->completed = true;
++	cancelling = ctx->cancelling;
++	pthread_mutex_unlock(&ctx->subsystem->mutex);
++	/* Evariops 0089: its cancellation, still on the poll groups, completes it: no other change
++	 * starts before, whose drain it would end. */
++	if (!cancelling) {
++		spdk_thread_exec_msg(ctx->thread, _nvmf_subsystem_state_change_complete, ctx);
++	}
++}
++
++/* Evariops 0089: the change's result is known, unless it was cancelled before. */
++static int
++subsystem_state_change_settle(struct nvmf_subsystem_state_change_ctx *ctx, int status)
++{
++	pthread_mutex_lock(&ctx->subsystem->mutex);
++	ctx->settled = true;
++	if (status == 0 && ctx->cancelled) {
++		status = -ECANCELED;
++	}
++	pthread_mutex_unlock(&ctx->subsystem->mutex);
++	return status;
+ }
+ 
+ static void
+@@ -817,6 +866,7 @@ subsystem_state_change_done(struct spdk_io_channel_iter *i, int status)
+ 	SPDK_DTRACE_PROBE4(nvmf_subsystem_change_state_done, ctx->subsystem->subnqn,
+ 			   ctx->requested_state, ctx->original_state, status);
+ 
++	status = subsystem_state_change_settle(ctx, status);
+ 	if (status == 0) {
+ 		status = nvmf_subsystem_set_state(ctx->subsystem, ctx->requested_state);
+ 		if (status) {
+@@ -845,12 +895,12 @@ out:
+ }
+ 
+ static void
+-subsystem_pause_ns_drain_done(struct spdk_io_channel_iter *i, int status)
++subsystem_state_unchanged_done(struct spdk_io_channel_iter *i, int status)
+ {
+ 	struct nvmf_subsystem_state_change_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
+ 
+ 	/* No subsystem transition happened, so just report completion. */
+-	nvmf_subsystem_state_change_complete(ctx, status);
++	nvmf_subsystem_state_change_complete(ctx, subsystem_state_change_settle(ctx, status));
+ }
+ 
+ static void
+@@ -886,11 +936,19 @@ subsystem_state_change_on_pg(struct spdk_io_channel_iter *i)
+ 	case SPDK_NVMF_SUBSYSTEM_ACTIVE:
+ 		if (ctx->subsystem->state == SPDK_NVMF_SUBSYSTEM_ACTIVATING) {
+ 			nvmf_poll_group_add_subsystem(group, ctx->subsystem, subsystem_state_change_continue, i);
+-		} else if (ctx->subsystem->state == SPDK_NVMF_SUBSYSTEM_RESUMING) {
++		} else if (ctx->subsystem->state == SPDK_NVMF_SUBSYSTEM_RESUMING ||
++			   ctx->subsystem->state == SPDK_NVMF_SUBSYSTEM_PAUSED) {
++			/* Paused: a standing hold keeps it so (Evariops 0089). */
+ 			nvmf_poll_group_resume_subsystem(group, ctx->subsystem, subsystem_state_change_continue, i);
+ 		}
+ 		break;
+ 	case SPDK_NVMF_SUBSYSTEM_PAUSED:
++		/* Evariops 0089: a drain that starts before this is seen is one that
++		 * subsystem_cancel_drain_on_pg(), still to run here, ends. */
++		if (__atomic_load_n(&ctx->cancelled, __ATOMIC_ACQUIRE)) {
++			subsystem_state_change_continue(i, -ECANCELED);
++			break;
++		}
+ 		nvmf_poll_group_pause_subsystem(group, ctx->subsystem, ctx->nsid, subsystem_state_change_continue,
+ 						i);
+ 		break;
+@@ -910,6 +968,13 @@ nvmf_subsystem_do_state_change(struct nvmf_subsystem_state_change_ctx *ctx)
+ 	SPDK_DTRACE_PROBE3(nvmf_subsystem_change_state, subsystem->subnqn,
+ 			   ctx->requested_state, subsystem->state);
+ 
++	/* Evariops 0089: the hold ended with the PAUSED state it stood on. Nothing is left to
++	 * release, and the state is whoever's that ended it. */
++	if (ctx->hold_op == NVMF_SUBSYSTEM_HOLD_RELEASE && subsystem->held_nsid == 0) {
++		nvmf_subsystem_state_change_complete(ctx, -ENOENT);
++		return;
++	}
++
+ 	/* If we are already in the requested state, just call the callback
+ 	 * immediately. The one exception is a pause that targets a specific
+ 	 * namespace: a previous state change may have left the subsystem PAUSED
+@@ -925,13 +990,29 @@ nvmf_subsystem_do_state_change(struct nvmf_subsystem_state_change_ctx *ctx)
+ 			spdk_for_each_channel(subsystem->tgt,
+ 					      subsystem_state_change_on_pg,
+ 					      ctx,
+-					      subsystem_pause_ns_drain_done);
++					      subsystem_state_unchanged_done);
+ 			return;
+ 		}
+ 		nvmf_subsystem_state_change_complete(ctx, 0);
+ 		return;
+ 	}
+ 
++	if (ctx->hold_op == NVMF_SUBSYSTEM_HOLD_RELEASE) {
++		/* Evariops 0089: a release that fails pauses the held namespace again. */
++		ctx->nsid = subsystem->held_nsid;
++	} else if (ctx->requested_state == SPDK_NVMF_SUBSYSTEM_ACTIVE &&
++		   subsystem->held_nsid != 0 &&
++		   subsystem->state == SPDK_NVMF_SUBSYSTEM_PAUSED) {
++		/* Evariops 0089: only its release ends a standing hold. The poll groups take what
++		 * changed and open the other namespaces; the subsystem stays paused. */
++		ctx->original_state = SPDK_NVMF_SUBSYSTEM_PAUSED;
++		spdk_for_each_channel(subsystem->tgt,
++				      subsystem_state_change_on_pg,
++				      ctx,
++				      subsystem_state_unchanged_done);
++		return;
++	}
++
+ 	intermediate_state = nvmf_subsystem_get_intermediate_state(subsystem->state,
+ 			     ctx->requested_state);
+ 	assert(intermediate_state != SPDK_NVMF_SUBSYSTEM_NUM_STATES);
+@@ -956,7 +1037,9 @@ nvmf_subsystem_state_change(struct spdk_nvmf_subsystem *subsystem,
+ 			    enum spdk_nvmf_subsystem_state requested_state,
+ 			    spdk_nvmf_subsystem_state_change_done cb_fn,
+ 			    void *cb_arg,
+-			    bool prepare_for_destroy)
++			    bool prepare_for_destroy,
++			    enum nvmf_subsystem_hold_op hold_op,
++			    nvmf_subsystem_hold_lost_cb hold_lost_fn)
+ {
+ 	struct nvmf_subsystem_state_change_ctx *ctx;
+ 	struct spdk_thread *thread;
+@@ -976,6 +1059,8 @@ nvmf_subsystem_state_change(struct spdk_nvmf_subsystem *subsystem,
+ 	ctx->subsystem = subsystem;
+ 	ctx->nsid = nsid;
+ 	ctx->requested_state = requested_state;
++	ctx->hold_op = hold_op;
++	ctx->hold_lost_fn = hold_lost_fn;
+ 	ctx->cb_fn = cb_fn;
+ 	ctx->cb_arg = cb_arg;
+ 	ctx->thread = thread;
+@@ -1009,7 +1094,7 @@ spdk_nvmf_subsystem_start(struct spdk_nvmf_subsystem *subsystem,
+ 			  void *cb_arg)
+ {
+ 	return nvmf_subsystem_state_change(subsystem, 0, SPDK_NVMF_SUBSYSTEM_ACTIVE, cb_fn, cb_arg,
+-					   false);
++					   false, NVMF_SUBSYSTEM_HOLD_KEEP, NULL);
+ }
+ 
+ int
+@@ -1018,7 +1103,7 @@ spdk_nvmf_subsystem_stop(struct spdk_nvmf_subsystem *subsystem,
+ 			 void *cb_arg)
+ {
+ 	return nvmf_subsystem_state_change(subsystem, 0, SPDK_NVMF_SUBSYSTEM_INACTIVE, cb_fn, cb_arg,
+-					   false);
++					   false, NVMF_SUBSYSTEM_HOLD_KEEP, NULL);
+ }
+ 
+ int
+@@ -1027,7 +1112,7 @@ spdk_nvmf_subsystem_stop_for_destroy(struct spdk_nvmf_subsystem *subsystem,
+ 				     void *cb_arg)
+ {
+ 	return nvmf_subsystem_state_change(subsystem, 0, SPDK_NVMF_SUBSYSTEM_INACTIVE, cb_fn, cb_arg,
+-					   true);
++					   true, NVMF_SUBSYSTEM_HOLD_KEEP, NULL);
+ }
+ 
+ int
+@@ -1036,8 +1121,8 @@ spdk_nvmf_subsystem_pause(struct spdk_nvmf_subsystem *subsystem,
+ 			  spdk_nvmf_subsystem_state_change_done cb_fn,
+ 			  void *cb_arg)
+ {
+-	return nvmf_subsystem_state_change(subsystem, nsid, SPDK_NVMF_SUBSYSTEM_PAUSED, cb_fn, cb_arg,
+-					   false);
++	return nvmf_subsystem_state_change(subsystem, nsid, SPDK_NVMF_SUBSYSTEM_PAUSED, cb_fn,
++					   cb_arg, false, NVMF_SUBSYSTEM_HOLD_KEEP, NULL);
+ }
+ 
+ int
+@@ -1046,7 +1131,103 @@ spdk_nvmf_subsystem_resume(struct spdk_nvmf_subsystem *subsystem,
+ 			   void *cb_arg)
+ {
+ 	return nvmf_subsystem_state_change(subsystem, 0, SPDK_NVMF_SUBSYSTEM_ACTIVE, cb_fn, cb_arg,
+-					   false);
++					   false, NVMF_SUBSYSTEM_HOLD_KEEP, NULL);
++}
++
++int
++nvmf_subsystem_hold(struct spdk_nvmf_subsystem *subsystem, uint32_t nsid,
++		    spdk_nvmf_subsystem_state_change_done cb_fn,
++		    nvmf_subsystem_hold_lost_cb lost_fn, void *cb_arg)
++{
++	assert(nsid != 0);
++	return nvmf_subsystem_state_change(subsystem, nsid, SPDK_NVMF_SUBSYSTEM_PAUSED, cb_fn,
++					   cb_arg, false, NVMF_SUBSYSTEM_HOLD_TAKE, lost_fn);
++}
++
++static void
++subsystem_cancel_drain_on_pg(struct spdk_io_channel_iter *i)
++{
++	struct nvmf_subsystem_state_change_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
++	struct spdk_io_channel *ch = spdk_io_channel_iter_get_channel(i);
++	struct spdk_nvmf_poll_group *group = spdk_io_channel_get_ctx(ch);
++	struct spdk_nvmf_subsystem_poll_group *sgroup;
++	spdk_nvmf_poll_group_mod_done cb_fn;
++	void *cb_arg;
++
++	if (ctx->subsystem->id < group->num_sgroups) {
++		sgroup = &group->sgroups[ctx->subsystem->id];
++		if (sgroup->state == SPDK_NVMF_SUBSYSTEM_PAUSING) {
++			/* It admits nothing until it is resumed, as if it had drained. */
++			sgroup->state = SPDK_NVMF_SUBSYSTEM_PAUSED;
++			cb_fn = sgroup->cb_fn;
++			cb_arg = sgroup->cb_arg;
++			sgroup->cb_fn = NULL;
++			sgroup->cb_arg = NULL;
++			cb_fn(cb_arg, -ECANCELED);
++		}
++	}
++	spdk_for_each_channel_continue(i, 0);
++}
++
++static void
++subsystem_cancel_drain_done(struct spdk_io_channel_iter *i, int status)
++{
++	struct nvmf_subsystem_state_change_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
++	bool completed;
++
++	pthread_mutex_lock(&ctx->subsystem->mutex);
++	ctx->cancelling = false;
++	completed = ctx->completed;
++	pthread_mutex_unlock(&ctx->subsystem->mutex);
++	if (completed) {
++		spdk_thread_exec_msg(ctx->thread, _nvmf_subsystem_state_change_complete, ctx);
++	}
++}
++
++void
++nvmf_subsystem_hold_cancel(struct spdk_nvmf_subsystem *subsystem)
++{
++	struct nvmf_subsystem_state_change_ctx *ctx;
++	bool waiting;
++
++	pthread_mutex_lock(&subsystem->mutex);
++	TAILQ_FOREACH(ctx, &subsystem->state_changes, link) {
++		if (ctx->hold_op == NVMF_SUBSYSTEM_HOLD_TAKE) {
++			break;
++		}
++	}
++	if (ctx == NULL || ctx->settled || ctx->cancelled) {
++		pthread_mutex_unlock(&subsystem->mutex);
++		return;
++	}
++	waiting = ctx != TAILQ_FIRST(&subsystem->state_changes);
++	if (waiting) {
++		TAILQ_REMOVE(&subsystem->state_changes, ctx, link);
++	} else {
++		ctx->cancelling = true;
++	}
++	__atomic_store_n(&ctx->cancelled, true, __ATOMIC_RELEASE);
++	pthread_mutex_unlock(&subsystem->mutex);
++
++	if (waiting) {
++		if (ctx->cb_fn != NULL) {
++			ctx->cb_fn(subsystem, ctx->cb_arg, -ECANCELED);
++		}
++		free(ctx);
++		return;
++	}
++	spdk_for_each_channel(subsystem->tgt,
++			      subsystem_cancel_drain_on_pg,
++			      ctx,
++			      subsystem_cancel_drain_done);
++}
++
++int
++nvmf_subsystem_release(struct spdk_nvmf_subsystem *subsystem,
++		       spdk_nvmf_subsystem_state_change_done cb_fn, void *cb_arg)
++{
++	return nvmf_subsystem_state_change(subsystem, 0, SPDK_NVMF_SUBSYSTEM_ACTIVE, cb_fn, cb_arg,
++					   false, NVMF_SUBSYSTEM_HOLD_RELEASE, NULL);
+ }
+ 
+ struct spdk_nvmf_subsystem *
+diff --git a/test/unit/lib/nvmf/Makefile b/test/unit/lib/nvmf/Makefile
+index 7896dfd..34ffd87 100644
+--- a/test/unit/lib/nvmf/Makefile
++++ b/test/unit/lib/nvmf/Makefile
+@@ -6,7 +6,8 @@
+ SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../..)
+ include $(SPDK_ROOT_DIR)/mk/spdk.common.mk
+ 
+-DIRS-y = tcp.c ctrlr.c subsystem.c ctrlr_discovery.c ctrlr_bdev.c nvmf.c
++DIRS-y = tcp.c ctrlr.c subsystem.c ctrlr_discovery.c ctrlr_bdev.c nvmf.c \
++	 nvmf_pause_rpc.c
+ 
+ DIRS-$(CONFIG_HAVE_EVP_MAC) += auth.c
+ DIRS-$(CONFIG_RDMA) += rdma.c transport.c
+diff --git a/test/unit/lib/nvmf/nvmf_pause_rpc.c/Makefile b/test/unit/lib/nvmf/nvmf_pause_rpc.c/Makefile
+new file mode 100644
+index 0000000..05b5b30
+--- /dev/null
++++ b/test/unit/lib/nvmf/nvmf_pause_rpc.c/Makefile
+@@ -0,0 +1,10 @@
++#  SPDX-License-Identifier: BSD-3-Clause
++#  Copyright (c) 2026 Evariops.
++#
++
++SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../../..)
++
++SPDK_LIB_LIST = json
++TEST_FILE = nvmf_pause_rpc_ut.c
++
++include $(SPDK_ROOT_DIR)/mk/spdk.unittest.mk
+diff --git a/test/unit/lib/nvmf/nvmf_pause_rpc.c/nvmf_pause_rpc_ut.c b/test/unit/lib/nvmf/nvmf_pause_rpc.c/nvmf_pause_rpc_ut.c
+new file mode 100644
+index 0000000..f8c39a7
+--- /dev/null
++++ b/test/unit/lib/nvmf/nvmf_pause_rpc.c/nvmf_pause_rpc_ut.c
+@@ -0,0 +1,1293 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (c) 2026 Evariops.
++ */
++
++/* The standing pause (0003), driven as its callers drive it: through its RPCs, with a stubbed
++ * JSON-RPC, over the real subsystem state machine (subsystem.c), the real poll groups (nvmf.c)
++ * and the real admission of a host's commands (ctrlr.c). Only the bdevs and the transports are
++ * stubbed. A host write that reaches the stubbed bdev during a pause went through the barrier. */
++
++#include "spdk/stdinc.h"
++
++#include "spdk_internal/cunit.h"
++#include "spdk_internal/mock.h"
++
++#include "common/lib/ut_multithread.c"
++#include "spdk/bdev_module.h"
++#include "spdk/json.h"
++#include "spdk/jsonrpc.h"
++#include "spdk/rpc.h"
++
++/* A subsystem deleted then created again may get the address of the first: here it always does. */
++static void *g_subsystem_mem;
++static size_t g_subsystem_size;
++
++static void *
++ut_ss_calloc(size_t n, size_t size)
++{
++	if (g_subsystem_mem != NULL && size == g_subsystem_size) {
++		memset(g_subsystem_mem, 0, size);
++		return g_subsystem_mem;
++	}
++	return calloc(n, size);
++}
++
++static void
++ut_ss_free(void *p)
++{
++	if (p != g_subsystem_mem) {
++		free(p);
++	}
++}
++
++#define calloc ut_ss_calloc
++#define free ut_ss_free
++#include "nvmf/subsystem.c"
++#undef calloc
++#undef free
++#include "nvmf/ctrlr.c"
++/* Both files have a static function of that name. */
++#define _nvmf_ctrlr_destruct _nvmf_qpair_ctrlr_destruct
++#include "nvmf/nvmf.c"
++#undef _nvmf_ctrlr_destruct
++#include "nvmf/nvmf_pause_rpc.c"
++
++/* ── JSON-RPC ── */
++
++struct spdk_jsonrpc_request {
++	bool				replied;
++	int				error;		/* 0 when the reply is a result */
++	char				msg[256];	/* the result, or the error's message */
++	struct spdk_json_write_ctx	*w;
++	int				audits;
++	char				audit[512];
++};
++
++static struct {
++	const char		*method;
++	spdk_rpc_method_handler	func;
++} g_methods[8];
++
++void
++spdk_rpc_register_method(const char *method, spdk_rpc_method_handler func, uint32_t state_mask)
++{
++	size_t i;
++
++	for (i = 0; i < SPDK_COUNTOF(g_methods); i++) {
++		if (g_methods[i].method == NULL) {
++			g_methods[i].method = method;
++			g_methods[i].func = func;
++			return;
++		}
++	}
++	abort();
++}
++
++static int
++ut_json_write(void *cb_ctx, const void *data, size_t size)
++{
++	struct spdk_jsonrpc_request *request = cb_ctx;
++
++	SPDK_CU_ASSERT_FATAL(size < sizeof(request->msg));
++	memcpy(request->msg, data, size);
++	request->msg[size] = '\0';
++	return 0;
++}
++
++struct spdk_json_write_ctx *
++spdk_jsonrpc_begin_result(struct spdk_jsonrpc_request *request)
++{
++	SPDK_CU_ASSERT_FATAL(!request->replied);
++	request->w = spdk_json_write_begin(ut_json_write, request, 0);
++	SPDK_CU_ASSERT_FATAL(request->w != NULL);
++	return request->w;
++}
++
++void
++spdk_jsonrpc_end_result(struct spdk_jsonrpc_request *request, struct spdk_json_write_ctx *w)
++{
++	SPDK_CU_ASSERT_FATAL(w == request->w);
++	spdk_json_write_end(w);
++	request->replied = true;
++}
++
++void
++spdk_jsonrpc_send_error_response(struct spdk_jsonrpc_request *request, int error_code,
++				 const char *msg)
++{
++	SPDK_CU_ASSERT_FATAL(!request->replied);
++	CU_ASSERT(error_code != 0);
++	request->error = error_code;
++	snprintf(request->msg, sizeof(request->msg), "%s", msg);
++	request->replied = true;
++}
++
++void
++spdk_jsonrpc_send_error_response_fmt(struct spdk_jsonrpc_request *request, int error_code,
++				     const char *fmt, ...)
++{
++	char msg[256];
++	va_list args;
++
++	va_start(args, fmt);
++	vsnprintf(msg, sizeof(msg), fmt, args);
++	va_end(args);
++	spdk_jsonrpc_send_error_response(request, error_code, msg);
++}
++
++void
++spdk_jsonrpc_request_audit(struct spdk_jsonrpc_request *request, const char *method,
++			   const char *detail)
++{
++	request->audits++;
++	snprintf(request->audit, sizeof(request->audit), "%s %s", method, detail);
++}
++
++/* ── Bdevs ── */
++
++struct spdk_bdev_desc {
++	struct spdk_bdev	*bdev;
++	spdk_bdev_event_cb_t	event_cb;
++	void			*event_ctx;
++};
++
++static struct spdk_bdev g_bdevs[] = {
++	{ .name = "bdev1", .blockcnt = 1024, .blocklen = 512 },
++	{ .name = "bdev2", .blockcnt = 1024, .blocklen = 512 },
++};
++static struct spdk_bdev_desc *g_descs[SPDK_COUNTOF(g_bdevs)];
++static int g_bdev_channels;
++
++int
++spdk_bdev_open_ext_v2(const char *bdev_name, bool write, spdk_bdev_event_cb_t event_cb,
++		      void *event_ctx, struct spdk_bdev_open_opts *opts,
++		      struct spdk_bdev_desc **_desc)
++{
++	struct spdk_bdev_desc *desc;
++	size_t i;
++
++	for (i = 0; i < SPDK_COUNTOF(g_bdevs); i++) {
++		if (strcmp(bdev_name, g_bdevs[i].name) == 0) {
++			desc = calloc(1, sizeof(*desc));
++			SPDK_CU_ASSERT_FATAL(desc != NULL);
++			desc->bdev = &g_bdevs[i];
++			desc->event_cb = event_cb;
++			desc->event_ctx = event_ctx;
++			g_descs[i] = desc;
++			*_desc = desc;
++			return 0;
++		}
++	}
++	return -ENODEV;
++}
++
++void
++spdk_bdev_close(struct spdk_bdev_desc *desc)
++{
++	g_descs[desc->bdev - g_bdevs] = NULL;
++	free(desc);
++}
++
++static void
++ut_bdev_event(int i, enum spdk_bdev_event_type type)
++{
++	SPDK_CU_ASSERT_FATAL(g_descs[i] != NULL);
++	g_descs[i]->event_cb(type, &g_bdevs[i], g_descs[i]->event_ctx);
++}
++
++static int
++ut_bdev_ch_create(void *io_device, void *ctx)
++{
++	g_bdev_channels++;
++	return 0;
++}
++
++static void
++ut_bdev_ch_destroy(void *io_device, void *ctx)
++{
++	g_bdev_channels--;
++}
++
++struct spdk_io_channel *
++spdk_bdev_get_io_channel(struct spdk_bdev_desc *desc)
++{
++	return spdk_get_io_channel(desc->bdev);
++}
++
++struct spdk_bdev *
++spdk_bdev_desc_get_bdev(struct spdk_bdev_desc *desc)
++{
++	return desc->bdev;
++}
++
++const char *
++spdk_bdev_get_name(const struct spdk_bdev *bdev)
++{
++	return bdev->name;
++}
++
++const struct spdk_uuid *
++spdk_bdev_get_uuid(const struct spdk_bdev *bdev)
++{
++	return &bdev->uuid;
++}
++
++uint64_t
++spdk_bdev_get_num_blocks(const struct spdk_bdev *bdev)
++{
++	return bdev->blockcnt;
++}
++
++union spdk_bdev_nvme_ctratt
++spdk_bdev_get_nvme_ctratt(struct spdk_bdev *bdev)
++{
++	return bdev->ctratt;
++}
++
++void
++spdk_bdev_open_opts_init(struct spdk_bdev_open_opts *opts, size_t opts_size)
++{
++	memset(opts, 0, opts_size);
++}
++
++/* ── Host commands ── */
++
++struct ut_cmd {
++	struct spdk_nvmf_request	req;
++	union nvmf_h2c_msg		cmd;
++	union nvmf_c2h_msg		rsp;
++	bool				at_bdev;
++	bool				completed;
++};
++
++int
++nvmf_bdev_ctrlr_write_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
++			  struct spdk_io_channel *ch, struct spdk_nvmf_request *req)
++{
++	SPDK_CONTAINEROF(req, struct ut_cmd, req)->at_bdev = true;
++	return SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
++}
++
++void
++nvmf_transport_req_complete(struct spdk_nvmf_request *req)
++{
++	struct ut_cmd *c = SPDK_CONTAINEROF(req, struct ut_cmd, req);
++
++	CU_ASSERT(!c->completed);
++	c->completed = true;
++}
++
++DEFINE_STUB(spdk_bdev_module_claim_bdev, int, (struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
++		struct spdk_bdev_module *module), 0);
++DEFINE_STUB_V(spdk_bdev_module_release_bdev, (struct spdk_bdev *bdev));
++DEFINE_STUB(spdk_bdev_desc_get_block_size, uint32_t, (struct spdk_bdev_desc *desc), 512);
++DEFINE_STUB(spdk_bdev_desc_get_md_size, uint32_t, (struct spdk_bdev_desc *desc), 0);
++DEFINE_STUB(spdk_bdev_desc_is_md_interleaved, bool, (struct spdk_bdev_desc *desc), false);
++DEFINE_STUB(spdk_bdev_desc_hide_metadata, bool, (struct spdk_bdev_desc *desc), false);
++DEFINE_STUB(spdk_bdev_get_by_name, struct spdk_bdev *, (const char *name), NULL);
++DEFINE_STUB(spdk_bdev_get_md_size, uint32_t, (const struct spdk_bdev *bdev), 0);
++DEFINE_STUB(spdk_bdev_is_zoned, bool, (const struct spdk_bdev *bdev), false);
++DEFINE_STUB(spdk_bdev_has_write_cache, bool, (const struct spdk_bdev *bdev), false);
++DEFINE_STUB(spdk_bdev_get_max_zone_append_size, uint32_t, (const struct spdk_bdev *bdev), 0);
++DEFINE_STUB(spdk_bdev_get_max_active_zones, uint32_t, (const struct spdk_bdev *bdev), 0);
++DEFINE_STUB(spdk_bdev_get_max_open_zones, uint32_t, (const struct spdk_bdev *bdev), 0);
++DEFINE_STUB(spdk_bdev_get_zone_size, uint64_t, (const struct spdk_bdev *bdev), 0);
++DEFINE_STUB(spdk_bdev_io_type_supported, bool, (struct spdk_bdev *bdev,
++		enum spdk_bdev_io_type io_type), false);
++DEFINE_STUB(spdk_bdev_get_module_name, const char *, (const struct spdk_bdev *bdev), "ut");
++DEFINE_STUB(spdk_bdev_get_module_ctx, void *, (struct spdk_bdev_desc *desc), NULL);
++DEFINE_STUB(spdk_bdev_get_nvme_nsid, uint32_t, (struct spdk_bdev *bdev), 0);
++DEFINE_STUB(spdk_bdev_get_nvme_csi, enum spdk_nvme_csi, (const struct spdk_bdev *bdev),
++	    SPDK_NVME_CSI_NVM);
++DEFINE_STUB(spdk_bdev_reset, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++				   spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
++DEFINE_STUB(spdk_bdev_nvme_nssr, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++				       spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
++DEFINE_STUB_V(spdk_bdev_free_io, (struct spdk_bdev_io *bdev_io));
++
++#define UT_BDEV_CMD_ARGS (struct spdk_bdev *bdev, struct spdk_bdev_desc *desc, \
++			  struct spdk_io_channel *ch, struct spdk_nvmf_request *req)
++DEFINE_STUB(nvmf_bdev_ctrlr_read_cmd, int, UT_BDEV_CMD_ARGS, 0);
++DEFINE_STUB(nvmf_bdev_ctrlr_compare_cmd, int, UT_BDEV_CMD_ARGS, 0);
++DEFINE_STUB(nvmf_bdev_ctrlr_write_zeroes_cmd, int, UT_BDEV_CMD_ARGS, 0);
++DEFINE_STUB(nvmf_bdev_ctrlr_flush_cmd, int, UT_BDEV_CMD_ARGS, 0);
++DEFINE_STUB(nvmf_bdev_ctrlr_dsm_cmd, int, UT_BDEV_CMD_ARGS, 0);
++DEFINE_STUB(nvmf_bdev_ctrlr_copy_cmd, int, UT_BDEV_CMD_ARGS, 0);
++DEFINE_STUB(nvmf_bdev_ctrlr_nvme_passthru_io, int, UT_BDEV_CMD_ARGS, 0);
++DEFINE_STUB(nvmf_bdev_ctrlr_zcopy_start, int, UT_BDEV_CMD_ARGS, 0);
++DEFINE_STUB(nvmf_bdev_ctrlr_compare_and_write_cmd, int, (struct spdk_bdev *bdev,
++		struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		struct spdk_nvmf_request *cmp_req, struct spdk_nvmf_request *write_req), 0);
++DEFINE_STUB_V(nvmf_bdev_ctrlr_zcopy_end, (struct spdk_nvmf_request *req, bool commit));
++DEFINE_STUB(nvmf_bdev_zcopy_enabled, bool, (struct spdk_bdev *bdev), false);
++DEFINE_STUB(spdk_nvmf_bdev_ctrlr_abort_cmd, int, (struct spdk_bdev *bdev,
++		struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		struct spdk_nvmf_request *req, struct spdk_nvmf_request *req_to_abort), 0);
++DEFINE_STUB(spdk_nvmf_bdev_ctrlr_nvme_passthru_admin, int, (struct spdk_bdev *bdev,
++		struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		struct spdk_nvmf_request *req, spdk_nvmf_nvme_passthru_cmd_cb cb_fn), 0);
++DEFINE_STUB(nvmf_ctrlr_dsm_supported, bool, (struct spdk_nvmf_ctrlr *ctrlr), false);
++DEFINE_STUB(nvmf_ctrlr_write_zeroes_supported, bool, (struct spdk_nvmf_ctrlr *ctrlr), false);
++DEFINE_STUB(nvmf_ctrlr_copy_supported, bool, (struct spdk_nvmf_ctrlr *ctrlr), false);
++DEFINE_STUB_V(nvmf_bdev_ctrlr_identify_ns, (struct spdk_nvmf_ns *ns,
++		struct spdk_nvme_ns_data *nsdata, uint32_t transport_max_io_size));
++DEFINE_STUB_V(nvmf_bdev_ctrlr_identify_iocs_nvm, (struct spdk_nvmf_ns *ns,
++		struct spdk_nvme_nvm_ns_data *nsdata_nvm));
++
++DEFINE_STUB_V(nvmf_transport_req_free, (struct spdk_nvmf_request *req));
++DEFINE_STUB_V(nvmf_transport_qpair_fini, (struct spdk_nvmf_qpair *qpair,
++		spdk_nvmf_transport_qpair_fini_cb cb_fn, void *cb_arg));
++DEFINE_STUB_V(nvmf_transport_qpair_abort_request, (struct spdk_nvmf_qpair *qpair,
++		struct spdk_nvmf_request *req));
++DEFINE_STUB(nvmf_transport_qpair_get_peer_trid, int, (struct spdk_nvmf_qpair *qpair,
++		struct spdk_nvme_transport_id *trid), 0);
++DEFINE_STUB(nvmf_transport_qpair_get_local_trid, int, (struct spdk_nvmf_qpair *qpair,
++		struct spdk_nvme_transport_id *trid), 0);
++DEFINE_STUB(nvmf_transport_qpair_get_listen_trid, int, (struct spdk_nvmf_qpair *qpair,
++		struct spdk_nvme_transport_id *trid), 0);
++DEFINE_STUB(nvmf_transport_poll_group_create, struct spdk_nvmf_transport_poll_group *,
++	    (struct spdk_nvmf_transport *transport, struct spdk_nvmf_poll_group *group), NULL);
++DEFINE_STUB_V(nvmf_transport_poll_group_destroy, (struct spdk_nvmf_transport_poll_group *group));
++DEFINE_STUB(nvmf_transport_poll_group_add, int, (struct spdk_nvmf_transport_poll_group *group,
++		struct spdk_nvmf_qpair *qpair), 0);
++DEFINE_STUB(nvmf_transport_poll_group_remove, int, (struct spdk_nvmf_transport_poll_group *group,
++		struct spdk_nvmf_qpair *qpair), 0);
++DEFINE_STUB(nvmf_transport_poll_group_poll, int, (struct spdk_nvmf_transport_poll_group *group), 0);
++DEFINE_STUB(nvmf_transport_get_optimal_poll_group, struct spdk_nvmf_transport_poll_group *,
++	    (struct spdk_nvmf_transport *transport, struct spdk_nvmf_qpair *qpair), NULL);
++DEFINE_STUB(spdk_nvmf_transport_listen, int, (struct spdk_nvmf_transport *transport,
++		const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts), 0);
++DEFINE_STUB(spdk_nvmf_transport_stop_listen, int, (struct spdk_nvmf_transport *transport,
++		const struct spdk_nvme_transport_id *trid), 0);
++DEFINE_STUB(spdk_nvmf_transport_destroy, int, (struct spdk_nvmf_transport *transport,
++		spdk_nvmf_transport_destroy_done_cb cb_fn, void *cb_arg), 0);
++DEFINE_STUB(spdk_nvmf_get_transport_name, const char *, (struct spdk_nvmf_transport *transport),
++	    "UT");
++DEFINE_STUB(spdk_nvmf_transport_get_first, struct spdk_nvmf_transport *,
++	    (struct spdk_nvmf_tgt *tgt), NULL);
++DEFINE_STUB(spdk_nvmf_transport_get_next, struct spdk_nvmf_transport *,
++	    (struct spdk_nvmf_transport *transport), NULL);
++DEFINE_STUB_V(nvmf_transport_dump_opts, (struct spdk_nvmf_transport *transport,
++		struct spdk_json_write_ctx *w, bool named));
++DEFINE_STUB_V(nvmf_transport_listen_dump_trid, (const struct spdk_nvme_transport_id *trid,
++		struct spdk_json_write_ctx *w));
++DEFINE_STUB(nvmf_transport_find_listener, struct spdk_nvmf_listener *,
++	    (struct spdk_nvmf_transport *transport,
++	     const struct spdk_nvme_transport_id *trid), NULL);
++DEFINE_STUB(spdk_nvme_transport_id_compare, int, (const struct spdk_nvme_transport_id *trid1,
++		const struct spdk_nvme_transport_id *trid2), 0);
++DEFINE_STUB(spdk_nvme_transport_id_trtype_str, const char *, (enum spdk_nvme_transport_type trtype),
++	    NULL);
++DEFINE_STUB(spdk_nvme_transport_id_adrfam_str, const char *, (enum spdk_nvmf_adrfam adrfam), NULL);
++DEFINE_STUB_V(spdk_nvme_print_command, (uint16_t qid, struct spdk_nvme_cmd *cmd));
++DEFINE_STUB_V(spdk_nvme_print_completion_ext, (uint16_t qid, const struct spdk_nvme_cpl *cpl,
++		uint8_t opc));
++
++DEFINE_STUB(spdk_key_dup, struct spdk_key *, (struct spdk_key *k), NULL);
++DEFINE_STUB(spdk_key_get_name, const char *, (struct spdk_key *k), NULL);
++DEFINE_STUB_V(spdk_keyring_put_key, (struct spdk_key *k));
++DEFINE_STUB(nvmf_auth_is_supported, bool, (void), false);
++DEFINE_STUB(nvmf_qpair_auth_init, int, (struct spdk_nvmf_qpair *q), 0);
++DEFINE_STUB_V(nvmf_qpair_auth_destroy, (struct spdk_nvmf_qpair *q));
++DEFINE_STUB(nvmf_auth_request_exec, int, (struct spdk_nvmf_request *req),
++	    SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS);
++DEFINE_STUB(nvmf_tgt_update_mdns_prr, int, (struct spdk_nvmf_tgt *tgt), 0);
++DEFINE_STUB_V(nvmf_tgt_stop_mdns_prr, (struct spdk_nvmf_tgt *tgt));
++DEFINE_STUB_V(spdk_nvmf_send_discovery_log_notice, (struct spdk_nvmf_tgt *tgt,
++		const char *hostnqn));
++DEFINE_STUB_V(nvmf_get_discovery_log_page_async, (struct spdk_nvmf_request *req, uint64_t offset,
++		uint32_t length, struct spdk_nvme_transport_id *cmd_source_trid, bool rae,
++		bool extdlpe));
++
++/* ── Fixture: a target served by two poll groups, a subsystem of two namespaces, a host ── */
++
++#define UT_THREADS	2
++#define UT_NQN		"nqn.2026-10.io.evariops:ut"
++
++static struct spdk_nvmf_tgt *g_tgt;
++static struct spdk_nvmf_subsystem *g_ss;
++static struct spdk_io_channel *g_pg_ch[UT_THREADS];
++static struct spdk_nvmf_ctrlr *g_ctrlr;
++static struct spdk_nvmf_qpair g_admin_qpair;
++static struct spdk_nvmf_qpair g_io_qpair[UT_THREADS];	/* one per poll group */
++
++static void
++ut_state_done(struct spdk_nvmf_subsystem *subsystem, void *cb_arg, int status)
++{
++	*(int *)cb_arg = status;
++}
++
++static struct spdk_nvmf_subsystem *
++ut_subsystem_create(void)
++{
++	struct spdk_nvmf_subsystem_opts opts;
++	struct spdk_nvmf_subsystem *ss;
++	int status = 1;
++
++	spdk_nvmf_subsystem_opts_init(SPDK_NVMF_SUBTYPE_NVME, &opts, sizeof(opts));
++	opts.max_namespaces = 4;
++	ss = spdk_nvmf_subsystem_create_ext(g_tgt, UT_NQN, SPDK_NVMF_SUBTYPE_NVME, &opts);
++	SPDK_CU_ASSERT_FATAL(ss != NULL);
++	CU_ASSERT(spdk_nvmf_subsystem_add_ns_ext(ss, "bdev1", NULL, 0, NULL) == 1);
++	CU_ASSERT(spdk_nvmf_subsystem_add_ns_ext(ss, "bdev2", NULL, 0, NULL) == 2);
++	CU_ASSERT(spdk_nvmf_subsystem_start(ss, ut_state_done, &status) == 0);
++	poll_threads();
++	CU_ASSERT(status == 0);
++	return ss;
++}
++
++static void
++ut_qpair_init(struct spdk_nvmf_qpair *qpair, uint16_t qid, int thread)
++{
++	memset(qpair, 0, sizeof(*qpair));
++	qpair->state = SPDK_NVMF_QPAIR_ENABLED;
++	qpair->qid = qid;
++	qpair->ctrlr = g_ctrlr;
++	qpair->group = spdk_io_channel_get_ctx(g_pg_ch[thread]);
++	TAILQ_INIT(&qpair->outstanding);
++}
++
++static void
++ut_host_connect(void)
++{
++	int i;
++
++	g_ctrlr = calloc(1, sizeof(*g_ctrlr));
++	SPDK_CU_ASSERT_FATAL(g_ctrlr != NULL);
++	g_ctrlr->subsys = g_ss;
++	g_ctrlr->thread = spdk_get_thread();
++	g_ctrlr->vcprop.cc.bits.en = 1;
++	g_ctrlr->visible_ns = spdk_bit_array_create(g_ss->max_nsid);
++	SPDK_CU_ASSERT_FATAL(g_ctrlr->visible_ns != NULL);
++	spdk_bit_array_set(g_ctrlr->visible_ns, 0);
++	spdk_bit_array_set(g_ctrlr->visible_ns, 1);
++	STAILQ_INIT(&g_ctrlr->async_events);
++	TAILQ_INIT(&g_ctrlr->log_head);
++	CU_ASSERT(nvmf_ctrlr_error_log_init(g_ctrlr) == 0);
++	TAILQ_INSERT_TAIL(&g_ss->ctrlrs, g_ctrlr, link);
++	ut_qpair_init(&g_admin_qpair, 0, 0);
++	g_ctrlr->admin_qpair = &g_admin_qpair;
++	for (i = 0; i < UT_THREADS; i++) {
++		ut_qpair_init(&g_io_qpair[i], i + 1, i);
++	}
++}
++
++static void
++ut_host_disconnect(void)
++{
++	if (g_ctrlr == NULL) {
++		return;
++	}
++	TAILQ_REMOVE(&g_ctrlr->subsys->ctrlrs, g_ctrlr, link);
++	spdk_bit_array_free(&g_ctrlr->visible_ns);
++	nvmf_ctrlr_error_log_cleanup(g_ctrlr);
++	free(g_ctrlr);
++	g_ctrlr = NULL;
++}
++
++static void
++ut_tgt_destroy_done(void *ctx, int status)
++{
++	*(bool *)ctx = true;
++}
++
++/* The target's end, as nvmf_tgt.c has it: subsystems stopped, destroyed, poll groups, target. */
++static void
++ut_tgt_fini(void)
++{
++	struct spdk_nvmf_subsystem *ss;
++	bool done = false;
++	int i, status = 1;
++
++	poll_threads();
++	ut_host_disconnect();
++	ss = spdk_nvmf_subsystem_get_first(g_tgt);
++	if (ss != NULL) {
++		CU_ASSERT(spdk_nvmf_subsystem_stop(ss, ut_state_done, &status) == 0);
++		poll_threads();
++		CU_ASSERT(status == 0);
++		CU_ASSERT(spdk_nvmf_subsystem_destroy(ss, NULL, NULL) == 0);
++		poll_threads();
++	}
++	for (i = 0; i < UT_THREADS; i++) {
++		set_thread(i);
++		spdk_put_io_channel(g_pg_ch[i]);
++	}
++	set_thread(0);
++	poll_threads();
++	spdk_nvmf_tgt_destroy(g_tgt, ut_tgt_destroy_done, &done);
++	poll_threads();
++	CU_ASSERT(done);
++	g_tgt = NULL;
++	g_ss = NULL;
++}
++
++static void
++ut_setup(void)
++{
++	struct spdk_nvmf_target_opts opts = {
++		.size = sizeof(opts), .name = "ut_tgt", .max_subsystems = 4,
++	};
++	size_t i;
++
++	allocate_threads(UT_THREADS);
++	set_thread(0);		/* the first thread created: the app thread */
++	g_subsystem_size = sizeof(struct spdk_nvmf_subsystem);
++	g_subsystem_mem = calloc(1, g_subsystem_size);
++	SPDK_CU_ASSERT_FATAL(g_subsystem_mem != NULL);
++	for (i = 0; i < SPDK_COUNTOF(g_bdevs); i++) {
++		g_bdevs[i].blockcnt = 1024;
++		spdk_uuid_generate(&g_bdevs[i].uuid);
++		spdk_io_device_register(&g_bdevs[i], ut_bdev_ch_create, ut_bdev_ch_destroy, 0,
++					NULL);
++	}
++	g_tgt = spdk_nvmf_tgt_create(&opts);
++	SPDK_CU_ASSERT_FATAL(g_tgt != NULL);
++	for (i = 0; i < UT_THREADS; i++) {
++		set_thread(i);
++		g_pg_ch[i] = spdk_get_io_channel(g_tgt);
++		SPDK_CU_ASSERT_FATAL(g_pg_ch[i] != NULL);
++	}
++	set_thread(0);
++	g_ss = ut_subsystem_create();
++	ut_host_connect();
++}
++
++static void
++ut_teardown(void)
++{
++	size_t i;
++
++	set_thread(0);
++	if (g_tgt != NULL) {
++		/* The longest pause: whatever a test left standing ends. */
++		spdk_delay_us(60000 * 1000);
++		poll_threads();
++		ut_tgt_fini();
++	}
++	for (i = 0; i < SPDK_COUNTOF(g_bdevs); i++) {
++		spdk_io_device_unregister(&g_bdevs[i], NULL);
++	}
++	poll_threads();
++	CU_ASSERT(g_bdev_channels == 0);
++	free_threads();
++	free(g_subsystem_mem);
++	g_subsystem_mem = NULL;
++}
++
++/* ── Helpers ── */
++
++/* Calls the RPC; its reply may come later. */
++static void
++ut_rpc_start(struct spdk_jsonrpc_request *request, const char *method, const char *fmt, ...)
++{
++	struct spdk_json_val values[32];
++	char params[256];
++	va_list args;
++	ssize_t rc;
++	size_t i;
++	void *end;
++
++	va_start(args, fmt);
++	vsnprintf(params, sizeof(params), fmt, args);
++	va_end(args);
++	memset(request, 0, sizeof(*request));
++	rc = spdk_json_parse(params, strlen(params), values, SPDK_COUNTOF(values), &end,
++			     SPDK_JSON_PARSE_FLAG_DECODE_IN_PLACE);
++	SPDK_CU_ASSERT_FATAL(rc > 0);
++	for (i = 0; i < SPDK_COUNTOF(g_methods) && g_methods[i].method != NULL; i++) {
++		if (strcmp(g_methods[i].method, method) == 0) {
++			g_methods[i].func(request, values);
++			poll_threads();
++			return;
++		}
++	}
++	SPDK_CU_ASSERT_FATAL(false);
++}
++
++/* Pauses UT_NQN, which has nothing to drain, and returns the barrier's token. */
++static const char *
++ut_pause(const char *more_params)
++{
++	static char token[64];
++	struct spdk_jsonrpc_request request;
++	char *tok;
++
++	ut_rpc_start(&request, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\"%s}", more_params);
++	CU_ASSERT(request.replied);
++	CU_ASSERT(request.error == 0);
++	CU_ASSERT(strstr(request.msg, "\"paused\":true") != NULL);
++	tok = strstr(request.msg, "\"token\":\"");
++	SPDK_CU_ASSERT_FATAL(tok != NULL);
++	snprintf(token, sizeof(token), "%s", tok + strlen("\"token\":\""));
++	*strchr(token, '"') = '\0';
++	return token;
++}
++
++/* The reply of a resume with that token. */
++static void
++ut_check_resume(const char *token, bool resumed, bool intact)
++{
++	struct spdk_jsonrpc_request request;
++
++	ut_rpc_start(&request, "nvmf_subsystem_resume", "{\"nqn\":\"" UT_NQN "\",\"token\":\"%s\"}",
++		     token);
++	CU_ASSERT(request.replied);
++	CU_ASSERT(request.error == 0);
++	CU_ASSERT((strstr(request.msg, "\"resumed\":true") != NULL) == resumed);
++	CU_ASSERT((strstr(request.msg, "\"barrier_intact\":true") != NULL) == intact);
++}
++
++static void
++ut_submit(struct ut_cmd *c, struct spdk_nvmf_qpair *qpair, uint8_t opc, uint32_t nsid)
++{
++	memset(c, 0, sizeof(*c));
++	c->cmd.nvme_cmd.opc = opc;
++	c->cmd.nvme_cmd.nsid = nsid;
++	c->req.qpair = qpair;
++	c->req.cmd = &c->cmd;
++	c->req.rsp = &c->rsp;
++	spdk_nvmf_request_exec(&c->req);
++}
++
++/* A write of the host through the poll group of this thread. */
++static void
++ut_write(struct ut_cmd *c, int thread, uint32_t nsid)
++{
++	set_thread(thread);
++	ut_submit(c, &g_io_qpair[thread], SPDK_NVME_OPC_WRITE, nsid);
++	set_thread(0);
++}
++
++/* The bdev completes the write. */
++static void
++ut_write_done(struct ut_cmd *c)
++{
++	CU_ASSERT(c->at_bdev);
++	CU_ASSERT(!c->completed);
++	if (!c->at_bdev || c->completed) {
++		return;
++	}
++	set_thread(c->req.qpair - g_io_qpair);
++	spdk_nvmf_request_complete(&c->req);
++	set_thread(0);
++	poll_threads();
++	CU_ASSERT(c->completed);
++}
++
++/* The write waits behind the barrier. One that went through ends here, for the test to end too. */
++static void
++ut_check_held(struct ut_cmd *c)
++{
++	CU_ASSERT(!c->at_bdev);
++	CU_ASSERT(!c->completed);
++	if (c->at_bdev && !c->completed) {
++		ut_write_done(c);
++	}
++}
++
++/* ── Tests ── */
++
++static void
++test_pause_holds_then_resumes(void)
++{
++	struct ut_cmd before, w[UT_THREADS];
++	struct spdk_jsonrpc_request pause;
++	char token[64];
++	int i;
++
++	ut_setup();
++
++	/* The reply certifies the drain: it waits for the write in flight. */
++	ut_write(&before, 1, 1);
++	CU_ASSERT(before.at_bdev);
++	ut_rpc_start(&pause, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\"}");
++	CU_ASSERT(!pause.replied);
++	ut_write_done(&before);
++	CU_ASSERT(pause.replied);
++	CU_ASSERT(pause.error == 0);
++
++	/* Idempotent: the same barrier. */
++	snprintf(token, sizeof(token), "%s", ut_pause(""));
++	CU_ASSERT(strstr(pause.msg, token) != NULL);
++
++	for (i = 0; i < UT_THREADS; i++) {
++		ut_write(&w[i], i, 1);
++		ut_check_held(&w[i]);
++	}
++	ut_check_resume(token, true, true);
++	for (i = 0; i < UT_THREADS; i++) {
++		CU_ASSERT(w[i].at_bdev);
++		ut_write_done(&w[i]);
++	}
++
++	/* The barrier is over: its token too. */
++	ut_check_resume(token, false, false);
++	ut_teardown();
++}
++
++static void
++test_pause_ttl(void)
++{
++	struct ut_cmd w;
++	char token[64];
++
++	ut_setup();
++	snprintf(token, sizeof(token), "%s", ut_pause(",\"ttl_ms\":2000"));
++	ut_write(&w, 1, 1);
++	spdk_delay_us(1999 * 1000);
++	poll_threads();
++	ut_check_held(&w);
++	spdk_delay_us(1000);
++	poll_threads();
++	CU_ASSERT(w.at_bdev);
++	ut_write_done(&w);
++	ut_check_resume(token, false, false);
++	ut_teardown();
++}
++
++static void
++ut_internal_paused(struct spdk_nvmf_subsystem *subsystem, void *cb_arg, int status)
++{
++	int *resumed = cb_arg;
++
++	CU_ASSERT(status == 0);
++	CU_ASSERT(subsystem->state == SPDK_NVMF_SUBSYSTEM_PAUSED);
++	CU_ASSERT(spdk_nvmf_subsystem_resume(subsystem, ut_state_done, resumed) == 0);
++}
++
++/* A pause and a resume of the target's own, as nvmf_subsystem_get_controllers and the RPCs that
++ * change a subsystem have them, during a standing pause: the barrier holds. */
++static void
++test_barrier_holds_internal_pause_resume(void)
++{
++	static const uint32_t nsids[] = { 0, 1, 2, SPDK_NVME_GLOBAL_NS_TAG };
++	struct ut_cmd w, other;
++	char token[64];
++	size_t i;
++	int resumed;
++
++	for (i = 0; i < SPDK_COUNTOF(nsids); i++) {
++		ut_setup();
++		snprintf(token, sizeof(token), "%s", ut_pause(""));
++		resumed = 1;
++		CU_ASSERT(spdk_nvmf_subsystem_pause(g_ss, nsids[i], ut_internal_paused,
++						    &resumed) == 0);
++		poll_threads();
++		CU_ASSERT(resumed == 0);
++
++		ut_write(&w, 1, 1);
++		ut_check_held(&w);
++		/* The namespace that the barrier leaves out goes on. */
++		ut_write(&other, 1, 2);
++		CU_ASSERT(other.at_bdev);
++		ut_write_done(&other);
++
++		ut_check_resume(token, true, true);
++		CU_ASSERT(w.at_bdev);
++		ut_write_done(&w);
++		ut_teardown();
++	}
++}
++
++/* The host's I/O to a namespace that an internal pause held is not left behind. */
++static void
++test_barrier_internal_resume_releases_others(void)
++{
++	struct ut_cmd held, w, inflight;
++	char token[64];
++	int resumed = 1;
++
++	ut_setup();
++	snprintf(token, sizeof(token), "%s", ut_pause(""));
++	ut_write(&held, 1, 1);
++	ut_write(&inflight, 1, 2);
++	CU_ASSERT(inflight.at_bdev);
++	CU_ASSERT(spdk_nvmf_subsystem_pause(g_ss, 2, ut_internal_paused, &resumed) == 0);
++	poll_threads();
++	ut_write(&w, 1, 2);
++	ut_check_held(&w);
++	ut_write_done(&inflight);
++	CU_ASSERT(resumed == 0);
++	CU_ASSERT(w.at_bdev);
++	ut_write_done(&w);
++	ut_check_held(&held);
++	ut_check_resume(token, true, true);
++	CU_ASSERT(held.at_bdev);
++	ut_write_done(&held);
++	ut_teardown();
++}
++
++/* The namespace grows online during the barrier. */
++static void
++test_barrier_holds_ns_resize(void)
++{
++	struct spdk_nvmf_poll_group *group;
++	struct ut_cmd w;
++	char token[64];
++	int i;
++
++	ut_setup();
++	snprintf(token, sizeof(token), "%s", ut_pause(""));
++	g_bdevs[0].blockcnt = 2048;
++	ut_bdev_event(0, SPDK_BDEV_EVENT_RESIZE);
++	poll_threads();
++	ut_write(&w, 1, 1);
++	ut_check_held(&w);
++	/* The poll groups know the new size at once: the host is told of it. */
++	for (i = 0; i < UT_THREADS; i++) {
++		group = spdk_io_channel_get_ctx(g_pg_ch[i]);
++		CU_ASSERT(group->sgroups[g_ss->id].ns_info[0].num_blocks == 2048);
++	}
++	ut_check_resume(token, true, true);
++	CU_ASSERT(w.at_bdev);
++	ut_write_done(&w);
++	ut_teardown();
++}
++
++/* A bdev goes away during the barrier: its removal does not wait for the barrier's end. */
++static void
++test_barrier_ns_hot_remove(void)
++{
++	struct ut_cmd w, other;
++	char token[64];
++
++	ut_setup();
++	snprintf(token, sizeof(token), "%s", ut_pause(""));
++	CU_ASSERT(g_bdev_channels == 2 * UT_THREADS);
++	ut_bdev_event(1, SPDK_BDEV_EVENT_REMOVE);
++	poll_threads();
++	CU_ASSERT(g_descs[1] == NULL);
++	CU_ASSERT(g_bdev_channels == UT_THREADS);
++	ut_write(&w, 0, 1);
++	ut_check_held(&w);
++
++	/* Then the one under the barrier. */
++	ut_bdev_event(0, SPDK_BDEV_EVENT_REMOVE);
++	poll_threads();
++	CU_ASSERT(g_descs[0] == NULL);
++	CU_ASSERT(g_bdev_channels == 0);
++	ut_check_held(&w);
++	ut_check_resume(token, true, true);
++	CU_ASSERT(w.completed);
++	CU_ASSERT(!w.at_bdev);
++	CU_ASSERT(w.rsp.nvme_cpl.status.sc == SPDK_NVME_SC_INVALID_NAMESPACE_OR_FORMAT);
++	ut_write(&other, 0, 2);
++	CU_ASSERT(other.completed && !other.at_bdev);
++	ut_teardown();
++}
++
++/* The subsystem was active in between: whatever ended the freeze, no resume calls it intact. */
++static void
++test_barrier_intact_tells_history(void)
++{
++	struct ut_cmd w;
++	char token[64];
++	int status = 1;
++
++	ut_setup();
++	ut_host_disconnect();
++	snprintf(token, sizeof(token), "%s", ut_pause(""));
++	CU_ASSERT(spdk_nvmf_subsystem_stop(g_ss, ut_state_done, &status) == 0);
++	poll_threads();
++	CU_ASSERT(status == 0);
++	status = 1;
++	CU_ASSERT(spdk_nvmf_subsystem_start(g_ss, ut_state_done, &status) == 0);
++	poll_threads();
++	CU_ASSERT(status == 0);
++	ut_host_connect();
++	ut_write(&w, 1, 1);
++	CU_ASSERT(w.at_bdev);
++	ut_write_done(&w);
++
++	ut_check_resume(token, false, false);
++
++	/* Nor does a resume start a subsystem that was stopped. */
++	snprintf(token, sizeof(token), "%s", ut_pause(""));
++	ut_host_disconnect();
++	CU_ASSERT(spdk_nvmf_subsystem_stop(g_ss, ut_state_done, &status) == 0);
++	poll_threads();
++	ut_check_resume(token, false, false);
++	CU_ASSERT(g_ss->state == SPDK_NVMF_SUBSYSTEM_INACTIVE);
++	ut_teardown();
++}
++
++/* A write that its bdev does not complete holds the drain on each poll group in turn: the pause's
++ * deadline ends it, and the host's I/O goes on. */
++static void
++test_pause_drain_deadline(void)
++{
++	struct ut_cmd stuck, w, after[UT_THREADS];
++	struct spdk_jsonrpc_request pause;
++	int thread, i;
++
++	for (thread = 0; thread < UT_THREADS; thread++) {
++		ut_setup();
++		ut_write(&stuck, thread, 1);
++		ut_rpc_start(&pause, "nvmf_subsystem_pause",
++			     "{\"nqn\":\"" UT_NQN "\",\"ttl_ms\":2000}");
++		CU_ASSERT(!pause.replied);
++		/* The poll group that drains admits nothing more. */
++		ut_write(&w, thread, 1);
++		ut_check_held(&w);
++
++		spdk_delay_us(2000 * 1000);
++		poll_threads();
++		CU_ASSERT(pause.replied);
++		CU_ASSERT(pause.error == -ETIMEDOUT);
++		CU_ASSERT(w.at_bdev);
++		CU_ASSERT(g_ss->state == SPDK_NVMF_SUBSYSTEM_ACTIVE);
++		ut_write_done(&w);
++
++		/* What held the drain ends as any other write, and the next pause is a barrier. */
++		ut_write_done(&stuck);
++		ut_pause("");
++		for (i = 0; i < UT_THREADS; i++) {
++			ut_write(&after[i], i, 1);
++			ut_check_held(&after[i]);
++		}
++		ut_teardown();
++	}
++}
++
++/* The fence path does not wait for the drain either. */
++static void
++test_pause_draining_force_resume(void)
++{
++	struct ut_cmd stuck, w;
++	struct spdk_jsonrpc_request pause, resume;
++	char token[64];
++
++	ut_setup();
++	ut_write(&stuck, 1, 1);
++	ut_rpc_start(&pause, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\"}");
++	ut_write(&w, 1, 1);
++	ut_check_held(&w);
++
++	/* Neither a resume nor another pause takes the draining one for nothing or a barrier. */
++	ut_rpc_start(&resume, "nvmf_subsystem_resume", "{\"nqn\":\"" UT_NQN "\"}");
++	CU_ASSERT(resume.replied);
++	CU_ASSERT(resume.error == -EAGAIN);
++	ut_rpc_start(&resume, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\"}");
++	CU_ASSERT(resume.replied);
++	CU_ASSERT(resume.error == -EAGAIN);
++	CU_ASSERT(!pause.replied);
++
++	ut_rpc_start(&resume, "nvmf_subsystem_resume", "{\"nqn\":\"" UT_NQN "\",\"force\":true}");
++	CU_ASSERT(resume.replied);
++	CU_ASSERT(resume.error == 0);
++	CU_ASSERT(strstr(resume.msg, "\"resumed\":true") != NULL);
++	CU_ASSERT(strstr(resume.msg, "\"barrier_intact\":false") != NULL);
++	CU_ASSERT(pause.replied);
++	CU_ASSERT(pause.error == -ECANCELED);
++	CU_ASSERT(w.at_bdev);
++	ut_write_done(&w);
++	ut_write_done(&stuck);
++
++	/* Its deadline went with it. */
++	snprintf(token, sizeof(token), "%s", ut_pause(",\"ttl_ms\":60000"));
++	spdk_delay_us(30000 * 1000);
++	poll_threads();
++	ut_check_resume(token, true, true);
++	ut_teardown();
++}
++
++/* The pause waits behind a change of the target's own, which holds the subsystem until it ends:
++ * giving the pause up leaves that change alone. */
++static void
++test_pause_queued_force_resume(void)
++{
++	struct ut_cmd stuck, w;
++	struct spdk_jsonrpc_request pause, resume;
++	int resumed = 1;
++
++	ut_setup();
++	ut_write(&stuck, 1, 1);
++	CU_ASSERT(spdk_nvmf_subsystem_pause(g_ss, 1, ut_internal_paused, &resumed) == 0);
++	poll_threads();
++	ut_rpc_start(&pause, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\"}");
++	CU_ASSERT(!pause.replied);
++	ut_rpc_start(&resume, "nvmf_subsystem_resume", "{\"nqn\":\"" UT_NQN "\",\"force\":true}");
++	CU_ASSERT(pause.replied);
++	CU_ASSERT(pause.error == -ECANCELED);
++	CU_ASSERT(resume.replied);
++	CU_ASSERT(resume.error == -EAGAIN);
++	CU_ASSERT(resumed == 1);
++	ut_write_done(&stuck);
++	CU_ASSERT(resumed == 0);
++	ut_write(&w, 1, 1);
++	CU_ASSERT(w.at_bdev);
++	ut_write_done(&w);
++
++	/* The same, once the change is done and its resume is still to come: the pause drains a
++	 * subsystem already paused, which that resume opens again. */
++	resumed = 1;
++	ut_write(&stuck, 1, 1);
++	CU_ASSERT(spdk_nvmf_subsystem_pause(g_ss, 0, ut_state_done, &resumed) == 0);
++	poll_threads();
++	CU_ASSERT(resumed == 0);
++	ut_rpc_start(&pause, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\"}");
++	CU_ASSERT(!pause.replied);
++	ut_rpc_start(&resume, "nvmf_subsystem_resume", "{\"nqn\":\"" UT_NQN "\",\"force\":true}");
++	CU_ASSERT(pause.replied);
++	CU_ASSERT(resume.error == -EAGAIN);
++	CU_ASSERT(spdk_nvmf_subsystem_resume(g_ss, NULL, NULL) == 0);
++	poll_threads();
++	ut_write(&w, 1, 1);
++	CU_ASSERT(w.at_bdev);
++	ut_write_done(&w);
++	ut_write_done(&stuck);
++	ut_teardown();
++}
++
++/* The host keeps alive while its subsystem drains, then stays paused, for longer than the
++ * keep-alive timeout. One that stopped to is still found out. */
++static void
++test_pause_serves_keep_alive(void)
++{
++	struct ut_cmd stuck, ka[5], w;
++	struct spdk_jsonrpc_request pause;
++	int i;
++
++	ut_setup();
++	g_ctrlr->feat.keep_alive_timer.bits.kato = 10000;
++	nvmf_ctrlr_start_keep_alive_timer(g_ctrlr);
++	ut_write(&stuck, 0, 1);
++	ut_rpc_start(&pause, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\",\"ttl_ms\":60000}");
++	for (i = 0; i < 5; i++) {
++		if (i == 2) {
++			CU_ASSERT(!pause.replied);
++			ut_write_done(&stuck);
++			CU_ASSERT(pause.replied && pause.error == 0);
++		}
++		ut_submit(&ka[i], &g_admin_qpair, SPDK_NVME_OPC_KEEP_ALIVE, 0);
++		CU_ASSERT(ka[i].completed);
++		CU_ASSERT(ka[i].rsp.nvme_cpl.status.sc == SPDK_NVME_SC_SUCCESS);
++		spdk_delay_us(5000 * 1000);
++		poll_threads();
++		CU_ASSERT(g_ctrlr->vcprop.csts.bits.cfs == 0);
++	}
++	ut_write(&w, 0, 1);
++	ut_check_held(&w);
++
++	spdk_delay_us(20000 * 1000);
++	poll_threads();
++	CU_ASSERT(g_ctrlr->vcprop.csts.bits.cfs == 1);
++
++	spdk_poller_unregister(&g_ctrlr->keep_alive_poller);
++	ut_teardown();
++}
++
++/* A pause ends with its subsystem: one created next, at the same address and under the same name,
++ * has none. */
++static void
++test_pause_ends_with_subsystem(void)
++{
++	struct ut_cmd stuck, w;
++	struct spdk_jsonrpc_request pause;
++	char token[64];
++	int status = 1;
++
++	ut_setup();
++	snprintf(token, sizeof(token), "%s", ut_pause(",\"ttl_ms\":5000"));
++	ut_host_disconnect();
++	CU_ASSERT(spdk_nvmf_subsystem_stop_for_destroy(g_ss, ut_state_done, &status) == 0);
++	poll_threads();
++	CU_ASSERT(status == 0);
++	CU_ASSERT(spdk_nvmf_subsystem_destroy(g_ss, NULL, NULL) == 0);
++	poll_threads();
++	g_ss = ut_subsystem_create();
++	CU_ASSERT(g_ss == g_subsystem_mem);
++	ut_host_connect();
++
++	ut_check_resume(token, false, false);
++	ut_write(&stuck, 1, 1);
++	ut_rpc_start(&pause, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\",\"ttl_ms\":30000}");
++	CU_ASSERT(!pause.replied);
++	ut_write_done(&stuck);
++	CU_ASSERT(pause.replied && pause.error == 0);
++
++	/* Nor does the first pause's deadline end it. */
++	spdk_delay_us(5000 * 1000);
++	poll_threads();
++	ut_write(&w, 1, 1);
++	ut_check_held(&w);
++	ut_teardown();
++}
++
++/* The resume waits behind the stop that ends the pause. */
++static void
++test_pause_ends_before_queued_resume(void)
++{
++	char token[64];
++	int status = 1;
++
++	ut_setup();
++	snprintf(token, sizeof(token), "%s", ut_pause(""));
++	ut_host_disconnect();
++	CU_ASSERT(spdk_nvmf_subsystem_stop(g_ss, ut_state_done, &status) == 0);
++	ut_check_resume(token, false, false);
++	CU_ASSERT(status == 0);
++	CU_ASSERT(g_ss->state == SPDK_NVMF_SUBSYSTEM_INACTIVE);
++	ut_teardown();
++}
++
++/* The target shuts down with a pause standing: nothing of it is left to expire. */
++static void
++test_pause_ends_with_target(void)
++{
++	ut_setup();
++	ut_pause(",\"ttl_ms\":5000");
++	ut_tgt_fini();
++	spdk_delay_us(5000 * 1000);
++	poll_threads();
++	ut_teardown();
++}
++
++/* A token that is none is not the absence of one: nothing says whose pause it would end. */
++static void
++test_resume_refuses_malformed_token(void)
++{
++	const char *bad[] = { "", "garbage", "12", "12:", ":1", "12:1x", "12:1:1", "-1:1",
++			      "12:-1"
++			    };
++	struct spdk_jsonrpc_request resume;
++	struct ut_cmd w;
++	char token[64], longer[80];
++	size_t i;
++
++	ut_setup();
++	snprintf(token, sizeof(token), "%s", ut_pause(""));
++	for (i = 0; i < SPDK_COUNTOF(bad); i++) {
++		ut_rpc_start(&resume, "nvmf_subsystem_resume",
++			     "{\"nqn\":\"" UT_NQN "\",\"token\":\"%s\"}", bad[i]);
++		CU_ASSERT(resume.replied);
++		CU_ASSERT(resume.error == -EINVAL);
++	}
++	snprintf(longer, sizeof(longer), "%s ", token);
++	ut_rpc_start(&resume, "nvmf_subsystem_resume",
++		     "{\"nqn\":\"" UT_NQN "\",\"token\":\"%s\"}", longer);
++	CU_ASSERT(resume.error == -EINVAL);
++	ut_write(&w, 1, 1);
++	ut_check_held(&w);
++	ut_check_resume(token, true, true);
++	ut_write_done(&w);
++
++	/* The fence path looks at no token. */
++	ut_pause("");
++	ut_rpc_start(&resume, "nvmf_subsystem_resume",
++		     "{\"nqn\":\"" UT_NQN "\",\"token\":\"garbage\",\"force\":true}");
++	CU_ASSERT(resume.replied && resume.error == 0);
++	CU_ASSERT(strstr(resume.msg, "\"resumed\":true") != NULL);
++	ut_teardown();
++}
++
++/* The answer certifies the drain of the namespace asked for: it needs one, and the same. */
++static void
++test_pause_certifies_its_own_namespace(void)
++{
++	const uint32_t none[] = { 3, 7, UINT32_MAX };
++	struct spdk_jsonrpc_request pause;
++	struct ut_cmd other;
++	char token[64], again[64];
++	size_t i;
++
++	ut_setup();
++	for (i = 0; i < SPDK_COUNTOF(none); i++) {
++		ut_rpc_start(&pause, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\",\"nsid\":%u}",
++			     none[i]);
++		CU_ASSERT(pause.replied);
++		CU_ASSERT(pause.error == -EINVAL);
++		CU_ASSERT(g_ss->state == SPDK_NVMF_SUBSYSTEM_ACTIVE);
++	}
++
++	/* A pause of one namespace leaves the other one's I/O alone: it is no barrier for it. */
++	ut_write(&other, 1, 2);
++	snprintf(token, sizeof(token), "%s", ut_pause(",\"nsid\":1"));
++	CU_ASSERT(other.at_bdev && !other.completed);
++	ut_rpc_start(&pause, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\",\"nsid\":2}");
++	CU_ASSERT(pause.replied);
++	CU_ASSERT(pause.error == -EBUSY);
++	ut_write_done(&other);
++
++	/* The refusal took nothing from the pause that stands. */
++	snprintf(again, sizeof(again), "%s", ut_pause(",\"nsid\":1"));
++	CU_ASSERT(strcmp(token, again) == 0);
++	ut_check_resume(token, true, true);
++
++	/* The default is the first namespace, whichever is paused. */
++	ut_pause(",\"nsid\":2");
++	ut_rpc_start(&pause, "nvmf_subsystem_pause", "{\"nqn\":\"" UT_NQN "\"}");
++	CU_ASSERT(pause.error == -EBUSY);
++	ut_teardown();
++}
++
++/* Every resume leaves a trace that says which subsystem, which pause, and whether by force: also
++ * the forced one that finds nothing, and never the caller's own text. */
++static void
++test_resume_is_audited(void)
++{
++	struct spdk_jsonrpc_request resume;
++	char token[64], expected[256];
++
++	ut_setup();
++	snprintf(token, sizeof(token), "%s", ut_pause(""));
++	ut_rpc_start(&resume, "nvmf_subsystem_resume", "{\"nqn\":\"" UT_NQN "\",\"token\":\"%s\"}",
++		     token);
++	CU_ASSERT(resume.audits == 1);
++	snprintf(expected, sizeof(expected), "nvmf_subsystem_resume nqn=%s force=false token=%s",
++		 UT_NQN, token);
++	CU_ASSERT(strncmp(resume.audit, expected, strlen(expected)) == 0);
++	CU_ASSERT(strstr(resume.audit, "standing=") != NULL);
++
++	/* What it names is what it ended. */
++	snprintf(token, sizeof(token), "%s", ut_pause(""));
++	ut_rpc_start(&resume, "nvmf_subsystem_resume", "{\"nqn\":\"" UT_NQN "\",\"force\":true}");
++	CU_ASSERT(resume.audits == 1);
++	snprintf(expected, sizeof(expected), "nvmf_subsystem_resume nqn=%s force=true token=none "
++		 "standing=%s", UT_NQN, token);
++	CU_ASSERT(strcmp(resume.audit, expected) == 0);
++
++	ut_rpc_start(&resume, "nvmf_subsystem_resume", "{\"nqn\":\"" UT_NQN "\",\"force\":true}");
++	CU_ASSERT(resume.audits == 1);
++	snprintf(expected, sizeof(expected), "nvmf_subsystem_resume nqn=%s force=true token=none "
++		 "standing=none", UT_NQN);
++	CU_ASSERT(strcmp(resume.audit, expected) == 0);
++
++	ut_rpc_start(&resume, "nvmf_subsystem_resume",
++		     "{\"nqn\":\"" UT_NQN "\",\"token\":\"1:1\\nforged\",\"force\":true}");
++	CU_ASSERT(resume.replied);
++	CU_ASSERT(strstr(resume.audit, "forged") == NULL);
++	ut_teardown();
++}
++
++int
++main(int argc, char **argv)
++{
++	CU_pSuite suite = NULL;
++	unsigned int num_failures;
++
++	CU_initialize_registry();
++	suite = CU_add_suite("nvmf_pause_rpc", NULL, NULL);
++	CU_ADD_TEST(suite, test_pause_holds_then_resumes);
++	CU_ADD_TEST(suite, test_pause_ttl);
++	CU_ADD_TEST(suite, test_barrier_holds_internal_pause_resume);
++	CU_ADD_TEST(suite, test_barrier_internal_resume_releases_others);
++	CU_ADD_TEST(suite, test_barrier_holds_ns_resize);
++	CU_ADD_TEST(suite, test_barrier_ns_hot_remove);
++	CU_ADD_TEST(suite, test_barrier_intact_tells_history);
++	CU_ADD_TEST(suite, test_pause_drain_deadline);
++	CU_ADD_TEST(suite, test_pause_draining_force_resume);
++	CU_ADD_TEST(suite, test_pause_queued_force_resume);
++	CU_ADD_TEST(suite, test_pause_serves_keep_alive);
++	CU_ADD_TEST(suite, test_pause_ends_with_subsystem);
++	CU_ADD_TEST(suite, test_pause_ends_before_queued_resume);
++	CU_ADD_TEST(suite, test_pause_ends_with_target);
++	CU_ADD_TEST(suite, test_resume_refuses_malformed_token);
++	CU_ADD_TEST(suite, test_pause_certifies_its_own_namespace);
++	CU_ADD_TEST(suite, test_resume_is_audited);
++
++	num_failures = spdk_ut_run_tests(argc, argv, NULL);
++	CU_cleanup_registry();
++	return num_failures;
++}
