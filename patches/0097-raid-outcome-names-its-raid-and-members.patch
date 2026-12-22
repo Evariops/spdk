@@ -1,0 +1,396 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 327147b..5f50fd4 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -4556,8 +4556,9 @@ raid_bdev_start_rebuild(struct raid_base_bdev_info *target)
+ 	snprintf(token, sizeof(token), "auto:%s:%s:%" PRIu64,
+ 		 target->raid_bdev->bdev.name, target->name != NULL ? target->name : "?",
+ 		 spdk_get_ticks());
+-	raid_rebuild_outcome_open(token, target->raid_bdev->bdev.name, target->name,
+-				  &process->outcome);
++	raid_rebuild_outcome_open(token, target->raid_bdev->bdev.name,
++				  &target->raid_bdev->bdev.uuid, target->name, &process->outcome);
++	raid_rebuild_outcome_add_member(process->outcome, &target->uuid);
+ 
+ 	raid_bdev_process_start(process);
+ 
+@@ -4605,12 +4606,14 @@ raid_bdev_start_seeded_rebuild(struct raid_base_bdev_info *target,
+ 			 spdk_get_ticks());
+ 		rebuild_token = auto_token;
+ 	}
+-	rc = raid_rebuild_outcome_open(rebuild_token, target->raid_bdev->bdev.name, target->name,
++	rc = raid_rebuild_outcome_open(rebuild_token, target->raid_bdev->bdev.name,
++				       &target->raid_bdev->bdev.uuid, target->name,
+ 				       &process->outcome);
+ 	if (rc == -EBUSY) {
+ 		raid_bdev_process_free(process);
+ 		return rc;
+ 	}
++	raid_rebuild_outcome_add_member(process->outcome, &target->uuid);
+ 
+ 	process->seeded = true;
+ 	process->seed_ranges = ranges;
+diff --git a/module/bdev/raid/bdev_raid_outcomes.c b/module/bdev/raid/bdev_raid_outcomes.c
+index 3512019..48d4523 100644
+--- a/module/bdev/raid/bdev_raid_outcomes.c
++++ b/module/bdev/raid/bdev_raid_outcomes.c
+@@ -16,6 +16,11 @@ struct raid_rebuild_outcome {
+ 	char					token[RAID_REBUILD_TOKEN_MAX];
+ 	char					*raid_name;
+ 	char					*base_bdev_name;
++	/* Evariops 0097: what the attempt is about, and when it started. */
++	struct spdk_uuid			raid_uuid;
++	struct spdk_uuid			*members;
++	uint32_t				num_members;
++	uint64_t				start_ticks;
+ 	enum raid_rebuild_outcome_state		state;
+ 	uint64_t				bytes;
+ 	bool					verified;
+@@ -44,6 +49,7 @@ raid_rebuild_outcome_free(struct raid_rebuild_outcome *outcome)
+ {
+ 	free(outcome->raid_name);
+ 	free(outcome->base_bdev_name);
++	free(outcome->members);
+ 	free(outcome);
+ }
+ 
+@@ -77,7 +83,8 @@ raid_rebuild_outcome_find(const char *token)
+ }
+ 
+ int
+-raid_rebuild_outcome_open(const char *token, const char *raid_name, const char *base_bdev_name,
++raid_rebuild_outcome_open(const char *token, const char *raid_name,
++			  const struct spdk_uuid *raid_uuid, const char *base_bdev_name,
+ 			  struct raid_rebuild_outcome **_outcome)
+ {
+ 	struct raid_rebuild_outcome *outcome;
+@@ -111,10 +118,15 @@ raid_rebuild_outcome_open(const char *token, const char *raid_name, const char *
+ 	} else {
+ 		free(outcome->raid_name);
+ 		free(outcome->base_bdev_name);
++		free(outcome->members);
+ 	}
+ 
+ 	outcome->raid_name = strdup(raid_name != NULL ? raid_name : "");
+ 	outcome->base_bdev_name = strdup(base_bdev_name != NULL ? base_bdev_name : "");
++	spdk_uuid_copy(&outcome->raid_uuid, raid_uuid);
++	outcome->members = NULL;
++	outcome->num_members = 0;
++	outcome->start_ticks = spdk_get_ticks();
+ 	outcome->state = RAID_REBUILD_OUTCOME_RUNNING;
+ 	outcome->bytes = 0;
+ 	outcome->verified = false;
+@@ -127,6 +139,28 @@ raid_rebuild_outcome_open(const char *token, const char *raid_name, const char *
+ 	return 0;
+ }
+ 
++void
++raid_rebuild_outcome_add_member(struct raid_rebuild_outcome *outcome, const struct spdk_uuid *uuid)
++{
++	struct spdk_uuid *members;
++
++	if (outcome == NULL) {
++		return;
++	}
++
++	spdk_spin_lock(&g_raid_rebuild_outcomes_lock);
++	members = realloc(outcome->members, (outcome->num_members + 1) * sizeof(*members));
++	if (members != NULL) {
++		spdk_uuid_copy(&members[outcome->num_members], uuid);
++		outcome->members = members;
++		outcome->num_members++;
++	} else {
++		SPDK_ERRLOG("Token '%s' will not prove anything of a member: out of memory\n",
++			    outcome->token);
++	}
++	spdk_spin_unlock(&g_raid_rebuild_outcomes_lock);
++}
++
+ void
+ raid_rebuild_outcome_add_bytes(struct raid_rebuild_outcome *outcome, uint64_t bytes)
+ {
+@@ -171,25 +205,50 @@ raid_rebuild_outcome_finish(struct raid_rebuild_outcome *outcome,
+ 	spdk_spin_unlock(&g_raid_rebuild_outcomes_lock);
+ }
+ 
+-bool
+-raid_rebuild_outcome_is_succeeded_verified(const char *token)
++static bool
++raid_rebuild_outcome_has_member(const struct raid_rebuild_outcome *outcome, const char *member_id)
+ {
+-	struct raid_rebuild_outcome *outcome;
+-	bool ok = false;
++	struct spdk_uuid uuid;
++	uint32_t i;
+ 
+-	if (token == NULL || token[0] == '\0') {
++	if (spdk_uuid_parse(&uuid, member_id) != 0) {
+ 		return false;
+ 	}
+ 
++	for (i = 0; i < outcome->num_members; i++) {
++		if (spdk_uuid_compare(&outcome->members[i], &uuid) == 0) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
++bool
++raid_rebuild_outcome_proves(const char *token, const struct spdk_uuid *raid_uuid,
++			    const char *member_id, uint64_t since_ticks, const char **why)
++{
++	const struct raid_rebuild_outcome *outcome;
++
++	*why = NULL;
++
+ 	spdk_spin_lock(&g_raid_rebuild_outcomes_lock);
+ 	raid_rebuild_outcomes_purge_expired();
+ 	outcome = raid_rebuild_outcome_find(token);
+-	if (outcome != NULL) {
+-		ok = outcome->state == RAID_REBUILD_OUTCOME_SUCCEEDED && outcome->verified;
++	if (outcome == NULL) {
++		*why = "no such outcome, or it expired";
++	} else if (outcome->state != RAID_REBUILD_OUTCOME_SUCCEEDED || !outcome->verified) {
++		*why = "it did not succeed, or was not verified";
++	} else if (spdk_uuid_compare(&outcome->raid_uuid, raid_uuid) != 0) {
++		*why = "it is about another raid";
++	} else if (!raid_rebuild_outcome_has_member(outcome, member_id)) {
++		*why = "it is not about that member";
++	} else if (outcome->start_ticks < since_ticks) {
++		*why = "it started before";
+ 	}
+ 	spdk_spin_unlock(&g_raid_rebuild_outcomes_lock);
+ 
+-	return ok;
++	return *why == NULL;
+ }
+ 
+ static const char *
+diff --git a/module/bdev/raid/bdev_raid_outcomes.h b/module/bdev/raid/bdev_raid_outcomes.h
+index 33006a0..54f9d35 100644
+--- a/module/bdev/raid/bdev_raid_outcomes.h
++++ b/module/bdev/raid/bdev_raid_outcomes.h
+@@ -8,7 +8,7 @@
+  * raid bdev they describe, so "what happened to attempt <token>?" stays
+  * answerable after the raid is gone. It is a fast-path proof only — the durable
+  * proof is the superblock. Other modules couple to it through this header: the
+- * CBT module calls raid_rebuild_outcome_is_succeeded_verified() before letting
++ * CBT module calls raid_rebuild_outcome_proves() before letting
+  * an epoch close discard a frozen delta. */
+ 
+ #ifndef SPDK_BDEV_RAID_OUTCOMES_H
+@@ -16,6 +16,7 @@
+ 
+ #include "spdk/stdinc.h"
+ #include "spdk/json.h"
++#include "spdk/uuid.h"
+ 
+ /* Max token length including the NUL terminator. Tokens come from the caller
+  * and must be deterministic per attempt, so a retry reuses its token. */
+@@ -40,9 +41,15 @@ struct raid_rebuild_outcome;
+  * is under way: two attempts would share the entry, and the end of one free it under
+  * the other. -ENOMEM leaves *outcome NULL, which every other function here takes: a
+  * rebuild without an entry is unobservable rather than fatal. */
+-int raid_rebuild_outcome_open(const char *token, const char *raid_name, const char *base_bdev_name,
++int raid_rebuild_outcome_open(const char *token, const char *raid_name,
++			      const struct spdk_uuid *raid_uuid, const char *base_bdev_name,
+ 			      struct raid_rebuild_outcome **outcome);
+ 
++/* Evariops 0097: a member the attempt is about: the one a rebuild writes, each of those
++ * a verify pass compares. */
++void raid_rebuild_outcome_add_member(struct raid_rebuild_outcome *outcome,
++				     const struct spdk_uuid *uuid);
++
+ void raid_rebuild_outcome_add_bytes(struct raid_rebuild_outcome *outcome, uint64_t bytes);
+ 
+ void raid_rebuild_outcome_set_verifying(struct raid_rebuild_outcome *outcome);
+@@ -52,9 +59,12 @@ void raid_rebuild_outcome_set_verifying(struct raid_rebuild_outcome *outcome);
+ void raid_rebuild_outcome_finish(struct raid_rebuild_outcome *outcome,
+ 		enum raid_rebuild_outcome_state terminal, bool verified);
+ 
+-/* True only for a terminal entry that both succeeded and was verified. Gates
+- * discarding a CBT delta: an expired or unknown token reads as false. */
+-bool raid_rebuild_outcome_is_succeeded_verified(const char *token);
++/* Evariops 0097: whether the entry proves that the member of the raid raid_uuid whose
++ * UUID reads member_id holds what the raid held at since_ticks: an attempt that
++ * succeeded and was verified, started since then, on that raid and about that member.
++ * Otherwise *why says what is missing. Gates discarding a CBT delta. */
++bool raid_rebuild_outcome_proves(const char *token, const struct spdk_uuid *raid_uuid,
++				 const char *member_id, uint64_t since_ticks, const char **why);
+ 
+ /* Write the registry (optionally filtered by token) as a JSON array of
+  * {token, state, bytes, verified, finished_at}. */
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index 41d4db2..97a20a1 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -226,6 +226,12 @@ raid_verify_finish(struct raid_verify_ctx *c, int rc)
+ 	raid_verify_complete(c, rc);
+ }
+ 
++static bool
++raid_verify_leg_readable(const struct raid_base_bdev_info *base_info)
++{
++	return base_info->is_configured && !base_info->read_excluded && base_info->desc != NULL;
++}
++
+ static uint32_t
+ raid_verify_count_legs(struct raid_bdev *raid_bdev, struct raid_base_bdev_info **first)
+ {
+@@ -234,8 +240,7 @@ raid_verify_count_legs(struct raid_bdev *raid_bdev, struct raid_base_bdev_info *
+ 
+ 	*first = NULL;
+ 	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+-		if (base_info->is_configured && !base_info->read_excluded &&
+-		    base_info->desc != NULL) {
++		if (raid_verify_leg_readable(base_info)) {
+ 			if (*first == NULL) {
+ 				*first = base_info;
+ 			}
+@@ -284,8 +289,7 @@ raid_verify_next_leg(struct raid_verify_ctx *c)
+ 		struct raid_base_bdev_info *base_info =
+ 			&raid_bdev->base_bdev_info[c->leg_slot];
+ 
+-		if (base_info != c->arbiter && base_info->is_configured &&
+-		    !base_info->read_excluded && base_info->desc != NULL) {
++		if (base_info != c->arbiter && raid_verify_leg_readable(base_info)) {
+ 			return base_info;
+ 		}
+ 		c->leg_slot++;
+@@ -735,7 +739,7 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 	struct rpc_bdev_raid_verify_ranges req = {};
+ 	struct raid_verify_ctx *c = NULL;
+ 	struct raid_bdev *raid_bdev;
+-	struct raid_base_bdev_info *arbiter;
++	struct raid_base_bdev_info *base_info, *arbiter;
+ 	uint32_t configured, verify_mb_sec, i;
+ 	uint64_t buf_len, strip_blocks = 0, stripe_blocks = 0;
+ 	bool syndrome, scan = false;
+@@ -938,7 +942,8 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 	} else {
+ 		token = req.token;
+ 	}
+-	rc = raid_rebuild_outcome_open(token, req.name, "(verify_ranges)", &c->outcome);
++	rc = raid_rebuild_outcome_open(token, req.name, &raid_bdev->bdev.uuid, "(verify_ranges)",
++				       &c->outcome);
+ 	if (rc == -EBUSY) {
+ 		spdk_put_io_channel(c->ch);
+ 		spdk_bdev_close(c->desc);
+@@ -949,6 +954,11 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 						     token);
+ 		goto cleanup;
+ 	}
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		if (raid_verify_leg_readable(base_info)) {
++			raid_rebuild_outcome_add_member(c->outcome, &base_info->uuid);
++		}
++	}
+ 	raid_rebuild_outcome_set_verifying(c->outcome);
+ 
+ 	/* Audit trail: this is a long-lived reader holding LBA locks. */
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index e724bc2..5c05861 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -4278,7 +4278,7 @@ test_raid_verify_ranges_ends_when_its_legs_change(void)
+ 		outcome = ut_verify_ranges(0, 0, &rc);
+ 		CU_ASSERT(rc == -EAGAIN);
+ 		CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_FAILED);
+-		CU_ASSERT(!raid_rebuild_outcome_is_succeeded_verified("verify-ut"));
++		CU_ASSERT(!outcome->verified);
+ 		CU_ASSERT(g_ut_chunks_unlocked - cases[i].after_chunk <= 1);
+ 		ut_verify_teardown();
+ 	}
+@@ -4288,14 +4288,14 @@ test_raid_verify_ranges_ends_when_its_legs_change(void)
+ 	outcome = ut_verify_ranges(0, 0, &rc);
+ 	CU_ASSERT(rc == 0);
+ 	CU_ASSERT(g_ut_chunks_unlocked == UT_VERIFY_CHUNKS);
+-	CU_ASSERT(raid_rebuild_outcome_is_succeeded_verified("verify-ut"));
++	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_SUCCEEDED && outcome->verified);
+ 
+ 	g_ut_base_diverges = spdk_bdev_get_by_name("Nvme2n1");
+ 	g_ut_base_diverges_from = 0;
+ 	outcome = ut_verify_ranges(0, 0, &rc);
+ 	CU_ASSERT(rc == 0);
+ 	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_DIVERGENT);
+-	CU_ASSERT(!raid_rebuild_outcome_is_succeeded_verified("verify-ut"));
++	CU_ASSERT(!outcome->verified);
+ 	ut_verify_teardown();
+ }
+ 
+@@ -4441,6 +4441,65 @@ test_raid_outcome_token_of_an_attempt_under_way_is_refused(void)
+ 	ut_verify_teardown();
+ }
+ 
++/* Evariops 0097: whether the outcome of token proves the base bdev name in sync with
++ * the raid since since_ticks. */
++static bool
++ut_outcome_proves(const char *token, const struct spdk_uuid *raid_uuid, const char *name,
++		  uint64_t since_ticks)
++{
++	char member_id[SPDK_UUID_STRING_LEN];
++	const char *why;
++	bool proves;
++
++	spdk_uuid_fmt_lower(member_id, sizeof(member_id), &spdk_bdev_get_by_name(name)->uuid);
++	proves = raid_rebuild_outcome_proves(token, raid_uuid, member_id, since_ticks, &why);
++	CU_ASSERT(proves == (why == NULL));
++
++	return proves;
++}
++
++/* Evariops 0097: an outcome proves something of the members it is about, on their raid,
++ * from its start: the member a rebuild wrote, the legs a verify pass compared. */
++static void
++test_raid_outcome_proves_its_own_members(void)
++{
++	struct spdk_uuid raid_uuid, other_uuid;
++	struct raid_bdev *raid_bdev;
++	const char *why;
++	uint64_t before;
++	int rc;
++
++	raid_bdev = ut_verify_setup(2);
++	ut_leg_joins_write_only("Nvme2n1");
++	spdk_uuid_copy(&raid_uuid, &raid_bdev->bdev.uuid);
++	spdk_uuid_generate(&other_uuid);
++
++	/* the legs compared, not the member yet to be rebuilt */
++	before = spdk_get_ticks();
++	ut_verify_ranges(0, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(ut_outcome_proves("verify-ut", &raid_uuid, "Nvme0n1", before));
++	CU_ASSERT(ut_outcome_proves("verify-ut", &raid_uuid, "Nvme1n1", before));
++	CU_ASSERT(!ut_outcome_proves("verify-ut", &raid_uuid, "Nvme2n1", before));
++	CU_ASSERT(!ut_outcome_proves("verify-ut", &other_uuid, "Nvme1n1", before));
++	CU_ASSERT(!ut_outcome_proves("verify-ut", &raid_uuid, "Nvme1n1", before + 1));
++	CU_ASSERT(!ut_outcome_proves("unknown", &raid_uuid, "Nvme1n1", before));
++	CU_ASSERT(!raid_rebuild_outcome_proves("verify-ut", &raid_uuid, "backend-1", before, &why));
++
++	/* the member rebuilt, not the others, and not before it is */
++	CU_ASSERT(ut_seeded_rebuild("Nvme2n1", "rebuild-ut") == 0);
++	CU_ASSERT(!ut_outcome_proves("rebuild-ut", &raid_uuid, "Nvme2n1", before));
++	poll_app_thread();
++	ut_run_process(raid_bdev);
++	CU_ASSERT(ut_outcome_proves("rebuild-ut", &raid_uuid, "Nvme2n1", before));
++	CU_ASSERT(!ut_outcome_proves("rebuild-ut", &raid_uuid, "Nvme1n1", before));
++
++	ut_verify_ranges(0, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(ut_outcome_proves("verify-ut", &raid_uuid, "Nvme2n1", before));
++	ut_verify_teardown();
++}
++
+ /* Evariops 0079: the read preference names one configured member of a raid1, and
+  * leaves with it. The suite's own module stands in for raid1. */
+ static void
+@@ -4589,6 +4648,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_verify_ranges_ends_when_its_legs_change);
+ 	CU_ADD_TEST(suite, test_raid_verify_ranges_partial_pass_is_not_verified);
+ 	CU_ADD_TEST(suite, test_raid_outcome_token_of_an_attempt_under_way_is_refused);
++	CU_ADD_TEST(suite, test_raid_outcome_proves_its_own_members);
+ 	CU_ADD_TEST(suite, test_raid1_read_preference_names_one_configured_member);
+ 
+ 	spdk_thread_lib_init(test_new_thread_fn, 0);

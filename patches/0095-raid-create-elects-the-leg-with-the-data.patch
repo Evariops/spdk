@@ -1,0 +1,1054 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index f7ae57d..6b99c55 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3100,6 +3100,23 @@ raid_bdev_sb_max_content_generation(const struct raid_bdev_superblock *sb)
+ 	return max_gen;
+ }
+ 
++/* Evariops 0095: the epoch the members last served in, which a member that joins
++ * them adopts with their generation: a later create orders the legs by it. */
++static uint64_t
++raid_bdev_sb_max_view_epoch(const struct raid_bdev_superblock *sb)
++{
++	uint64_t max_epoch = 0;
++	uint8_t i;
++
++	for (i = 0; i < sb->base_bdevs_size; i++) {
++		if (sb->base_bdevs[i].state == RAID_SB_BASE_BDEV_CONFIGURED) {
++			max_epoch = spdk_max(max_epoch, sb->base_bdevs[i].view_epoch);
++		}
++	}
++
++	return max_epoch;
++}
++
+ static void
+ raid_bdev_process_finish_write_sb(void *ctx)
+ {
+@@ -3108,6 +3125,7 @@ raid_bdev_process_finish_write_sb(void *ctx)
+ 	struct raid_bdev_sb_base_bdev *sb_base_bdev;
+ 	struct raid_base_bdev_info *base_info;
+ 	uint64_t adopted_gen = raid_bdev_sb_max_content_generation(sb);
++	uint64_t adopted_epoch = raid_bdev_sb_max_view_epoch(sb);
+ 	uint8_t i;
+ 
+ 	for (i = 0; i < sb->base_bdevs_size; i++) {
+@@ -3128,6 +3146,8 @@ raid_bdev_process_finish_write_sb(void *ctx)
+ 				 * the SAME transaction as the CONFIGURED flip. */
+ 				sb_base_bdev->content_generation = adopted_gen;
+ 				base_info->content_generation = adopted_gen;
++				sb_base_bdev->view_epoch = adopted_epoch;
++				base_info->view_epoch = adopted_epoch;
+ 			}
+ 		}
+ 	}
+@@ -4659,12 +4679,15 @@ raid_bdev_skip_rebuild_unquiesced(void *ctx, int status)
+ 				 * flipping this slot, or this slot's stale generation
+ 				 * could win the max. */
+ 				uint64_t adopted_gen = raid_bdev_sb_max_content_generation(sb);
++				uint64_t adopted_epoch = raid_bdev_sb_max_view_epoch(sb);
+ 
+ 				sb_base_bdev->state = RAID_SB_BASE_BDEV_CONFIGURED;
+ 				sb_base_bdev->data_offset = base_info->data_offset;
+ 				spdk_uuid_copy(&sb_base_bdev->uuid, &base_info->uuid);
+ 				sb_base_bdev->content_generation = adopted_gen;
+ 				base_info->content_generation = adopted_gen;
++				sb_base_bdev->view_epoch = adopted_epoch;
++				base_info->view_epoch = adopted_epoch;
+ 				break;
+ 			}
+ 		}
+@@ -4966,6 +4989,17 @@ raid_bdev_read_stamp(const struct raid_bdev_superblock *sb, const struct spdk_uu
+ 	}
+ }
+ 
++/* Evariops 0095: the newest view a leg served in, which orders the legs of a
++ * volume before their generations: a raid of a newer view acknowledged writes a leg
++ * it did not count never had, however many ejections that leg's last owner went
++ * through. Its superblock's stamp tells it, and its own slot when a create brought
++ * the stamp back to an older epoch. */
++static uint64_t
++raid_bdev_stamp_served_epoch(const struct raid_bdev_stamp *stamp)
++{
++	return spdk_max(stamp->epoch, stamp->own_view_epoch);
++}
++
+ /* Evariops 0053: whether a raid of view may take a leg so stamped. A leg of
+  * another lineage is another volume's (-EEXIST). A leg another owner stamped in
+  * the view's epoch or a newer one is held by a raid that a view at least as
+@@ -5049,6 +5083,7 @@ raid_bdev_check_stamp(struct raid_bdev *raid_bdev, const struct raid_bdev_superb
+ 	}
+ 
+ 	if (!stamp.stamped || !stamp.own_configured ||
++	    raid_bdev_stamp_served_epoch(&stamp) != raid_bdev->arbitrated_epoch ||
+ 	    stamp.own_generation != raid_bdev->arbitrated_generation) {
+ 		return -ESTALE;
+ 	}
+@@ -5106,7 +5141,8 @@ raid_bdev_survey_load_cb(const struct raid_bdev_superblock *sb, int status, void
+ 	struct raid_bdev_survey_leg *leg = ctx;
+ 	struct raid_bdev_survey *survey = leg->survey;
+ 
+-	/* -EINVAL: the leg carries no valid superblock, a read like any other */
++	/* -EINVAL: the leg carries no superblock, a read like any other. Evariops
++	 * 0095: a damaged one (-EBADMSG) refuses the create, as an unread one does. */
+ 	leg->stamp->status = status == -EINVAL ? 0 : status;
+ 	if (status == 0) {
+ 		raid_bdev_read_stamp(sb, &leg->stamp->uuid, leg->stamp);
+@@ -5194,22 +5230,24 @@ raid_bdev_survey(char *const *names, uint8_t num_legs, struct raid_bdev_stamp *s
+ 
+ /* Evariops 0053: a create reads its legs before it takes any. The stamps of a
+  * lineage carry comparable generations: an ejection advances the generation of
+- * the members that stay, in the superblock transaction that records it, and a
+- * create configures its members at the generation they carry. So only the legs
+- * at the highest generation among those configured in their own superblock
+- * hold every acknowledged write: they are configured, and every other leg, one
+- * without a stamp of the lineage included, stays out to be rebuilt. When no leg
+- * carries a stamp of the lineage (blank, or stamped before minor 2, whose
+- * generations restarted at 0 with each create), there is nothing to compare:
+- * every listed leg is configured, as before, on the control plane's word.
++ * the members that stay, in the superblock transaction that records it, and so does
++ * a create that leaves one of its slots empty (Evariops 0095). Generations compare
++ * within a view only: a leg a newer view served without is behind, whatever its
++ * own. So, among the legs configured in their own superblock, only those of the
++ * newest epoch, at the highest generation there, hold every acknowledged write:
++ * they are configured, and every other leg, one without a stamp of the lineage
++ * included, stays out to be rebuilt. When no leg carries a stamp of the lineage
++ * (blank, or stamped before minor 2, whose generations restarted at 0 with each
++ * create), there is nothing to compare: every listed leg is configured, as before,
++ * on the control plane's word.
+  * refused names the leg a refusal is about, num_legs for none. */
+ int
+ raid_bdev_arbitrate(const struct raid_bdev_view *view, const struct raid_bdev_stamp *stamps,
+-		    uint8_t num_legs, bool *configure, uint64_t *generation, bool *migrates,
+-		    uint8_t *refused)
++		    uint8_t num_legs, bool *configure, uint64_t *epoch, uint64_t *generation,
++		    bool *migrates, uint8_t *refused)
+ {
+ 	bool stamped = false, configured = false;
+-	uint64_t top = 0;
++	uint64_t top_epoch = 0, top = 0, served;
+ 	uint8_t i;
+ 	int rc;
+ 
+@@ -5243,7 +5281,13 @@ raid_bdev_arbitrate(const struct raid_bdev_view *view, const struct raid_bdev_st
+ 			continue;
+ 		}
+ 		stamped = true;
+-		if (stamps[i].own_configured && (!configured || stamps[i].own_generation > top)) {
++		if (!stamps[i].own_configured) {
++			continue;
++		}
++		served = raid_bdev_stamp_served_epoch(&stamps[i]);
++		if (!configured || served > top_epoch ||
++		    (served == top_epoch && stamps[i].own_generation > top)) {
++			top_epoch = served;
+ 			top = stamps[i].own_generation;
+ 			configured = true;
+ 		}
+@@ -5253,6 +5297,7 @@ raid_bdev_arbitrate(const struct raid_bdev_view *view, const struct raid_bdev_st
+ 		for (i = 0; i < num_legs; i++) {
+ 			configure[i] = true;
+ 		}
++		*epoch = 0;
+ 		*generation = 0;
+ 		*migrates = true;
+ 		return 0;
+@@ -5264,8 +5309,10 @@ raid_bdev_arbitrate(const struct raid_bdev_view *view, const struct raid_bdev_st
+ 
+ 	for (i = 0; i < num_legs; i++) {
+ 		configure[i] = stamps[i].stamped && stamps[i].own_configured &&
++			       raid_bdev_stamp_served_epoch(&stamps[i]) == top_epoch &&
+ 			       stamps[i].own_generation == top;
+ 	}
++	*epoch = top_epoch;
+ 	*generation = top;
+ 	*migrates = false;
+ 
+@@ -5292,11 +5339,16 @@ raid_bdev_lay_out(struct raid_bdev *raid_bdev, uint8_t num_members)
+  * them, at the arbitrated generation and the view's epoch. Each leg left out
+  * takes the next slot, empty, where the superblock records it MISSING at its
+  * own generation (0 without a stamp of the lineage), as it records an ejected
+- * member. The declared slots past them stay empty. */
++ * member. The declared slots past them stay empty.
++ * Evariops 0095: with a slot left empty the raid serves without a leg, listed or
++ * not, and the members advance their generation as on an ejection: the same owner
++ * may create again in the same epoch, where the epochs alone would not tell. Nor do
++ * they go back to an older epoch, which a create over its own stamps, or a restamp,
++ * may bring. */
+ int
+ raid_bdev_lay_out_view(struct raid_bdev *raid_bdev, const struct raid_bdev_view *view,
+ 		       const struct raid_bdev_stamp *stamps, const bool *configure,
+-		       uint8_t num_legs, uint64_t generation, bool migrates)
++		       uint8_t num_legs, uint64_t epoch, uint64_t generation, bool migrates)
+ {
+ 	struct raid_base_bdev_info *base_info;
+ 	uint8_t i, members = 0, slot;
+@@ -5319,13 +5371,15 @@ raid_bdev_lay_out_view(struct raid_bdev *raid_bdev, const struct raid_bdev_view
+ 	raid_bdev->view_epoch = view->epoch;
+ 	raid_bdev->arbitrating = true;
+ 	raid_bdev->arbitration_migrates = migrates;
++	raid_bdev->arbitrated_epoch = epoch;
+ 	raid_bdev->arbitrated_generation = generation;
+ 	raid_bdev->restamp_epoch = view->restamp_epoch;
+ 
+ 	for (slot = 0; slot < members; slot++) {
+ 		base_info = &raid_bdev->base_bdev_info[slot];
+-		base_info->content_generation = generation;
+-		base_info->view_epoch = view->epoch;
++		base_info->content_generation = members < raid_bdev->num_base_bdevs ?
++						generation + 1 : generation;
++		base_info->view_epoch = spdk_max(epoch, view->epoch);
+ 	}
+ 
+ 	for (i = 0; i < num_legs; i++) {
+@@ -5405,8 +5459,9 @@ raid_bdev_journal_view_epoch(struct raid_bdev *raid_bdev, uint64_t epoch,
+ 			continue;
+ 		}
+ 
+-		sb_base_bdev->view_epoch = epoch;
+-		base_info->view_epoch = epoch;
++		/* Evariops 0095: a member never goes back to an older epoch */
++		sb_base_bdev->view_epoch = spdk_max(sb_base_bdev->view_epoch, epoch);
++		base_info->view_epoch = sb_base_bdev->view_epoch;
+ 	}
+ 
+ 	raid_bdev_write_superblock(raid_bdev, cb, cb_ctx);
+@@ -5461,6 +5516,12 @@ raid_bdev_configure_base_bdev_check_sb_cb(const struct raid_bdev_superblock *sb,
+ 	struct raid_base_bdev_info *base_info = ctx;
+ 	raid_bdev_action_cb configure_cb = base_info->configure_cb;
+ 
++	/* Evariops 0095: outside the view protocol, as upstream, a damaged superblock
++	 * is none. A raid of a lineage refuses the leg: its stamp cannot be read. */
++	if (status == -EBADMSG && !raid_bdev_checks_stamps(base_info->raid_bdev)) {
++		status = -EINVAL;
++	}
++
+ 	/* Evariops 0053: a raid of a lineage checks the leg by its stamp, whatever
+ 	 * raid the superblock names. */
+ 	if ((status == 0 || status == -EINVAL) && raid_bdev_checks_stamps(base_info->raid_bdev)) {
+@@ -6231,6 +6292,7 @@ raid_bdev_examine_cont(struct spdk_bdev *bdev, const struct raid_bdev_superblock
+ 		raid_bdev_examine_sb(sb, bdev, raid_bdev_examine_done, bdev);
+ 		return;
+ 	case -EINVAL:
++	case -EBADMSG:
+ 		/* no valid superblock, check if it can be claimed anyway */
+ 		raid_bdev_examine_no_sb(bdev);
+ 		status = 0;
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 1baed42..246221b 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -298,6 +298,8 @@ struct raid_bdev {
+ 	bool				arbitrating;
+ 	bool				arbitration_migrates;
+ 	uint64_t			arbitrated_generation;
++	/* Evariops 0095: and the epoch they last served in. */
++	uint64_t			arbitrated_epoch;
+ 	uint64_t			restamp_epoch;
+ 
+ 	/* Superblock */
+@@ -408,15 +410,15 @@ typedef void (*raid_bdev_survey_cb)(void *ctx);
+ int raid_bdev_survey(char *const *names, uint8_t num_legs, struct raid_bdev_stamp *stamps,
+ 		     raid_bdev_survey_cb cb, void *cb_ctx);
+ /* Evariops 0053: which legs a view create configures. 0 with configure[i], the
+- * generation they carry, and whether no leg carried a stamp of the lineage.
+- * Otherwise the refusal, with the leg it is about in *refused (num_legs for
+- * none): -EEXIST for a leg of another lineage, -EBUSY for a leg another owner
+- * stamped in the view's epoch or a newer one, -ESTALE for such a stamp at an
+- * epoch other than the one the view restamps, -ENODATA when no stamped leg
+- * holds a configured copy, or a leg's read error. */
++ * epoch they last served in (Evariops 0095) and the generation they carry, and
++ * whether no leg carried a stamp of the lineage. Otherwise the refusal, with the
++ * leg it is about in *refused (num_legs for none): -EEXIST for a leg of another
++ * lineage, -EBUSY for a leg another owner stamped in the view's epoch or a newer
++ * one, -ESTALE for such a stamp at an epoch other than the one the view restamps,
++ * -ENODATA when no stamped leg holds a configured copy, or a leg's read error. */
+ int raid_bdev_arbitrate(const struct raid_bdev_view *view, const struct raid_bdev_stamp *stamps,
+-			uint8_t num_legs, bool *configure, uint64_t *generation, bool *migrates,
+-			uint8_t *refused);
++			uint8_t num_legs, bool *configure, uint64_t *epoch, uint64_t *generation,
++			bool *migrates, uint8_t *refused);
+ /* Evariops 0053: a raid just created comes online with num_members members,
+  * every slot past them left empty. -EINVAL below what its level operates on. */
+ int raid_bdev_lay_out(struct raid_bdev *raid_bdev, uint8_t num_members);
+@@ -424,7 +426,7 @@ int raid_bdev_lay_out(struct raid_bdev *raid_bdev, uint8_t num_members);
+  * raid_bdev_arbitrate. The caller then adds the configured legs, in order. */
+ int raid_bdev_lay_out_view(struct raid_bdev *raid_bdev, const struct raid_bdev_view *view,
+ 			   const struct raid_bdev_stamp *stamps, const bool *configure,
+-			   uint8_t num_legs, uint64_t generation, bool migrates);
++			   uint8_t num_legs, uint64_t epoch, uint64_t generation, bool migrates);
+ 
+ /* Evariops 0013: one dirty range, in blocks, seeding a partial rebuild. The
+  * array must be sorted by offset and non-overlapping — the RPC validates it and
+@@ -700,7 +702,9 @@ struct raid_bdev_sb_base_bdev {
+ 	uint64_t		content_generation;
+ 
+ 	/* Evariops 0016: view epoch this member last participated in. Stored and
+-	 * reassembled here; owned by the control plane's view protocol. */
++	 * reassembled here; owned by the control plane's view protocol.
++	 * Evariops 0095: it orders the members of a lineage before their generation,
++	 * and so never goes back. */
+ 	uint64_t		view_epoch;
+ };
+ SPDK_STATIC_ASSERT(sizeof(struct raid_bdev_sb_base_bdev) == 64, "incorrect size");
+@@ -777,6 +781,9 @@ void raid_bdev_write_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_
+ 				void *cb_ctx);
+ void raid_bdev_clear_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb,
+ 				void *cb_ctx);
++/* Evariops 0095: cb gets -EINVAL for a bdev without a superblock, and -EBADMSG for
++ * one whose superblock is damaged: its signature, and a checksum, a length, a slot
++ * or a major version that do not hold. */
+ int raid_bdev_load_base_bdev_superblock(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+ 					raid_bdev_load_sb_cb cb, void *cb_ctx);
+ 
+diff --git a/module/bdev/raid/bdev_raid_rpc.c b/module/bdev/raid/bdev_raid_rpc.c
+index 5eee293..3c197e0 100644
+--- a/module/bdev/raid/bdev_raid_rpc.c
++++ b/module/bdev/raid/bdev_raid_rpc.c
+@@ -143,7 +143,7 @@ rpc_bdev_raid_create_add_base_bdev_cb(void *_ctx, int status)
+  * listed legs. */
+ static void
+ rpc_bdev_raid_create_members(struct rpc_bdev_raid_create_ext *ext, const struct raid_bdev_view *view,
+-			     uint64_t generation, bool migrates)
++			     uint64_t epoch, uint64_t generation, bool migrates)
+ {
+ 	struct rpc_bdev_raid_create_ctx	*req = &ext->req;
+ 	uint8_t				num_legs = req->base_bdevs.count;
+@@ -166,7 +166,7 @@ rpc_bdev_raid_create_members(struct rpc_bdev_raid_create_ext *ext, const struct
+ 
+ 	if (view != NULL) {
+ 		rc = raid_bdev_lay_out_view(raid_bdev, view, ext->stamps, ext->configure, num_legs,
+-					    generation, migrates);
++					    epoch, generation, migrates);
+ 	} else if (num_slots > num_legs) {
+ 		rc = raid_bdev_lay_out(raid_bdev, num_legs);
+ 	}
+@@ -184,8 +184,8 @@ rpc_bdev_raid_create_members(struct rpc_bdev_raid_create_ext *ext, const struct
+ 			num_members++;
+ 		} else {
+ 			SPDK_NOTICELOG("raid bdev %s leaves bdev %s out, behind the generation %" PRIu64
+-				       " of its members (Evariops 0053)\n", req->name,
+-				       req->base_bdevs.items[i], generation);
++				       " of its members in view epoch %" PRIu64 " (Evariops 0053)\n", req->name,
++				       req->base_bdevs.items[i], generation, epoch);
+ 		}
+ 	}
+ 
+@@ -249,17 +249,17 @@ rpc_bdev_raid_create_surveyed(void *_ctx)
+ 		.restamp_epoch = req->force_restamp ? req->expected_view_epoch : 0,
+ 	};
+ 	uint8_t num_legs = req->base_bdevs.count;
+-	uint64_t generation;
++	uint64_t epoch, generation;
+ 	uint8_t refused;
+ 	bool migrates;
+ 	int rc;
+ 
+ 	spdk_uuid_copy(&view.lineage, &req->lineage);
+ 
+-	rc = raid_bdev_arbitrate(&view, ext->stamps, num_legs, ext->configure, &generation, &migrates,
+-				 &refused);
++	rc = raid_bdev_arbitrate(&view, ext->stamps, num_legs, ext->configure, &epoch, &generation,
++				 &migrates, &refused);
+ 	if (rc == 0) {
+-		rpc_bdev_raid_create_members(ext, &view, generation, migrates);
++		rpc_bdev_raid_create_members(ext, &view, epoch, generation, migrates);
+ 		return;
+ 	}
+ 
+@@ -275,6 +275,7 @@ rpc_bdev_raid_create_surveyed(void *_ctx)
+ 		spdk_jsonrpc_send_error_response_fmt(req->request, rc,
+ 						     "Failed to create RAID bdev %s: base bdev %s: %s",
+ 						     req->name, req->base_bdevs.items[refused],
++						     rc == -EBADMSG ? "its superblock is damaged" :
+ 						     spdk_strerror(-rc));
+ 	} else {
+ 		spdk_jsonrpc_send_error_response_fmt(req->request, rc,
+@@ -362,7 +363,7 @@ rpc_bdev_raid_create(struct spdk_jsonrpc_request *request,
+ 	req->request = request;
+ 
+ 	if (req->view_epoch == 0) {
+-		rpc_bdev_raid_create_members(ext, NULL, 0, false);
++		rpc_bdev_raid_create_members(ext, NULL, 0, 0, false);
+ 		return;
+ 	}
+ 
+@@ -1471,17 +1472,21 @@ rpc_clear_sb_load_cb(const struct raid_bdev_superblock *sb, int status, void *cb
+ 	uint32_t block_size = spdk_bdev_get_block_size(bdev);
+ 	int rc;
+ 
+-	if (status != 0 || sb == NULL) {
++	if (status == -EBADMSG) {
++		/* Evariops 0095: a raid of a lineage refuses it until it is cleared */
++		SPDK_NOTICELOG("bdev '%s': clearing a damaged raid superblock\n",
++			       ctx->req.base_bdev);
++	} else if (status != 0 || sb == NULL) {
+ 		/* No valid raid superblock — the goal state already holds. */
+ 		SPDK_NOTICELOG("bdev '%s': no valid raid superblock (%s) — clear is a no-op\n",
+ 			       ctx->req.base_bdev, spdk_strerror(-status));
+ 		rpc_clear_sb_complete(ctx, 0);
+ 		return;
++	} else {
++		SPDK_NOTICELOG("bdev '%s': clearing superblock of raid '%.*s' (seq %" PRIu64 ")\n",
++			       ctx->req.base_bdev, (int)sizeof(sb->name), sb->name, sb->seq_number);
+ 	}
+ 
+-	SPDK_NOTICELOG("bdev '%s': clearing superblock of raid '%.*s' (seq %" PRIu64 ")\n",
+-		       ctx->req.base_bdev, (int)sizeof(sb->name), sb->name, sb->seq_number);
+-
+ 	/* Plain write of a zeroed block — no dependency on WRITE_ZEROES support
+ 	 * in the (possibly remote NVMe-oF) base bdev. */
+ 	ctx->zero_buf = spdk_dma_zmalloc(block_size, spdk_bdev_get_buf_align(bdev), NULL);
+diff --git a/module/bdev/raid/bdev_raid_sb.c b/module/bdev/raid/bdev_raid_sb.c
+index 48e958c..4e25d65 100644
+--- a/module/bdev/raid/bdev_raid_sb.c
++++ b/module/bdev/raid/bdev_raid_sb.c
+@@ -226,6 +226,9 @@ raid_bdev_sb_restamp_copied_member(struct raid_bdev_superblock *sb, const struct
+ 	return 0;
+ }
+ 
++/* Evariops 0095: -EINVAL without the signature, a bdev that carries no superblock;
++ * -EBADMSG with it, when the rest cannot be trusted. What such a superblock said of
++ * its bdev is unknown, which is not the same as nothing. */
+ static int
+ raid_bdev_parse_superblock(struct raid_bdev_read_sb_ctx *ctx)
+ {
+@@ -244,7 +247,7 @@ raid_bdev_parse_superblock(struct raid_bdev_read_sb_ctx *ctx)
+ 		if (sb->length > RAID_BDEV_SB_MAX_LENGTH) {
+ 			SPDK_WARNLOG("Incorrect superblock length on bdev %s\n",
+ 				     spdk_bdev_get_name(bdev));
+-			return -EINVAL;
++			return -EBADMSG;
+ 		}
+ 
+ 		return -EAGAIN;
+@@ -252,13 +255,13 @@ raid_bdev_parse_superblock(struct raid_bdev_read_sb_ctx *ctx)
+ 
+ 	if (!raid_bdev_sb_check_crc(sb)) {
+ 		SPDK_WARNLOG("Incorrect superblock crc on bdev %s\n", spdk_bdev_get_name(bdev));
+-		return -EINVAL;
++		return -EBADMSG;
+ 	}
+ 
+ 	if (sb->version.major != RAID_BDEV_SB_VERSION_MAJOR) {
+ 		SPDK_ERRLOG("Not supported superblock major version %d on bdev %s\n",
+ 			    sb->version.major, spdk_bdev_get_name(bdev));
+-		return -EINVAL;
++		return -EBADMSG;
+ 	}
+ 
+ 	if (sb->version.minor > RAID_BDEV_SB_VERSION_MINOR) {
+@@ -271,7 +274,7 @@ raid_bdev_parse_superblock(struct raid_bdev_read_sb_ctx *ctx)
+ 		if (sb_base_bdev->slot >= sb->num_base_bdevs) {
+ 			SPDK_WARNLOG("Invalid superblock base bdev slot number %u on bdev %s\n",
+ 				     sb_base_bdev->slot, spdk_bdev_get_name(bdev));
+-			return -EINVAL;
++			return -EBADMSG;
+ 		}
+ 	}
+ 
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 68be104..7b3952d 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -237,7 +237,18 @@ DEFINE_STUB(spdk_bdev_is_dif_head_of_md, bool, (const struct spdk_bdev *bdev), f
+ DEFINE_STUB(spdk_bdev_notify_blockcnt_change, int, (struct spdk_bdev *bdev, uint64_t size), 0);
+ DEFINE_STUB(spdk_json_write_named_uuid, int, (struct spdk_json_write_ctx *w, const char *name,
+ 		const struct spdk_uuid *val), 0);
+-DEFINE_STUB_V(raid_bdev_init_superblock, (struct raid_bdev *raid_bdev));
++/* Evariops 0095: a raid's superblock starts empty, unless the test has the writes
++ * land on the legs: it is then what init writes. */
++static bool g_ut_sb_writes_land;
++static void ut_init_sb(struct raid_bdev *raid_bdev);
++
++void
++raid_bdev_init_superblock(struct raid_bdev *raid_bdev)
++{
++	if (g_ut_sb_writes_land && raid_bdev->sb != NULL) {
++		ut_init_sb(raid_bdev);
++	}
++}
+ /* Evariops 0055: the restamp of a copied member is bdev_raid_sb.c's, tested by its
+  * own suite; the RPC that calls it is not exercised here. */
+ DEFINE_STUB(raid_bdev_sb_restamp_copied_member, int, (struct raid_bdev_superblock *sb,
+@@ -266,10 +277,29 @@ raid_bdev_free_superblock(struct raid_bdev *raid_bdev)
+ 	free(raid_bdev->sb);
+ 	raid_bdev->sb = NULL;
+ }
+-DEFINE_STUB(spdk_bdev_readv_blocks_ext, int, (struct spdk_bdev_desc *desc,
+-		struct spdk_io_channel *ch, struct iovec *iov, int iovcnt, uint64_t offset_blocks,
+-		uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg,
+-		struct spdk_bdev_ext_io_opts *opts), 0);
++/* Evariops 0095: a base bdev never completes a read, unless the test has them read
++ * zeroes: the verify pass of a raid1 rebuild compares two members. */
++static bool g_ut_base_reads_zeroes;
++
++int
++spdk_bdev_readv_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++			   struct iovec *iov, int iovcnt, uint64_t offset_blocks,
++			   uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg,
++			   struct spdk_bdev_ext_io_opts *opts)
++{
++	int i;
++
++	if (g_ut_base_reads_zeroes) {
++		SPDK_CU_ASSERT_FATAL(desc != NULL && ch != NULL);
++		for (i = 0; i < iovcnt; i++) {
++			memset(iov[i].iov_base, 0, iov[i].iov_len);
++		}
++		cb(NULL, true, cb_arg);
++	}
++
++	return 0;
++}
++
+ DEFINE_STUB(spdk_bdev_writev_blocks_ext, int, (struct spdk_bdev_desc *desc,
+ 		struct spdk_io_channel *ch, struct iovec *iov, int iovcnt, uint64_t offset_blocks,
+ 		uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg,
+@@ -359,13 +389,8 @@ DEFINE_STUB(raid_envelope_active_mb_sec, uint32_t, (enum raid_envelope_class kla
+ DEFINE_STUB(raid_envelopes_admit_rebuild, bool, (void), true);
+ DEFINE_STUB_V(raid_envelopes_get, (struct raid_envelopes *out));
+ DEFINE_STUB_V(raid_envelopes_set, (const struct raid_envelopes *envelopes));
+-/* Evariops 0025: clearing a member's superblock writes a zeroed block over it. No
+- * test here clears one. */
+-DEFINE_STUB(spdk_bdev_get_block_size, uint32_t, (const struct spdk_bdev *bdev), 0);
++DEFINE_STUB(spdk_bdev_get_block_size, uint32_t, (const struct spdk_bdev *bdev), 4096);
+ DEFINE_STUB(spdk_bdev_get_buf_align, size_t, (const struct spdk_bdev *bdev), 0);
+-DEFINE_STUB(spdk_bdev_write, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+-				   void *buf, uint64_t offset, uint64_t nbytes, spdk_bdev_io_completion_cb cb,
+-				   void *cb_arg), 0);
+ 
+ uint32_t
+ spdk_bdev_get_data_block_size(const struct spdk_bdev *bdev)
+@@ -389,6 +414,8 @@ struct ut_leg {
+ 	int				read_status;
+ 	bool				read_error_transient;
+ 	uint32_t			reads;
++	/* Evariops 0095: the writes of its first block, by the clear RPC */
++	uint32_t			clears;
+ };
+ 
+ static struct ut_leg g_ut_legs[UT_LEGS_MAX];
+@@ -455,6 +482,23 @@ ut_sb_alloc(void)
+ 	return sb;
+ }
+ 
++/* Evariops 0095: clearing a leg's superblock writes a zeroed block over it. */
++int
++spdk_bdev_write(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, void *buf,
++		uint64_t offset, uint64_t nbytes, spdk_bdev_io_completion_cb cb, void *cb_arg)
++{
++	struct ut_leg *leg = ut_leg(spdk_bdev_desc_get_bdev(desc)->name);
++
++	CU_ASSERT(offset == 0);
++	CU_ASSERT(spdk_mem_all_zero(buf, nbytes));
++	leg->clears++;
++	leg->sb = leg->later_sb = NULL;
++	leg->read_status = 0;
++	cb(NULL, true, cb_arg);
++
++	return 0;
++}
++
+ int
+ raid_bdev_load_base_bdev_superblock(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+ 				    raid_bdev_load_sb_cb cb, void *cb_ctx)
+@@ -497,7 +541,6 @@ raid_bdev_load_base_bdev_superblock(struct spdk_bdev_desc *desc, struct spdk_io_
+  * configured members as the superblock their next read returns. */
+ static uint32_t g_ut_sb_writes;
+ static int g_ut_sb_write_status;
+-static bool g_ut_sb_writes_land;
+ 
+ void
+ raid_bdev_write_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx)
+@@ -2682,6 +2725,7 @@ ut_view_teardown(void)
+ 	g_ut_alloc_superblock = false;
+ 	g_ut_sb_write_status = 0;
+ 	g_ut_sb_writes_land = false;
++	g_ut_base_reads_zeroes = false;
+ 	g_max_base_drives = g_ut_saved_max_base_drives;
+ }
+ 
+@@ -2900,8 +2944,9 @@ test_raid_view_create_configures_the_legs_at_the_highest_generation(void)
+ 	raid_bdev = ut_view_raid_online(2);
+ 	CU_ASSERT(raid_bdev->num_base_bdevs == 3);
+ 	CU_ASSERT(raid_bdev->view_epoch == 4);
+-	ut_view_member(raid_bdev, 0, "Nvme1n1", 7, 4);
+-	ut_view_member(raid_bdev, 1, "Nvme2n1", 7, 4);
++	/* Evariops 0095: a slot left empty advances the members */
++	ut_view_member(raid_bdev, 0, "Nvme1n1", 8, 4);
++	ut_view_member(raid_bdev, 1, "Nvme2n1", 8, 4);
+ 	ut_view_left_out(raid_bdev, 2, "Nvme0n1", 6);
+ 	/* read once, by the survey, and never claimed */
+ 	CU_ASSERT(ut_leg("Nvme0n1")->reads == 1);
+@@ -2937,7 +2982,7 @@ test_raid_view_create_leaves_out_a_leg_without_a_configured_stamp(void)
+ 
+ 	CU_ASSERT(g_rpc_err == 0);
+ 	raid_bdev = ut_view_raid_online(1);
+-	ut_view_member(raid_bdev, 0, "Nvme0n1", 4, 4);
++	ut_view_member(raid_bdev, 0, "Nvme0n1", 5, 4);
+ 	ut_view_left_out(raid_bdev, 1, "Nvme1n1", 0);
+ 	ut_view_left_out(raid_bdev, 2, "Nvme2n1", 0);
+ 	ut_view_teardown();
+@@ -2960,8 +3005,8 @@ test_raid_view_create_leaves_out_a_leg_without_a_configured_stamp(void)
+ 
+ 	CU_ASSERT(g_rpc_err == 0);
+ 	raid_bdev = ut_view_raid_online(2);
+-	ut_view_member(raid_bdev, 0, "Nvme0n1", 5, 4);
+-	ut_view_member(raid_bdev, 1, "Nvme1n1", 5, 4);
++	ut_view_member(raid_bdev, 0, "Nvme0n1", 6, 4);
++	ut_view_member(raid_bdev, 1, "Nvme1n1", 6, 4);
+ 	ut_view_left_out(raid_bdev, 2, "Nvme2n1", 8);
+ 	ut_view_teardown();
+ }
+@@ -3019,7 +3064,9 @@ test_raid_view_create_takes_legs_of_an_older_epoch_or_of_its_own(void)
+ 
+ 	CU_ASSERT(g_rpc_err == 0);
+ 	raid_bdev = ut_view_raid_online(3);
+-	ut_view_member(raid_bdev, 2, "Nvme2n1", 3, 5);
++	/* Evariops 0095: the members keep the epoch they last served in */
++	CU_ASSERT(raid_bdev->view_epoch == 5);
++	ut_view_member(raid_bdev, 2, "Nvme2n1", 3, 7);
+ 	ut_view_teardown();
+ }
+ 
+@@ -3067,7 +3114,9 @@ test_raid_view_create_restamps_only_the_epoch_it_names(void)
+ 
+ 	CU_ASSERT(g_rpc_err == 0);
+ 	raid_bdev = ut_view_raid_online(3);
+-	ut_view_member(raid_bdev, 1, "Nvme1n1", 3, 5);
++	/* Evariops 0095: the members keep the epoch they last served in */
++	CU_ASSERT(raid_bdev->view_epoch == 5);
++	ut_view_member(raid_bdev, 1, "Nvme1n1", 3, 6);
+ 	ut_view_teardown();
+ 
+ 	ut_view_setup();
+@@ -3159,6 +3208,20 @@ test_raid_view_create_fails_when_a_leg_changed_since_it_was_read(void)
+ 	ut_view_refused(-ESTALE);
+ 	ut_view_teardown();
+ 
++	/* Evariops 0095: nor may another view have served it meanwhile */
++	ut_view_setup();
++	ut_view_create_req(&req, 5);
++	ut_sb_all_configured("incarnation-before", 3, 4);
++	advanced = ut_sb(&g_ut_lineage, "incarnation-elsewhere", 4);
++	ut_sb_slot(advanced, "Nvme1n1", RAID_SB_BASE_BDEV_CONFIGURED, 4);
++	ut_leg("Nvme1n1")->later_sb = advanced;
++	rpc_bdev_raid_create(NULL, NULL);
++	poll_app_thread();
++	free_test_req(&req);
++
++	ut_view_refused(-ESTALE);
++	ut_view_teardown();
++
+ 	ut_view_setup();
+ 	ut_view_create_req(&req, 5);
+ 	stamped = ut_sb(&g_ut_lineage, "incarnation-elsewhere", 1);
+@@ -3460,6 +3523,110 @@ ut_fill_sb(struct raid_bdev *raid_bdev, uint16_t minor)
+ 	}
+ }
+ 
++/* Evariops 0095: what init writes for a raid created in a view: its slots, and
++ * its stamp. */
++static void
++ut_init_sb(struct raid_bdev *raid_bdev)
++{
++	struct raid_bdev_superblock *sb = raid_bdev->sb;
++
++	ut_fill_sb(raid_bdev, RAID_BDEV_SB_VERSION_MINOR);
++	spdk_uuid_copy(&sb->lineage, &raid_bdev->lineage);
++	snprintf((char *)sb->owner, sizeof(sb->owner), "%s",
++		 raid_bdev->incarnation != NULL ? raid_bdev->incarnation : "");
++	sb->view_epoch = raid_bdev->view_epoch;
++}
++
++/* Evariops 0095: a create of a raid of declared slots over the legs named, in the
++ * view of the test volume at epoch, by incarnation. Returns the error it answers,
++ * 0 for none. */
++static int
++ut_view_create(uint64_t epoch, const char *incarnation, const char *const *legs, uint8_t num_legs,
++	       uint8_t declared_slots)
++{
++	struct rpc_bdev_raid_create_ctx req;
++	uint8_t i;
++
++	create_raid_bdev_create_req(&req, "raid1", 0, false, 0, true);
++	req.raid_level = RPC_BDEV_RAID_LEVEL_RAID1;
++	req.strip_size_kb = 0;
++	req.declared_slots = declared_slots;
++	spdk_uuid_copy(&req.lineage, &g_ut_lineage);
++	req.view_epoch = epoch;
++	if (epoch == 0) {
++		/* outside the view protocol */
++		spdk_uuid_set_null(&req.lineage);
++	}
++	free(req.incarnation);
++	req.incarnation = strdup(incarnation);
++	SPDK_CU_ASSERT_FATAL(req.incarnation != NULL);
++	for (i = 0; i < req.base_bdevs.count; i++) {
++		free(req.base_bdevs.items[i]);
++	}
++	req.base_bdevs.count = num_legs;
++	for (i = 0; i < num_legs; i++) {
++		req.base_bdevs.items[i] = strdup(legs[i]);
++		SPDK_CU_ASSERT_FATAL(req.base_bdevs.items[i] != NULL);
++	}
++	g_rpc_err_code = 0;
++	rpc_bdev_raid_create(NULL, NULL);
++	poll_app_thread();
++	free_test_req(&req);
++
++	return g_rpc_err ? g_rpc_err_code : 0;
++}
++
++/* Evariops 0095: the raid goes, its superblocks stay on its legs. */
++static void
++ut_view_delete(void)
++{
++	struct rpc_bdev_raid_delete_ctx delete_req;
++
++	create_raid_bdev_delete_req(&delete_req, "raid1", 0);
++	rpc_bdev_raid_delete(NULL, NULL);
++	CU_ASSERT(g_rpc_err == 0);
++	poll_app_thread();
++}
++
++/* Evariops 0095: runs the raid's background process to its end. The bandwidth cap
++ * another test may have left in the options needs the clock to move. */
++static void
++ut_run_process(struct raid_bdev *raid_bdev)
++{
++	struct spdk_thread *process_thread;
++	uint32_t i;
++
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process != NULL);
++	process_thread = g_latest_thread;
++	for (i = 0; i < 1000 && raid_bdev->process != NULL; i++) {
++		spdk_delay_us(SPDK_SEC_TO_USEC);
++		spdk_thread_poll(process_thread, 0, 0);
++		poll_app_thread();
++	}
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process == NULL);
++	while (spdk_thread_poll(process_thread, 0, 0) > 0) {
++		poll_app_thread();
++	}
++	poll_app_thread();
++}
++
++/* Evariops 0095: whether bdev name is a configured member of the raid. */
++static bool
++ut_view_serves(const char *name)
++{
++	struct raid_bdev *raid_bdev = raid_bdev_find_by_name("raid1");
++	struct raid_base_bdev_info *base_info;
++
++	SPDK_CU_ASSERT_FATAL(raid_bdev != NULL);
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		if (base_info->is_configured && strcmp(base_info->name, name) == 0) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ /* Evariops 0054: journals epoch on raid name as incarnation, with lineage
+  * unless NULL. */
+ static void
+@@ -3718,6 +3885,225 @@ test_raid_journaled_epoch_refuses_a_create_from_an_older_view(void)
+ 	ut_view_teardown();
+ }
+ 
++/* Evariops 0095: a leg a newer view served without holds none of the writes that
++ * view acknowledged, whatever its generation: the owner that left the view may
++ * have ejected the live copy first, and so advanced it. Only the legs of the newest
++ * view are configured. */
++static void
++test_raid_view_create_leaves_out_a_leg_a_newer_view_served_without(void)
++{
++	const char *const legs[] = { "Nvme0n1", "Nvme1n1" };
++	const uint64_t stale_generations[] = { 5, 6 };
++	struct raid_bdev_superblock *stale, *live;
++	struct raid_bdev *raid_bdev;
++	size_t i;
++
++	for (i = 0; i < SPDK_COUNTOF(stale_generations); i++) {
++		ut_view_setup();
++		create_base_bdevs(0);
++		stale = ut_sb(&g_ut_lineage, "incarnation-1", 1);
++		ut_sb_slot(stale, "Nvme0n1", RAID_SB_BASE_BDEV_CONFIGURED, stale_generations[i]);
++		ut_sb_slot(stale, "Nvme1n1", i == 0 ? RAID_SB_BASE_BDEV_CONFIGURED :
++			   RAID_SB_BASE_BDEV_MISSING, 5);
++		ut_leg("Nvme0n1")->sb = stale;
++		live = ut_sb(&g_ut_lineage, "incarnation-2", 2);
++		ut_sb_slot(live, "Nvme1n1", RAID_SB_BASE_BDEV_CONFIGURED, 5);
++		ut_leg("Nvme1n1")->sb = live;
++
++		CU_ASSERT(ut_view_create(3, "incarnation-3", legs, 2, 0) == 0);
++		raid_bdev = ut_view_raid_online(1);
++		CU_ASSERT(ut_view_serves("Nvme1n1"));
++		ut_view_left_out(raid_bdev, 1, "Nvme0n1", stale_generations[i]);
++		CU_ASSERT(raid_bdev->base_bdev_info[0].view_epoch == 3);
++		ut_view_teardown();
++	}
++}
++
++/* Evariops 0095: the whole life of it. A create on one of the two legs of a volume
++ * leaves the other behind in its own superblock write, even when the same owner
++ * creates again in the same epoch: a create that lists both serves the live one
++ * alone. A create on both, and one after it, serve both. */
++static void
++test_raid_view_create_on_one_leg_leaves_the_other_behind(void)
++{
++	const char *const both[] = { "Nvme0n1", "Nvme1n1" }, *const live[] = { "Nvme1n1" };
++	const uint64_t failover_epochs[] = { 1, 2 };
++	size_t i;
++
++	for (i = 0; i < SPDK_COUNTOF(failover_epochs); i++) {
++		ut_view_setup();
++		g_ut_alloc_superblock = true;
++		g_ut_sb_writes_land = true;
++		create_base_bdevs(0);
++
++		CU_ASSERT(ut_view_create(1, "incarnation-1", both, 2, 2) == 0);
++		ut_view_raid_online(2);
++		ut_view_delete();
++		CU_ASSERT(ut_view_create(1, "incarnation-1", both, 2, 2) == 0);
++		ut_view_raid_online(2);
++		ut_view_delete();
++
++		CU_ASSERT(ut_view_create(failover_epochs[i], "incarnation-1", live, 1, 2) == 0);
++		ut_view_raid_online(1);
++		ut_view_delete();
++
++		CU_ASSERT(ut_view_create(3, "incarnation-3", both, 2, 2) == 0);
++		ut_view_raid_online(1);
++		CU_ASSERT(ut_view_serves("Nvme1n1"));
++		CU_ASSERT(!ut_view_serves("Nvme0n1"));
++		ut_view_teardown();
++	}
++}
++
++/* Evariops 0095: a create below the epoch its legs last served in (a restamp, or
++ * its own owner's replay) keeps that epoch on its members, and so do the epochs it
++ * journals after: the leg it was created without stays behind them. */
++static void
++test_raid_view_create_never_takes_its_members_back_in_time(void)
++{
++	const char *const both[] = { "Nvme0n1", "Nvme1n1" }, *const live[] = { "Nvme1n1" };
++	struct raid_bdev *raid_bdev;
++
++	ut_view_setup();
++	g_ut_alloc_superblock = true;
++	g_ut_sb_writes_land = true;
++	create_base_bdevs(0);
++
++	CU_ASSERT(ut_view_create(7, "incarnation-1", both, 2, 2) == 0);
++	ut_view_delete();
++	CU_ASSERT(ut_view_create(4, "incarnation-1", live, 1, 2) == 0);
++	raid_bdev = ut_view_raid_online(1);
++	CU_ASSERT(raid_bdev->view_epoch == 4);
++	CU_ASSERT(raid_bdev->base_bdev_info[0].view_epoch == 7);
++	ut_journal("raid1", 5, "incarnation-1", NULL);
++	CU_ASSERT(g_rpc_err == 0);
++	CU_ASSERT(raid_bdev->view_epoch == 5);
++	CU_ASSERT(raid_bdev->base_bdev_info[0].view_epoch == 7);
++	CU_ASSERT(raid_bdev->sb->base_bdevs[0].view_epoch == 7);
++	ut_view_delete();
++
++	CU_ASSERT(ut_view_create(8, "incarnation-3", both, 2, 2) == 0);
++	ut_view_raid_online(1);
++	CU_ASSERT(ut_view_serves("Nvme1n1"));
++	ut_view_teardown();
++}
++
++/* Evariops 0095: a member that joins a raid of a view takes the epoch of the
++ * members it was brought up to, with their generation: a later create counts it. */
++static void
++test_raid_view_member_joining_takes_the_epoch_of_its_peers(void)
++{
++	const char *const all[] = { "Nvme0n1", "Nvme1n1", "Nvme2n1" };
++	const bool skip_rebuild[] = { true, false };
++	uint64_t num_blocks_processed;
++	struct raid_bdev *raid_bdev;
++	struct spdk_bdev *bdev;
++	size_t i;
++	int status;
++
++	for (i = 0; i < SPDK_COUNTOF(skip_rebuild); i++) {
++		ut_view_setup();
++		g_ut_alloc_superblock = true;
++		g_ut_sb_writes_land = true;
++		g_ut_base_reads_zeroes = true;
++		create_base_bdevs(0);
++		TAILQ_FOREACH(bdev, &g_bdev_list, internal.link) {
++			bdev->blockcnt = 1024;
++		}
++		ut_sb_after_an_ejection();
++
++		CU_ASSERT(ut_view_create(4, "incarnation-1", all, 3, 0) == 0);
++		raid_bdev = ut_view_raid_online(2);
++		num_blocks_processed = 0;
++		raid_bdev->module_private = &num_blocks_processed;
++		status = 1;
++		CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme0n1", skip_rebuild[i], false, ut_add_cb,
++						  &status) == 0);
++		poll_app_thread();
++		CU_ASSERT(status == 0);
++		if (!skip_rebuild[i]) {
++			ut_run_process(raid_bdev);
++		}
++		CU_ASSERT((num_blocks_processed == 0) == skip_rebuild[i]);
++		CU_ASSERT(raid_bdev->sb->base_bdevs[2].state == RAID_SB_BASE_BDEV_CONFIGURED);
++		CU_ASSERT(raid_bdev->sb->base_bdevs[2].content_generation ==
++			  raid_bdev->sb->base_bdevs[0].content_generation);
++		CU_ASSERT(raid_bdev->sb->base_bdevs[2].view_epoch == 4);
++		CU_ASSERT(raid_bdev->base_bdev_info[2].view_epoch == 4);
++		ut_view_delete();
++
++		CU_ASSERT(ut_view_create(5, "incarnation-2", all, 3, 0) == 0);
++		ut_view_raid_online(3);
++		ut_view_teardown();
++	}
++}
++
++/* Evariops 0095: clears the superblock of bdev name through its RPC. */
++static void
++ut_clear_superblock(const char *name)
++{
++	struct rpc_bdev_raid_clear_superblock req = { .base_bdev = strdup(name) };
++
++	SPDK_CU_ASSERT_FATAL(req.base_bdev != NULL);
++	g_rpc_req = &req;
++	g_rpc_req_size = sizeof(req);
++	g_json_decode_obj_create = 0;
++	g_json_decode_obj_err = 0;
++	g_rpc_err = 0;
++	g_test_multi_raids = 1;
++	rpc_bdev_raid_clear_superblock(NULL, NULL);
++	poll_app_thread();
++	g_test_multi_raids = 0;
++	g_rpc_req = NULL;
++}
++
++/* Evariops 0095: a leg whose superblock is damaged is not a blank one: it may be
++ * the freshest, and the legs behind it would be configured without it. The create
++ * is refused with an error of its own until the superblock is cleared, which makes
++ * the leg a blank one. So is an add into an online raid of a lineage. */
++static void
++test_raid_view_create_refuses_a_leg_with_a_damaged_superblock(void)
++{
++	const char *const both[] = { "Nvme0n1", "Nvme1n1" };
++	struct raid_bdev_superblock *behind;
++	struct raid_bdev *raid_bdev;
++	int status = 1;
++
++	ut_view_setup();
++	g_ut_alloc_superblock = true;
++	create_base_bdevs(0);
++	behind = ut_sb(&g_ut_lineage, "incarnation-1", 1);
++	ut_sb_slot(behind, "Nvme0n1", RAID_SB_BASE_BDEV_CONFIGURED, 5);
++	ut_leg("Nvme0n1")->sb = behind;
++	ut_leg("Nvme1n1")->read_status = -EBADMSG;
++
++	CU_ASSERT(ut_view_create(2, "incarnation-2", both, 2, 0) == -EBADMSG);
++	ut_view_refused(-EBADMSG);
++
++	/* the plain create of upstream takes it, as it does a blank one */
++	ut_leg("Nvme0n1")->sb = NULL;
++	CU_ASSERT(ut_view_create(0, "incarnation-2", both, 2, 0) == 0);
++	ut_view_raid_online(2);
++	ut_view_delete();
++
++	ut_leg("Nvme0n1")->sb = behind;
++	CU_ASSERT(ut_view_create(2, "incarnation-2", both, 1, 2) == 0);
++	raid_bdev = ut_view_raid_online(1);
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme1n1", true, false, ut_add_cb, &status) == 0);
++	poll_app_thread();
++	CU_ASSERT(status == -EBADMSG);
++	CU_ASSERT(!raid_bdev->base_bdev_info[1].is_configured);
++	ut_view_delete();
++
++	ut_clear_superblock("Nvme1n1");
++	CU_ASSERT(g_rpc_err == 0);
++	CU_ASSERT(ut_leg("Nvme1n1")->clears == 1);
++	CU_ASSERT(ut_view_create(3, "incarnation-3", both, 2, 0) == 0);
++	ut_view_raid_online(1);
++	CU_ASSERT(ut_view_serves("Nvme0n1"));
++	ut_view_teardown();
++}
++
+ /* Evariops 0079: the read preference names one configured member of a raid1, and
+  * leaves with it. The suite's own module stands in for raid1. */
+ static void
+@@ -3858,6 +4244,11 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_journal_joins_a_raid_created_outside_the_view);
+ 	CU_ADD_TEST(suite, test_raid_journal_reports_a_failed_write);
+ 	CU_ADD_TEST(suite, test_raid_journaled_epoch_refuses_a_create_from_an_older_view);
++	CU_ADD_TEST(suite, test_raid_view_create_leaves_out_a_leg_a_newer_view_served_without);
++	CU_ADD_TEST(suite, test_raid_view_create_on_one_leg_leaves_the_other_behind);
++	CU_ADD_TEST(suite, test_raid_view_create_never_takes_its_members_back_in_time);
++	CU_ADD_TEST(suite, test_raid_view_member_joining_takes_the_epoch_of_its_peers);
++	CU_ADD_TEST(suite, test_raid_view_create_refuses_a_leg_with_a_damaged_superblock);
+ 	CU_ADD_TEST(suite, test_raid1_read_preference_names_one_configured_member);
+ 
+ 	spdk_thread_lib_init(test_new_thread_fn, 0);
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c b/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
+index 17ff761..9f74dfd 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
+@@ -331,7 +331,8 @@ test_raid_bdev_load_base_bdev_superblock(void)
+ 	status = INT_MAX;
+ 	rc = raid_bdev_load_base_bdev_superblock(NULL, NULL, load_sb_cb, &status);
+ 	CU_ASSERT(rc == 0);
+-	CU_ASSERT(status == -EINVAL);
++	/* Evariops 0095: damaged, not absent */
++	CU_ASSERT(status == -EBADMSG);
+ 	CU_ASSERT(g_read_counter == 2);
+ 
+ 	/* invalid signature, length > 1 bdev block - expect 1 read */
+@@ -367,21 +368,29 @@ test_raid_bdev_parse_superblock(void)
+ 	raid_bdev_sb_update_crc(sb);
+ 	CU_ASSERT(raid_bdev_parse_superblock(&ctx) == -EINVAL);
+ 
++	/* Evariops 0095: a superblock that carries the signature and does not hold is
++	 * damaged (-EBADMSG), where a bdev without the signature carries none */
++
+ 	/* invalid crc */
+ 	prepare_sb(sb);
+ 	sb->crc = 0xdeadbeef;
+-	CU_ASSERT(raid_bdev_parse_superblock(&ctx) == -EINVAL);
++	CU_ASSERT(raid_bdev_parse_superblock(&ctx) == -EBADMSG);
+ 
+ 	/* corrupted sb contents */
+ 	prepare_sb(sb);
+ 	sb->reserved[0] = 0xff;
+-	CU_ASSERT(raid_bdev_parse_superblock(&ctx) == -EINVAL);
++	CU_ASSERT(raid_bdev_parse_superblock(&ctx) == -EBADMSG);
++
++	/* invalid length */
++	prepare_sb(sb);
++	sb->length = RAID_BDEV_SB_MAX_LENGTH + 1;
++	CU_ASSERT(raid_bdev_parse_superblock(&ctx) == -EBADMSG);
+ 
+ 	/* invalid major version */
+ 	prepare_sb(sb);
+ 	sb->version.major = 9999;
+ 	raid_bdev_sb_update_crc(sb);
+-	CU_ASSERT(raid_bdev_parse_superblock(&ctx) == -EINVAL);
++	CU_ASSERT(raid_bdev_parse_superblock(&ctx) == -EBADMSG);
+ 
+ 	/* sb longer than 1 bdev block */
+ 	prepare_sb(sb);
+@@ -395,6 +404,10 @@ test_raid_bdev_parse_superblock(void)
+ 	prepare_sb(sb);
+ 	sb->base_bdevs[0].slot = sb->num_base_bdevs = sb->base_bdevs_size = 2;
+ 	raid_bdev_sb_update_crc(sb);
++	CU_ASSERT(raid_bdev_parse_superblock(&ctx) == -EBADMSG);
++
++	/* a bdev never written */
++	memset(sb, 0, RAID_BDEV_SB_MAX_LENGTH);
+ 	CU_ASSERT(raid_bdev_parse_superblock(&ctx) == -EINVAL);
+ }
+ 

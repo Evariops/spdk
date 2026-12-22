@@ -1,0 +1,2314 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index a2cb5ac..21c13f3 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -80,6 +80,9 @@ struct raid_bdev_process {
+ 	TAILQ_HEAD(, raid_bdev_process_request) requests;
+ 	uint64_t			max_window_size;
+ 	uint64_t			window_size;
++	/* Evariops 0099: the blocks the last window copied, which a seeded one spans more
++	 * than: what the bandwidth cap is charged. */
++	uint64_t			window_copied;
+ 	uint64_t			window_remaining;
+ 	int				window_status;
+ 	uint64_t			window_offset;
+@@ -110,6 +113,9 @@ struct raid_bdev_process {
+ 	bool				verify_done;
+ 	bool				verified;
+ 	bool				outcome_divergent;
++	/* Evariops 0099: see raid_bdev_process_flush_target. */
++	bool				target_flushed;
++	struct spdk_bdev_io_wait_entry	flush_wait;
+ };
+ 
+ struct raid_process_finish_action {
+@@ -200,6 +206,25 @@ raid_bdev_channel_get_base_info(struct raid_bdev_io_channel *raid_ch, struct spd
+ 	return NULL;
+ }
+ 
++/* Evariops 0099: the members that hold the raid's data, leaving out, when staying is set, those
++ * being removed. A process target and a write-only joiner take writes without holding it: they
++ * are members, but the raid cannot serve, nor a process copy, from them alone. */
++static uint8_t
++raid_bdev_num_readable_base_bdevs(struct raid_bdev *raid_bdev, bool staying)
++{
++	struct raid_base_bdev_info *base_info;
++	uint8_t num = 0;
++
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		if (base_info->is_configured && raid_bdev_base_bdev_is_readable(base_info) &&
++		    !(staying && base_info->remove_scheduled)) {
++			num++;
++		}
++	}
++
++	return num;
++}
++
+ /* Function declarations */
+ static void	raid_bdev_examine(struct spdk_bdev *bdev);
+ static int	raid_bdev_init(void);
+@@ -527,6 +552,9 @@ raid_bdev_free_base_bdev_resource(struct raid_base_bdev_info *base_info)
+ 	}
+ 	base_info->miss_state = RAID_BASE_BDEV_MISS_UNRECORDED;
+ 	base_info->was_current = false;
++	/* Evariops 0099: they go with the add that asked, even one that configures no member. */
++	base_info->skip_rebuild = false;
++	base_info->write_only = false;
+ 	raid_bdev_base_bdev_state_touch(base_info);
+ 
+ 	/* clear `data_offset` to allow it to be recalculated during configuration */
+@@ -563,11 +591,15 @@ raid_bdev_io_device_unregister_cb(void *io_device)
+ 	}
+ }
+ 
++static void raid_bdev_configure_failed(struct raid_bdev *raid_bdev);
++
+ void
+ raid_bdev_module_stop_done(struct raid_bdev *raid_bdev)
+ {
+ 	if (raid_bdev->state != SPDK_BDEV_RAID_STATE_CONFIGURING) {
+ 		spdk_io_device_unregister(raid_bdev, raid_bdev_io_device_unregister_cb);
++	} else {
++		raid_bdev_configure_failed(raid_bdev);
+ 	}
+ }
+ 
+@@ -2145,12 +2177,41 @@ raid_bdev_configure_done(struct raid_bdev *raid_bdev, int status)
+ 	}
+ }
+ 
++static void _raid_bdev_delete(struct raid_bdev *raid_bdev);
++
++/* Evariops 0099: nothing reads the raid any more: its configuration ends here */
++static void
++raid_bdev_configure_failed(struct raid_bdev *raid_bdev)
++{
++	bool delete_waits = raid_bdev->delete_waits;
++
++	raid_bdev->configure_failing = false;
++	raid_bdev_configure_done(raid_bdev, raid_bdev->configure_cb_status);
++
++	/* configure_cb did not free the raid: a delete is taken once */
++	if (delete_waits) {
++		_raid_bdev_delete(raid_bdev);
++	}
++}
++
++/* Evariops 0099: raid1 and raid5f stop asynchronously and read the raid once they have. Upstream
++ * told of the failure at once: a create that fails freed the raid under them. */
++static void
++raid_bdev_configure_stop_module(struct raid_bdev *raid_bdev, int status)
++{
++	raid_bdev->configure_cb_status = status;
++	raid_bdev->configure_failing = true;
++	if (raid_bdev->module->stop == NULL || raid_bdev->module->stop(raid_bdev)) {
++		raid_bdev_module_stop_done(raid_bdev);
++	}
++}
++
+ static void
+ raid_bdev_configure_unregister_io_device_cb(void *io_device)
+ {
+ 	struct raid_bdev *raid_bdev = io_device;
+ 
+-	raid_bdev_configure_done(raid_bdev, raid_bdev->configure_cb_status);
++	raid_bdev_configure_stop_module(raid_bdev, raid_bdev->configure_cb_status);
+ }
+ 
+ static void
+@@ -2159,7 +2220,7 @@ raid_bdev_configure_unregister_bdev_cb(void *cb_arg, int rc)
+ 	struct raid_bdev *raid_bdev = cb_arg;
+ 
+ 	raid_bdev->state = SPDK_BDEV_RAID_STATE_CONFIGURING;
+-	raid_bdev_configure_done(raid_bdev, raid_bdev->configure_cb_status);
++	raid_bdev_configure_failed(raid_bdev);
+ }
+ 
+ static void
+@@ -2178,10 +2239,8 @@ raid_bdev_configure_cont(struct raid_bdev *raid_bdev)
+ 	if (rc != 0) {
+ 		SPDK_ERRLOG("Failed to register raid bdev '%s': %s\n",
+ 			    raid_bdev_gen->name, spdk_strerror(-rc));
+-		if (raid_bdev->module->stop != NULL) {
+-			raid_bdev->module->stop(raid_bdev);
+-		}
+ 		raid_bdev->configure_cb_status = rc;
++		raid_bdev->configure_failing = true;
+ 		spdk_io_device_unregister(raid_bdev, raid_bdev_configure_unregister_io_device_cb);
+ 		return;
+ 	}
+@@ -2202,6 +2261,7 @@ raid_bdev_configure_cont(struct raid_bdev *raid_bdev)
+ 		SPDK_ERRLOG("Failed to open raid bdev '%s': %s\n",
+ 			    raid_bdev_gen->name, spdk_strerror(-rc));
+ 		raid_bdev->configure_cb_status = rc;
++		raid_bdev->configure_failing = true;
+ 		raid_bdev->state = SPDK_BDEV_RAID_STATE_OFFLINE;
+ 		spdk_bdev_unregister(raid_bdev_gen, raid_bdev_configure_unregister_bdev_cb, raid_bdev);
+ 		return;
+@@ -2222,10 +2282,7 @@ raid_bdev_configure_write_sb_cb(int status, struct raid_bdev *raid_bdev, void *c
+ 	} else {
+ 		SPDK_ERRLOG("Failed to write raid bdev '%s' superblock: %s\n",
+ 			    raid_bdev->bdev.name, spdk_strerror(-status));
+-		if (raid_bdev->module->stop != NULL) {
+-			raid_bdev->module->stop(raid_bdev);
+-		}
+-		raid_bdev_configure_done(raid_bdev, status);
++		raid_bdev_configure_stop_module(raid_bdev, status);
+ 	}
+ }
+ 
+@@ -2321,11 +2378,8 @@ raid_bdev_configure(struct raid_bdev *raid_bdev, raid_bdev_action_cb cb, void *c
+ 		}
+ 
+ 		if (rc != 0) {
+-			raid_bdev->configure_cb = NULL;
+-			if (raid_bdev->module->stop != NULL) {
+-				raid_bdev->module->stop(raid_bdev);
+-			}
+-			return rc;
++			raid_bdev_configure_stop_module(raid_bdev, rc);
++			return 0;
+ 		}
+ 
+ 		raid_bdev_write_superblock(raid_bdev, raid_bdev_configure_write_sb_cb, NULL);
+@@ -2400,7 +2454,11 @@ raid_bdev_remove_base_bdev_done(struct raid_base_bdev_info *base_info, int statu
+ 
+ 	if (status == 0) {
+ 		raid_bdev->num_base_bdevs_operational--;
+-		if (raid_bdev->num_base_bdevs_operational < raid_bdev->min_base_bdevs_operational) {
++		/* Evariops 0099: the members that wait for their data do not count: with them
++		 * alone, the raid would acknowledge writes over content it lost. */
++		if (raid_bdev->num_base_bdevs_operational < raid_bdev->min_base_bdevs_operational ||
++		    raid_bdev_num_readable_base_bdevs(raid_bdev, false) <
++		    raid_bdev->min_base_bdevs_operational) {
+ 			/* There is not enough base bdevs to keep the raid bdev operational. */
+ 			raid_bdev_deconfigure(raid_bdev, base_info->remove_cb, base_info->remove_cb_ctx);
+ 			return;
+@@ -2569,6 +2627,22 @@ raid_bdev_open_ejection_epoch(struct raid_base_bdev_info *base_info)
+ 	}
+ }
+ 
++/* Evariops 0099: whether the superblock records a CONFIGURED member besides slot's. */
++static bool
++raid_bdev_sb_has_configured_peer(const struct raid_bdev_superblock *sb, uint8_t slot)
++{
++	uint8_t i;
++
++	for (i = 0; i < sb->base_bdevs_size; i++) {
++		if (sb->base_bdevs[i].state == RAID_SB_BASE_BDEV_CONFIGURED &&
++		    sb->base_bdevs[i].slot != slot) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ static void
+ raid_bdev_remove_base_bdev_on_quiesced(void *ctx, int status)
+ {
+@@ -2582,8 +2656,6 @@ raid_bdev_remove_base_bdev_on_quiesced(void *ctx, int status)
+ 		return;
+ 	}
+ 
+-	raid_bdev_open_ejection_epoch(base_info);
+-
+ 	if (raid_bdev->sb) {
+ 		struct raid_bdev_superblock *sb = raid_bdev->sb;
+ 		uint8_t slot = raid_bdev_base_bdev_slot(base_info);
+@@ -2596,6 +2668,14 @@ raid_bdev_remove_base_bdev_on_quiesced(void *ctx, int status)
+ 			    sb_base_bdev->slot == slot) {
+ 				uint8_t j;
+ 
++				/* Evariops 0099: the last CONFIGURED member takes the raid
++				 * down with it and misses no write. Its slot stays CONFIGURED
++				 * on the joiners it leaves, so that the next assembly takes
++				 * the data from it, and none of them for a survivor. */
++				if (!raid_bdev_sb_has_configured_peer(sb, slot)) {
++					break;
++				}
++
+ 				if (base_info->is_failed) {
+ 					sb_base_bdev->state = RAID_SB_BASE_BDEV_FAILED;
+ 				} else {
+@@ -2640,7 +2720,7 @@ raid_bdev_remove_base_bdev_quiesce(struct raid_base_bdev_info *base_info)
+ struct raid_bdev_process_base_bdev_remove_ctx {
+ 	struct raid_bdev_process *process;
+ 	struct raid_base_bdev_info *base_info;
+-	uint8_t num_base_bdevs_operational;
++	uint8_t num_base_bdevs_readable;
+ };
+ 
+ static void
+@@ -2675,7 +2755,7 @@ _raid_bdev_process_base_bdev_remove(void *_ctx)
+ 	int ret;
+ 
+ 	if (ctx->base_info != process->target &&
+-	    ctx->num_base_bdevs_operational > process->raid_bdev->min_base_bdevs_operational) {
++	    ctx->num_base_bdevs_readable >= process->raid_bdev->min_base_bdevs_operational) {
+ 		/* process doesn't need to be stopped */
+ 		raid_bdev_process_base_bdev_remove_cont(ctx);
+ 		return;
+@@ -2712,7 +2792,7 @@ raid_bdev_process_base_bdev_remove(struct raid_bdev_process *process,
+ 	}
+ 
+ 	/*
+-	 * We have to send the process and num_base_bdevs_operational in the message ctx
++	 * We have to send the process and num_base_bdevs_readable in the message ctx
+ 	 * because the process thread should not access raid_bdev's properties. Particularly,
+ 	 * raid_bdev->process may be cleared by the time the message is handled, but ctx->process
+ 	 * will still be valid until the process is fully stopped.
+@@ -2722,12 +2802,11 @@ raid_bdev_process_base_bdev_remove(struct raid_bdev_process *process,
+ 	/*
+ 	 * raid_bdev->num_base_bdevs_operational can't be used here because it is decremented
+ 	 * after the removal and more than one base bdev may be removed at the same time
++	 *
++	 * Evariops 0099: the process copies from the members that hold the data. Neither its
++	 * target nor another joiner can be its source.
+ 	 */
+-	RAID_FOR_EACH_BASE_BDEV(process->raid_bdev, base_info) {
+-		if (base_info->is_configured && !base_info->remove_scheduled) {
+-			ctx->num_base_bdevs_operational++;
+-		}
+-	}
++	ctx->num_base_bdevs_readable = raid_bdev_num_readable_base_bdevs(process->raid_bdev, true);
+ 
+ 	spdk_thread_send_msg(process->thread, _raid_bdev_process_base_bdev_remove, ctx);
+ 
+@@ -2795,6 +2874,11 @@ _raid_bdev_remove_base_bdev(struct raid_base_bdev_info *base_info,
+ 		base_info->remove_cb = cb_fn;
+ 		base_info->remove_cb_ctx = cb_ctx;
+ 
++		/* Evariops 0099: before the raid is drained, not after. A failed member already
++		 * missed a write, and one stuck on it may hold the drain up for longer than the
++		 * cbt keeps what it saw without an epoch. */
++		raid_bdev_open_ejection_epoch(base_info);
++
+ 		if (raid_bdev->process != NULL) {
+ 			ret = raid_bdev_process_base_bdev_remove(raid_bdev->process, base_info);
+ 		} else {
+@@ -3205,6 +3289,12 @@ _raid_bdev_delete(struct raid_bdev *raid_bdev)
+ 	void *cb_arg = raid_bdev->destroy_cb_ctx;
+ 	struct raid_base_bdev_info *base_info;
+ 
++	/* Evariops 0099: not under a module that is stopping */
++	if (raid_bdev->configure_failing) {
++		raid_bdev->delete_waits = true;
++		return;
++	}
++
+ 	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+ 		base_info->remove_scheduled = true;
+ 
+@@ -3601,6 +3691,8 @@ raid_bdev_process_do_finish(struct raid_bdev_process *process)
+ static void raid_bdev_process_unlock_window_range(struct raid_bdev_process *process);
+ static void raid_bdev_process_thread_run(struct raid_bdev_process *process);
+ 
++static void raid_bdev_process_flush_target(void *ctx);
++
+ static void
+ raid_bdev_process_finish(struct raid_bdev_process *process, int status)
+ {
+@@ -3615,6 +3707,12 @@ raid_bdev_process_finish(struct raid_bdev_process *process, int status)
+ 	}
+ 
+ 	assert(process->state == RAID_PROCESS_STATE_RUNNING);
++
++	if (process->status == 0 && !process->target_flushed) {
++		raid_bdev_process_flush_target(process);
++		return;
++	}
++
+ 	process->state = RAID_PROCESS_STATE_STOPPING;
+ 
+ 	SPDK_NOTICELOG("raid bdev '%s': %s stopping (status: %s) (Evariops 0035)\n",
+@@ -3638,6 +3736,63 @@ raid_bdev_process_finish(struct raid_bdev_process *process, int status)
+ 	}
+ }
+ 
++static void
++raid_bdev_process_target_flushed(struct raid_bdev_process *process, int status)
++{
++	process->target_flushed = true;
++
++	if (process->state >= RAID_PROCESS_STATE_STOPPING) {
++		/* A stop only marked the process meanwhile. */
++		raid_bdev_process_thread_run(process);
++		return;
++	}
++
++	if (status != 0) {
++		SPDK_ERRLOG("raid bdev '%s': failed to flush '%s' after its %s: %s\n",
++			    process->raid_bdev->bdev.name, process->target->name,
++			    raid_bdev_process_to_str(process->type), spdk_strerror(-status));
++	}
++	raid_bdev_process_finish(process, status);
++}
++
++static void
++raid_bdev_process_flush_target_cpl(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	spdk_bdev_free_io(bdev_io);
++
++	raid_bdev_process_target_flushed(cb_arg, success ? 0 : -EIO);
++}
++
++/* Evariops 0099: a process that succeeds makes its target a member trusted with the data, and
++ * the superblock says so from then on. What was copied must be on the target's media before
++ * that, not in a volatile cache that a power loss empties. */
++static void
++raid_bdev_process_flush_target(void *ctx)
++{
++	struct raid_bdev_process *process = ctx;
++	struct raid_base_bdev_info *target = process->target;
++	struct spdk_bdev *bdev = spdk_bdev_desc_get_bdev(target->desc);
++	struct spdk_io_channel *ch = process->raid_ch->process.target_ch;
++	int rc;
++
++	if (!spdk_bdev_io_type_supported(bdev, SPDK_BDEV_IO_TYPE_FLUSH)) {
++		raid_bdev_process_target_flushed(process, 0);
++		return;
++	}
++
++	rc = raid_bdev_flush_blocks(target, ch, 0, target->data_size,
++				    raid_bdev_process_flush_target_cpl, process);
++	if (rc == -ENOMEM) {
++		process->flush_wait.bdev = bdev;
++		process->flush_wait.cb_fn = raid_bdev_process_flush_target;
++		process->flush_wait.cb_arg = process;
++		rc = spdk_bdev_queue_io_wait(bdev, ch, &process->flush_wait);
++	}
++	if (rc != 0) {
++		raid_bdev_process_target_flushed(process, rc);
++	}
++}
++
+ /* Evariops 0035: the delete-side stop rides a thread message — the process
+  * state machine is single-threaded on process->thread.
+  *
+@@ -3885,6 +4040,7 @@ raid_bdev_process_window_seeded_copy(struct raid_bdev_process *process, uint64_t
+ submitted:
+ 	if (process->window_remaining > 0) {
+ 		process->window_size = covered - offset;
++		process->window_copied = process->window_remaining;
+ 	} else {
+ 		raid_bdev_process_finish(process, process->window_status);
+ 	}
+@@ -3927,6 +4083,7 @@ _raid_bdev_process_thread_run(struct raid_bdev_process *process)
+ 		 * per-channel process.offset update, and the unlock advances
+ 		 * window_offset. */
+ 		process->window_size = offset_end - offset;
++		process->window_copied = 0;
+ 		spdk_for_each_channel(raid_bdev, raid_bdev_process_channel_update, process,
+ 				      raid_bdev_process_channels_update_done);
+ 		return;
+@@ -3949,6 +4106,7 @@ _raid_bdev_process_thread_run(struct raid_bdev_process *process)
+ 
+ 	if (process->window_remaining > 0) {
+ 		process->window_size = process->window_remaining;
++		process->window_copied = process->window_remaining;
+ 	} else {
+ 		raid_bdev_process_finish(process, process->window_status);
+ 	}
+@@ -3993,7 +4151,7 @@ raid_bdev_process_consume_token(struct raid_bdev_process *process)
+ 						(now - process->qos.last_tsc) * process->qos.bytes_per_tsc);
+ 	process->qos.last_tsc = now;
+ 	if (process->qos.bytes_available > 0.0) {
+-		process->qos.bytes_available -= process->window_size * raid_bdev->bdev.blocklen;
++		process->qos.bytes_available -= process->window_copied * raid_bdev->bdev.blocklen;
+ 		return true;
+ 	}
+ 	return false;
+@@ -4544,7 +4702,7 @@ raid_bdev_process_thread_init(void *ctx)
+ 	struct raid_bdev *raid_bdev = process->raid_bdev;
+ 	struct spdk_io_channel *ch;
+ 
+-	process->thread = spdk_get_thread();
++	assert(process->thread == spdk_get_thread());
+ 
+ 	ch = spdk_get_io_channel(raid_bdev);
+ 	if (ch == NULL) {
+@@ -4573,6 +4731,7 @@ raid_bdev_channels_abort_start_process_done(struct spdk_io_channel_iter *i, int
+ {
+ 	struct raid_bdev_process *process = spdk_io_channel_iter_get_ctx(i);
+ 
++	process->raid_bdev->process_starting = false;
+ 	_raid_bdev_remove_base_bdev(process->target, NULL, NULL);
+ 	raid_bdev_process_free(process);
+ 
+@@ -4600,7 +4759,8 @@ raid_bdev_channels_start_process_done(struct spdk_io_channel_iter *i, int status
+ 
+ 	if (status == 0 &&
+ 	    (process->target->remove_scheduled || !process->target->is_configured ||
+-	     raid_bdev->num_base_bdevs_operational <= raid_bdev->min_base_bdevs_operational)) {
++	     raid_bdev_num_readable_base_bdevs(raid_bdev, true) <
++	     raid_bdev->min_base_bdevs_operational)) {
+ 		/* a base bdev was removed before we got here */
+ 		status = -ENODEV;
+ 	}
+@@ -4622,7 +4782,10 @@ raid_bdev_channels_start_process_done(struct spdk_io_channel_iter *i, int status
+ 		goto err;
+ 	}
+ 
++	/* Evariops 0099: whoever finds the process may send its thread a message at once. */
++	process->thread = thread;
+ 	raid_bdev->process = process;
++	raid_bdev->process_starting = false;
+ 
+ 	spdk_thread_send_msg(thread, raid_bdev_process_thread_init, process);
+ 
+@@ -4651,6 +4814,11 @@ raid_bdev_process_start(struct raid_bdev_process *process)
+ 	struct raid_bdev *raid_bdev = process->raid_bdev;
+ 
+ 	assert(raid_bdev->module->submit_process_request != NULL);
++	assert(!raid_bdev_has_process(raid_bdev));
++
++	/* Evariops 0099: claimed here, not once every channel took part: another start, an add
++	 * or the admission of a rebuild elsewhere may come before that. */
++	raid_bdev->process_starting = true;
+ 
+ 	spdk_for_each_channel(raid_bdev, raid_bdev_channel_start_process, process,
+ 			      raid_bdev_channels_start_process_done);
+@@ -4783,6 +4951,10 @@ raid_bdev_start_rebuild(struct raid_base_bdev_info *target)
+ 
+ 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
+ 
++	if (raid_bdev_has_process(target->raid_bdev)) {
++		return -EBUSY;
++	}
++
+ 	/* Evariops 0021: the attach-triggered rebuild is admitted even over the
+ 	 * concurrency bound. Refusing here would leave an attached member silently
+ 	 * unrebuilt with nothing to retry it; the control plane paces attaches. */
+@@ -4832,6 +5004,10 @@ raid_bdev_start_seeded_rebuild(struct raid_base_bdev_info *target,
+ 		return -EINVAL;
+ 	}
+ 
++	if (raid_bdev_has_process(target->raid_bdev)) {
++		return -EBUSY;
++	}
++
+ 	/* Evariops 0021: RPC-driven rebuilds respect the per-node concurrency
+ 	 * bound, otherwise N rebuilds consume N times the bandwidth cap. The
+ 	 * control plane maps -EAGAIN to a retry, so nothing is lost. */
+@@ -4985,6 +5161,9 @@ raid_bdev_skip_rebuild_unwind_ch_iter(struct spdk_io_channel_iter *i)
+ 	struct raid_bdev_io_channel *raid_ch = spdk_io_channel_get_ctx(ch);
+ 	uint8_t slot = raid_bdev_base_bdev_slot(sr_ctx->base_info);
+ 
++	if (raid_ch->process.ch_processed != NULL) {
++		raid_ch->process.ch_processed->base_channel[slot] = NULL;
++	}
+ 	if (raid_ch->base_channel[slot] != NULL) {
+ 		spdk_put_io_channel(raid_ch->base_channel[slot]);
+ 		raid_ch->base_channel[slot] = NULL;
+@@ -5025,6 +5204,9 @@ raid_bdev_skip_rebuild_ch_done(struct spdk_io_channel_iter *i, int status)
+ 		return;
+ 	}
+ 
++	/* Evariops 0099: from here on the member takes every write. */
++	sr_ctx->base_info->attached_freeze_seq = vbdev_cbt_freeze_seq();
++
+ 	rc = spdk_bdev_unquiesce(&raid_bdev->bdev, &g_raid_if,
+ 				 raid_bdev_skip_rebuild_unquiesced, sr_ctx);
+ 	if (rc != 0) {
+@@ -5056,6 +5238,11 @@ raid_bdev_skip_rebuild_ch_iter(struct spdk_io_channel_iter *i)
+ 		spdk_for_each_channel_continue(i, -ENOMEM);
+ 		return;
+ 	}
++	/* Evariops 0099: the rebuild of another member may run by now. What it has passed is
++	 * written through its own view of the channels, which this member must be in. */
++	if (raid_ch->process.ch_processed != NULL) {
++		raid_ch->process.ch_processed->base_channel[slot] = raid_ch->base_channel[slot];
++	}
+ 
+ 	spdk_for_each_channel_continue(i, 0);
+ }
+@@ -5086,6 +5273,8 @@ raid_bdev_skip_rebuild_quiesced(void *ctx, int status)
+ 		 * when the channels are wired below. */
+ 		base_info->read_excluded = true;
+ 		base_info->write_only_pending = true;
++		/* Evariops 0099: no freeze comes after an attach that is not done. */
++		base_info->attached_freeze_seq = UINT64_MAX;
+ 		raid_bdev_base_bdev_state_touch(base_info);
+ 	}
+ 
+@@ -5128,8 +5317,21 @@ raid_bdev_configure_base_bdev_cont(struct raid_base_bdev_info *base_info)
+ 
+ 	if (raid_bdev->num_base_bdevs_discovered == raid_bdev->num_base_bdevs_operational &&
+ 	    base_info->is_process_target == false) {
+-		/* TODO: defer if rebuild in progress on another base bdev */
+-		assert(raid_bdev->process == NULL);
++		/* TODO: defer if rebuild in progress on another base bdev
++		 * Evariops 0099: refuse until then. That rebuild may have started after the add
++		 * was accepted. A member that needs none of its own is wired all the same. */
++		if (!skip_rebuild && !write_only && raid_bdev_has_process(raid_bdev)) {
++			raid_bdev_action_cb configure_cb = base_info->configure_cb;
++
++			SPDK_ERRLOG("Unable to rebuild bdev '%s': raid bdev '%s' is in process\n",
++				    base_info->name, raid_bdev->bdev.name);
++			base_info->configure_cb = NULL;
++			raid_bdev_free_base_bdev_resource(base_info);
++			if (configure_cb != NULL) {
++				configure_cb(base_info->configure_cb_ctx, -EBUSY);
++			}
++			return;
++		}
+ 		assert(raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE);
+ 		base_info->is_process_target = true;
+ 		/* To assure is_process_target is set before is_configured when checked in raid_bdev_create_cb() */
+@@ -5765,6 +5967,7 @@ raid_bdev_set_read_preference(struct raid_bdev *raid_bdev, const char *base_bdev
+ }
+ 
+ static void raid_bdev_examine_sb(const struct raid_bdev_superblock *sb, struct spdk_bdev *bdev,
++				 bool skip_rebuild, bool write_only,
+ 				 raid_bdev_action_cb cb_fn, void *cb_ctx);
+ 
+ static void
+@@ -5804,10 +6007,13 @@ raid_bdev_configure_base_bdev_check_sb_cb(const struct raid_bdev_superblock *sb,
+ 		/* valid superblock found */
+ 		if (spdk_uuid_compare(&base_info->raid_bdev->bdev.uuid, &sb->uuid) == 0) {
+ 			struct spdk_bdev *bdev = spdk_bdev_desc_get_bdev(base_info->desc);
++			bool skip_rebuild = base_info->skip_rebuild;
++			bool write_only = base_info->write_only;
+ 
+ 			base_info->configure_cb = NULL;
+ 			raid_bdev_free_base_bdev_resource(base_info);
+-			raid_bdev_examine_sb(sb, bdev, configure_cb, base_info->configure_cb_ctx);
++			raid_bdev_examine_sb(sb, bdev, skip_rebuild, write_only, configure_cb,
++					     base_info->configure_cb_ctx);
+ 			return;
+ 		}
+ 		SPDK_ERRLOG("Superblock of a different raid bdev found on bdev %s\n", base_info->name);
+@@ -6032,6 +6238,19 @@ out:
+ 	return rc;
+ }
+ 
++static bool
++raid_bdev_is_attached_write_only(struct raid_bdev *raid_bdev, const char *name)
++{
++	struct spdk_bdev *bdev = spdk_bdev_get_by_name(name);
++	struct raid_base_bdev_info *base_info;
++
++	base_info = bdev != NULL ? raid_bdev_find_base_info_by_bdev(bdev) : NULL;
++
++	return base_info != NULL && base_info->raid_bdev == raid_bdev &&
++	       base_info->write_only_pending && base_info->attached_freeze_seq != UINT64_MAX &&
++	       !base_info->remove_scheduled;
++}
++
+ int
+ raid_bdev_add_base_bdev(struct raid_bdev *raid_bdev, const char *name,
+ 			bool skip_rebuild, bool write_only,
+@@ -6043,7 +6262,16 @@ raid_bdev_add_base_bdev(struct raid_bdev *raid_bdev, const char *name,
+ 	assert(name != NULL);
+ 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
+ 
+-	if (raid_bdev->process != NULL) {
++	/* Evariops 0099: a caller that lost the answer to a write-only attach asks again, maybe
++	 * while the member is already being rebuilt. */
++	if (write_only && raid_bdev_is_attached_write_only(raid_bdev, name)) {
++		if (cb_fn != NULL) {
++			cb_fn(cb_ctx, 0);
++		}
++		return 0;
++	}
++
++	if (raid_bdev_has_process(raid_bdev)) {
+ 		SPDK_ERRLOG("raid bdev '%s' is in process\n",
+ 			    raid_bdev->bdev.name);
+ 		return -EPERM;
+@@ -6198,6 +6426,7 @@ typedef void (*raid_bdev_examine_load_sb_cb)(struct spdk_bdev *bdev,
+ static int raid_bdev_examine_load_sb(const char *bdev_name, raid_bdev_examine_load_sb_cb cb,
+ 				     void *cb_ctx);
+ static void raid_bdev_examine_sb(const struct raid_bdev_superblock *sb, struct spdk_bdev *bdev,
++				 bool skip_rebuild, bool write_only,
+ 				 raid_bdev_action_cb cb_fn, void *cb_ctx);
+ static void raid_bdev_examine_others(void *_ctx, int status);
+ 
+@@ -6232,7 +6461,7 @@ raid_bdev_examine_others_load_cb(struct spdk_bdev *bdev, const struct raid_bdev_
+ 		return;
+ 	}
+ 
+-	raid_bdev_examine_sb(sb, bdev, raid_bdev_examine_others, ctx);
++	raid_bdev_examine_sb(sb, bdev, false, false, raid_bdev_examine_others, ctx);
+ }
+ 
+ static void
+@@ -6286,6 +6515,7 @@ static void raid_bdev_examine_done(void *ctx, int status);
+ 
+ static void
+ raid_bdev_examine_sb(const struct raid_bdev_superblock *sb, struct spdk_bdev *bdev,
++		     bool skip_rebuild, bool write_only,
+ 		     raid_bdev_action_cb cb_fn, void *cb_ctx)
+ {
+ 	const struct raid_bdev_sb_base_bdev *sb_base_bdev = NULL;
+@@ -6405,6 +6635,15 @@ raid_bdev_examine_sb(const struct raid_bdev_superblock *sb, struct spdk_bdev *bd
+ 		}
+ 		assert(sb_base_bdev->slot < raid_bdev->num_base_bdevs);
+ 		base_info = &raid_bdev->base_bdev_info[sb_base_bdev->slot];
++		/* Evariops 0099: the superblock names a joiner once it is promoted. Until then the
++		 * member it replaces is still named there, and may come back. */
++		if (base_info->name != NULL) {
++			SPDK_ERRLOG("Bdev %s had slot %u of raid bdev %s, where %s is now\n",
++				    bdev->name, sb_base_bdev->slot, raid_bdev->bdev.name,
++				    base_info->name);
++			rc = -EBUSY;
++			goto out;
++		}
+ 		assert(base_info->is_configured == false);
+ 		assert(sb_base_bdev->state == RAID_SB_BASE_BDEV_MISSING ||
+ 		       sb_base_bdev->state == RAID_SB_BASE_BDEV_FAILED);
+@@ -6440,6 +6679,10 @@ raid_bdev_examine_sb(const struct raid_bdev_superblock *sb, struct spdk_bdev *bd
+ 		}
+ 	}
+ 
++	/* Evariops 0099: this is the slot that the member takes, whichever one the add reserved. */
++	base_info->skip_rebuild = skip_rebuild;
++	base_info->write_only = write_only;
++
+ 	rc = raid_bdev_configure_base_bdev(base_info, true, cb_fn, cb_ctx);
+ 	if (rc != 0) {
+ 		SPDK_ERRLOG("Failed to configure bdev %s as base bdev of raid %s: %s\n",
+@@ -6567,7 +6810,7 @@ raid_bdev_examine_cont(struct spdk_bdev *bdev, const struct raid_bdev_superblock
+ 				       (int)sizeof(sb->name), sb->name);
+ 			break;
+ 		}
+-		raid_bdev_examine_sb(sb, bdev, raid_bdev_examine_done, bdev);
++		raid_bdev_examine_sb(sb, bdev, false, false, raid_bdev_examine_done, bdev);
+ 		return;
+ 	case -EINVAL:
+ 	case -EBADMSG:
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 2bda6ac..a25f30c 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -140,6 +140,11 @@ struct raid_base_bdev_info {
+ 	 * region may still be stale. */
+ 	bool			write_only_pending;
+ 
++	/* Evariops 0099: vbdev_cbt_freeze_seq() when the write-only attach was done,
++	 * UINT64_MAX until then. An epoch frozen up to then lacks the writes that came
++	 * before it. */
++	uint64_t		attached_freeze_seq;
++
+ 	/* Evariops 0016: RAM mirror of the per-member superblock fields below.
+ 	 * The superblock is the source of truth; these keep get_bdevs cheap and
+ 	 * hold the current value between superblock writes. */
+@@ -349,6 +354,10 @@ struct raid_bdev {
+ 	/* Raid bdev background process, e.g. rebuild */
+ 	struct raid_bdev_process	*process;
+ 
++	/* Evariops 0099: a process was started, and is on its way to every channel:
++	 * process points at it once it is there. */
++	bool				process_starting;
++
+ 	/* Evariops 0023: how much this raid has served in degraded mode. Written
+ 	 * on the raid5f I/O paths with relaxed atomics, read by get_bdevs. The
+ 	 * slots are level-agnostic so other levels can feed them. 0 = never. */
+@@ -377,6 +386,10 @@ struct raid_bdev {
+ 	raid_bdev_action_cb		configure_cb;
+ 	void				*configure_cb_ctx;
+ 	int				configure_cb_status;
++	/* Evariops 0099: the configuration failed and its module is still stopping, on this
++	 * raid: a delete asked for meanwhile waits. */
++	bool				configure_failing;
++	bool				delete_waits;
+ 
+ 	/* Callback and context for raid_bdev destruction */
+ 	raid_bdev_action_cb		destroy_cb;
+@@ -393,6 +406,13 @@ TAILQ_HEAD(raid_all_tailq, raid_bdev);
+ 
+ extern struct raid_all_tailq		g_raid_bdev_list;
+ 
++/* Evariops 0099: a raid has one background process at a time, from its start on. */
++static inline bool
++raid_bdev_has_process(const struct raid_bdev *raid_bdev)
++{
++	return raid_bdev->process != NULL || raid_bdev->process_starting;
++}
++
+ int raid_bdev_create(const char *name, uint32_t strip_size, uint8_t num_base_bdevs,
+ 		     char **base_bdev_names, enum spdk_bdev_raid_level level, bool superblock_enabled,
+ 		     const struct spdk_uuid *uuid, const char *incarnation,
+@@ -533,7 +553,8 @@ struct raid_bdev_module {
+ 
+ 	/*
+ 	 * Called when the raid is stopping, right before changing the state to
+-	 * offline and unregistering the bdev. Optional.
++	 * offline and unregistering the bdev, or when it fails to come online after
++	 * start(). Optional.
+ 	 *
+ 	 * The function should return false if it is asynchronous. Then, after
+ 	 * the async operation has completed and the module is fully stopped
+@@ -602,6 +623,14 @@ void raid_bdev_io_init(struct raid_bdev_io *raid_io, struct raid_bdev_io_channel
+ 		       struct spdk_memory_domain *memory_domain, void *memory_domain_ctx);
+ void raid_bdev_fail_base_bdev(struct raid_base_bdev_info *base_info);
+ 
++/* Evariops 0099: whether the member holds the raid's data. A process target and a write-only
++ * joiner take the writes, but until their rebuild completes the rest of what they hold is stale. */
++static inline bool
++raid_bdev_base_bdev_is_readable(const struct raid_base_bdev_info *base_info)
++{
++	return !base_info->is_process_target && !base_info->read_excluded;
++}
++
+ static inline uint8_t
+ raid_bdev_base_bdev_slot(struct raid_base_bdev_info *base_info)
+ {
+diff --git a/module/bdev/raid/bdev_raid_envelopes.c b/module/bdev/raid/bdev_raid_envelopes.c
+index eabf1b4..ffe6d4d 100644
+--- a/module/bdev/raid/bdev_raid_envelopes.c
++++ b/module/bdev/raid/bdev_raid_envelopes.c
+@@ -64,7 +64,7 @@ raid_envelopes_admit_rebuild(void)
+ 	}
+ 
+ 	TAILQ_FOREACH(raid_bdev, &g_raid_bdev_list, global_link) {
+-		if (raid_bdev->process != NULL) {
++		if (raid_bdev_has_process(raid_bdev)) {
+ 			active++;
+ 		}
+ 	}
+diff --git a/module/bdev/raid/bdev_raid_envelopes.h b/module/bdev/raid/bdev_raid_envelopes.h
+index eb551a5..d518435 100644
+--- a/module/bdev/raid/bdev_raid_envelopes.h
++++ b/module/bdev/raid/bdev_raid_envelopes.h
+@@ -45,7 +45,7 @@ void raid_envelopes_set(const struct raid_envelopes *envelopes);
+ /* Active cap for a class under the current regime; 0 = unlimited. */
+ uint32_t raid_envelope_active_mb_sec(enum raid_envelope_class klass);
+ 
+-/* Concurrency bound (counts raids with a live background process). */
++/* Concurrency bound (counts raids with a background process, starting or live). */
+ bool raid_envelopes_admit_rebuild(void);
+ 
+ #endif /* SPDK_BDEV_RAID_ENVELOPES_H */
+diff --git a/module/bdev/raid/bdev_raid_rpc.c b/module/bdev/raid/bdev_raid_rpc.c
+index 710a08b..d7b2c07 100644
+--- a/module/bdev/raid/bdev_raid_rpc.c
++++ b/module/bdev/raid/bdev_raid_rpc.c
+@@ -880,7 +880,7 @@ seeded_rebuild_target(struct spdk_jsonrpc_request *request, const char *name,
+ 		return false;
+ 	}
+ 
+-	if (raid_bdev->process != NULL) {
++	if (raid_bdev_has_process(raid_bdev)) {
+ 		spdk_jsonrpc_send_error_response_fmt(request, -EBUSY,
+ 						     "raid bdev %s already has a background process",
+ 						     name);
+@@ -1075,7 +1075,7 @@ rpc_bdev_raid_start_seeded_rebuild_from_epoch(struct spdk_jsonrpc_request *reque
+ 	struct vbdev_cbt_range *epoch_ranges = NULL;
+ 	struct raid_bdev_seed_range *ranges = NULL;
+ 	uint32_t num_ranges = 0, i;
+-	char audit_extra[96];
++	char audit_extra[96], member_id[SPDK_UUID_STRING_LEN];
+ 	int rc;
+ 
+ 	if (spdk_json_decode_object(params, rpc_bdev_raid_start_seeded_rebuild_from_epoch_decoders,
+@@ -1091,6 +1091,27 @@ rpc_bdev_raid_start_seeded_rebuild_from_epoch(struct spdk_jsonrpc_request *reque
+ 		goto cleanup;
+ 	}
+ 
++	/* Evariops 0099: the rebuild promotes the member on the word of this delta, so it must be
++	 * the member's own and whole. A retry freezes the epoch again after the attach: the first
++	 * freeze lacks what was written between the two. */
++	spdk_uuid_fmt_lower(member_id, sizeof(member_id), &base_info->uuid);
++	rc = vbdev_cbt_epoch_covers_member(req.cbt_bdev, req.epoch_id, raid_bdev->bdev.name,
++					   member_id, base_info->attached_freeze_seq);
++	if (rc != 0) {
++		const char *why = spdk_strerror(-rc);
++
++		if (rc == -EINVAL) {
++			why = "not frozen since the member was attached";
++		} else if (rc == -EXDEV) {
++			why = "opened for another member, or over another raid";
++		}
++		spdk_jsonrpc_send_error_response_fmt(request, rc,
++						     "epoch %s of %s does not cover member %s of %s: %s",
++						     req.epoch_id, req.cbt_bdev, member_id, req.name,
++						     why);
++		goto cleanup;
++	}
++
+ 	rc = vbdev_cbt_query_epoch_ranges(req.cbt_bdev, req.epoch_id,
+ 					  RAID_SEEDED_REBUILD_MAX_EPOCH_RANGES,
+ 					  &epoch_ranges, &num_ranges);
+diff --git a/module/bdev/raid/raid1.c b/module/bdev/raid/raid1.c
+index 6ea165e..ea34aed 100644
+--- a/module/bdev/raid/raid1.c
++++ b/module/bdev/raid/raid1.c
+@@ -51,10 +51,9 @@ raid1_init_ext_io_opts(struct spdk_bdev_ext_io_opts *opts, struct raid_bdev_io *
+ }
+ 
+ static void
+-raid1_write_bdev_io_completion(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++raid1_member_write_completed(struct raid_bdev_io *raid_io, struct spdk_bdev_io *bdev_io,
++			     bool success, bool readable)
+ {
+-	struct raid_bdev_io *raid_io = cb_arg;
+-
+ 	if (!success) {
+ 		uint32_t cdw0;
+ 		int sct, sc;
+@@ -79,7 +78,7 @@ raid1_write_bdev_io_completion(struct spdk_bdev_io *bdev_io, bool success, void
+ 
+ 	spdk_bdev_free_io(bdev_io);
+ 
+-	raid_bdev_io_complete_part(raid_io, 1, success ?
++	raid_bdev_io_complete_part(raid_io, 1, success && readable ?
+ 				   SPDK_BDEV_IO_STATUS_SUCCESS :
+ 				   SPDK_BDEV_IO_STATUS_FAILED);
+ }
+@@ -93,6 +92,28 @@ raid1_is_failed(const struct raid_base_bdev_info *base_info)
+ 	return __atomic_load_n(&base_info->is_failed, __ATOMIC_ACQUIRE);
+ }
+ 
++static void
++raid1_write_bdev_io_completion(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	raid1_member_write_completed(cb_arg, bdev_io, success, true);
++}
++
++/* Evariops 0099: a member still waiting for its data takes the write but does not vouch for it:
++ * no read is served from it, and the superblock does not name it. Acknowledged on its word
++ * alone, a write that every member with the data failed would be lost with them. */
++static void
++raid1_joiner_write_bdev_io_completion(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	raid1_member_write_completed(cb_arg, bdev_io, success, false);
++}
++
++static inline spdk_bdev_io_completion_cb
++raid1_write_completion_cb(const struct raid_base_bdev_info *base_info)
++{
++	return spdk_likely(raid_bdev_base_bdev_is_readable(base_info)) ?
++	       raid1_write_bdev_io_completion : raid1_joiner_write_bdev_io_completion;
++}
++
+ static struct raid_base_bdev_info *
+ raid1_get_read_io_base_bdev(struct raid_bdev_io *raid_io)
+ {
+@@ -216,9 +237,9 @@ raid1_read_other_base_bdev(void *_raid_io)
+ 		return;
+ 	}
+ 
+-	base_info = raid1_get_read_io_base_bdev(raid_io);
+-	raid_bdev_fail_base_bdev(base_info);
+-
++	/* Evariops 0099: no member can give this content, so nothing tells a bad one: the read
++	 * fails, and they all stay. A cluster moved off a lost band reads as an error until it is
++	 * written, and failing the last member for that would take every other block with it. */
+ 	raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_FAILED);
+ }
+ 
+@@ -351,7 +372,8 @@ raid1_submit_write_request(struct raid_bdev_io *raid_io)
+ 
+ 		ret = raid_bdev_writev_blocks_ext(base_info, base_ch, raid_io->iovs, raid_io->iovcnt,
+ 						  raid_io->offset_blocks, raid_io->num_blocks,
+-						  raid1_write_bdev_io_completion, raid_io, &io_opts);
++						  raid1_write_completion_cb(base_info), raid_io,
++						  &io_opts);
+ 		if (spdk_unlikely(ret != 0)) {
+ 			if (spdk_unlikely(ret == -ENOMEM)) {
+ 				raid_bdev_queue_io_wait(raid_io, spdk_bdev_desc_get_bdev(base_info->desc),
+@@ -408,12 +430,6 @@ _raid1_submit_null_payload_request(void *_raid_io)
+ 	raid1_submit_null_payload_request(raid_io);
+ }
+ 
+-static inline void
+-raid1_null_payload_request_io_completion(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+-{
+-	raid1_write_bdev_io_completion(bdev_io, success, cb_arg);
+-}
+-
+ static void
+ raid1_submit_null_payload_request(struct raid_bdev_io *raid_io)
+ {
+@@ -446,13 +462,13 @@ raid1_submit_null_payload_request(struct raid_bdev_io *raid_io)
+ 		case SPDK_BDEV_IO_TYPE_UNMAP:
+ 			ret = raid_bdev_unmap_blocks(base_info, base_ch,
+ 						     raid_io->offset_blocks, raid_io->num_blocks,
+-						     raid1_null_payload_request_io_completion, raid_io);
++						     raid1_write_completion_cb(base_info), raid_io);
+ 			break;
+ 
+ 		case SPDK_BDEV_IO_TYPE_FLUSH:
+ 			ret = raid_bdev_flush_blocks(base_info, base_ch,
+ 						     raid_io->offset_blocks, raid_io->num_blocks,
+-						     raid1_null_payload_request_io_completion, raid_io);
++						     raid1_write_completion_cb(base_info), raid_io);
+ 			break;
+ 
+ 		default:
+diff --git a/test/unit/lib/bdev/raid/Makefile b/test/unit/lib/bdev/raid/Makefile
+index 2ea0726..1bcf9b8 100644
+--- a/test/unit/lib/bdev/raid/Makefile
++++ b/test/unit/lib/bdev/raid/Makefile
+@@ -6,7 +6,7 @@
+ SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../../..)
+ include $(SPDK_ROOT_DIR)/mk/spdk.common.mk
+ 
+-DIRS-y = bdev_raid.c bdev_raid_sb.c concat.c raid1.c raid0.c
++DIRS-y = bdev_raid.c bdev_raid_envelopes.c bdev_raid_sb.c concat.c raid1.c raid0.c
+ 
+ DIRS-$(CONFIG_RAID5F) += raid5f.c
+ 
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 1c26a0c..3860c16 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -160,6 +160,21 @@ static struct raid_bdev_module g_ut_raid_module = {
+ };
+ RAID_MODULE_REGISTER(&g_ut_raid_module)
+ 
++/* Evariops 0099: raid1 stops asynchronously, and reads its raid once it has. */
++static bool g_ut_hold_module_stop;
++static struct raid_bdev *g_ut_module_stopping;
++
++static bool
++ut_raid1_stop(struct raid_bdev *raid_bdev)
++{
++	if (!g_ut_hold_module_stop) {
++		return true;
++	}
++	CU_ASSERT(g_ut_module_stopping == NULL);
++	g_ut_module_stopping = raid_bdev;
++	return false;
++}
++
+ /* Evariops 0053: a create in a view is raid1 only. This module carries raid1's
+  * constraint and the suite's I/O. */
+ static struct raid_bdev_module g_ut_raid1_module = {
+@@ -167,14 +182,23 @@ static struct raid_bdev_module g_ut_raid1_module = {
+ 	.base_bdevs_min = 2,
+ 	.base_bdevs_constraint = {CONSTRAINT_MIN_BASE_BDEVS_OPERATIONAL, 1},
+ 	.start = ut_raid_start,
++	.stop = ut_raid1_stop,
+ 	.submit_rw_request = ut_raid_submit_rw_request,
+ 	.submit_null_payload_request = ut_raid_submit_null_payload_request,
+ 	.submit_process_request = ut_raid_submit_process_request,
+ };
+ RAID_MODULE_REGISTER(&g_ut_raid1_module)
+ 
+-DEFINE_STUB_V(spdk_bdev_module_examine_done, (struct spdk_bdev_module *module));
+ DEFINE_STUB_V(spdk_bdev_module_list_add, (struct spdk_bdev_module *bdev_module));
++
++static uint32_t g_ut_examines_done;
++
++void
++spdk_bdev_module_examine_done(struct spdk_bdev_module *module)
++{
++	g_ut_examines_done++;
++}
++
+ DEFINE_STUB(spdk_bdev_io_type_supported, bool, (struct spdk_bdev *bdev,
+ 		enum spdk_bdev_io_type io_type), true);
+ DEFINE_STUB_V(spdk_bdev_close, (struct spdk_bdev_desc *desc));
+@@ -419,6 +443,33 @@ vbdev_cbt_query_epoch_ranges(const char *bdev_name, const char *epoch_id, uint32
+ 	*count = g_epoch_seed_count;
+ 	return 0;
+ }
++/* Evariops 0099: the freezes of the CBT module so far, and the one that froze the epochs of
++ * this suite. The epoch asked about covers the member the raid names once frozen after the
++ * member was attached, unless g_epoch_covers_rc says otherwise. */
++static uint64_t g_ut_freeze_seq;
++static uint64_t g_ut_epoch_frozen_seq = 1;
++static int g_epoch_covers_rc;
++static char g_epoch_covers_asked[160];
++
++uint64_t
++vbdev_cbt_freeze_seq(void)
++{
++	return g_ut_freeze_seq;
++}
++
++int
++vbdev_cbt_epoch_covers_member(const char *bdev_name, const char *epoch_id,
++			      const char *base_bdev_name, const char *member_id,
++			      uint64_t attached_seq)
++{
++	snprintf(g_epoch_covers_asked, sizeof(g_epoch_covers_asked), "%s/%s over %s for %s",
++		 bdev_name, epoch_id, base_bdev_name, member_id);
++	if (g_epoch_covers_rc != 0) {
++		return g_epoch_covers_rc;
++	}
++
++	return g_ut_epoch_frozen_seq > attached_seq ? 0 : -EINVAL;
++}
+ /* Evariops 0021: the envelopes pace and admit the rebuilds. At their defaults here:
+  * no cap (0), and every rebuild admitted. */
+ DEFINE_STUB(raid_envelope_active_mb_sec, uint32_t, (enum raid_envelope_class klass), 0);
+@@ -523,18 +574,6 @@ static char g_ut_sent[8];
+ static bool g_ut_flush_success = true;
+ static bool g_ut_restamping;
+ 
+-int
+-spdk_bdev_flush_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+-		       uint64_t offset_blocks, uint64_t num_blocks,
+-		       spdk_bdev_io_completion_cb cb, void *cb_arg)
+-{
+-	SPDK_CU_ASSERT_FATAL(strlen(g_ut_sent) + 1 < sizeof(g_ut_sent));
+-	strcat(g_ut_sent, "F");
+-	cb(NULL, g_ut_flush_success, cb_arg);
+-
+-	return 0;
+-}
+-
+ /* Evariops 0095: clearing a leg's superblock writes a zeroed block over it.
+  * Evariops 0098: a restamp writes the superblock back. */
+ int
+@@ -559,6 +598,22 @@ spdk_bdev_write(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, void *b
+ 	return 0;
+ }
+ 
++/* Evariops 0099: a superblock read of a leg that waits for ut_sb_read_complete. */
++static bool g_ut_sb_reads_held;
++static raid_bdev_load_sb_cb g_ut_sb_read_cb;
++static void *g_ut_sb_read_cb_ctx;
++
++/* It finds none. */
++static void
++ut_sb_read_complete(void)
++{
++	raid_bdev_load_sb_cb cb = g_ut_sb_read_cb;
++
++	SPDK_CU_ASSERT_FATAL(cb != NULL);
++	g_ut_sb_read_cb = NULL;
++	cb(NULL, -EINVAL, g_ut_sb_read_cb_ctx);
++}
++
+ int
+ raid_bdev_load_base_bdev_superblock(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+ 				    raid_bdev_load_sb_cb cb, void *cb_ctx)
+@@ -581,6 +636,12 @@ raid_bdev_load_base_bdev_superblock(struct spdk_bdev_desc *desc, struct spdk_io_
+ 	}
+ 
+ 	leg->reads++;
++	if (g_ut_sb_reads_held) {
++		CU_ASSERT(g_ut_sb_read_cb == NULL);
++		g_ut_sb_read_cb = cb;
++		g_ut_sb_read_cb_ctx = cb_ctx;
++		return 0;
++	}
+ 	if (leg->read_status != 0 && (!leg->read_error_transient || leg->reads == 1)) {
+ 		cb(NULL, leg->read_status, cb_ctx);
+ 		return 0;
+@@ -830,9 +891,16 @@ spdk_bdev_destruct_done(struct spdk_bdev *bdev, int bdeverrno)
+ 	bdev->internal.unregister_cb(bdev->internal.unregister_ctx, bdeverrno);
+ }
+ 
++/* Evariops 0099: the registration of a raid, or its first open, fails with this status. */
++static int g_ut_bdev_register_status;
++static int g_ut_raid_open_status;
++
+ int
+ spdk_bdev_register(struct spdk_bdev *bdev)
+ {
++	if (g_ut_bdev_register_status != 0) {
++		return g_ut_bdev_register_status;
++	}
+ 	TAILQ_INSERT_TAIL(&g_bdev_list, bdev, internal.link);
+ 	return 0;
+ }
+@@ -871,6 +939,9 @@ spdk_bdev_open_ext(const char *bdev_name, bool write, spdk_bdev_event_cb_t event
+ 	if (bdev == NULL) {
+ 		return -ENODEV;
+ 	}
++	if (g_ut_raid_open_status != 0 && event_cb == raid_bdev_event_cb) {
++		return g_ut_raid_open_status;
++	}
+ 
+ 	*_desc = (void *)bdev;
+ 	return 0;
+@@ -942,6 +1013,61 @@ spdk_bdev_free_io(struct spdk_bdev_io *bdev_io)
+ 	}
+ }
+ 
++/* Evariops 0099: the flushes of the members: the last one asked for, what the process had
++ * copied by then, and how they end. One held completes with ut_flush_complete. */
++static struct {
++	struct spdk_bdev_desc		*desc;
++	uint64_t			offset_blocks;
++	uint64_t			num_blocks;
++	uint64_t			blocks_copied;
++	uint32_t			count;
++	bool				hold;
++	bool				fail;
++	spdk_bdev_io_completion_cb	cb;
++	void				*cb_arg;
++} g_ut_flush;
++/* Evariops 0099: the blocks the background processes of ut_raid_with_joiners copied. */
++static uint64_t g_ut_blocks_copied;
++
++static void
++ut_flush_complete(void *ctx)
++{
++	struct spdk_bdev_io *bdev_io = calloc(1, sizeof(*bdev_io));
++
++	SPDK_CU_ASSERT_FATAL(bdev_io != NULL);
++	g_ut_flush.cb(bdev_io, !g_ut_flush.fail, g_ut_flush.cb_arg);
++}
++
++DEFINE_RETURN_MOCK(spdk_bdev_flush_blocks, int);
++int
++spdk_bdev_flush_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		       uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
++		       void *cb_arg)
++{
++	HANDLE_RETURN_MOCK(spdk_bdev_flush_blocks);
++
++	/* Evariops 0098: a superblock RPC's. The one of a process comes from its thread. */
++	if (spdk_get_thread() == g_app_thread) {
++		SPDK_CU_ASSERT_FATAL(strlen(g_ut_sent) + 1 < sizeof(g_ut_sent));
++		strcat(g_ut_sent, "F");
++		cb(NULL, g_ut_flush_success, cb_arg);
++		return 0;
++	}
++
++	g_ut_flush.desc = desc;
++	g_ut_flush.offset_blocks = offset_blocks;
++	g_ut_flush.num_blocks = num_blocks;
++	g_ut_flush.blocks_copied = g_ut_blocks_copied;
++	g_ut_flush.count++;
++	g_ut_flush.cb = cb;
++	g_ut_flush.cb_arg = cb_arg;
++	if (!g_ut_flush.hold) {
++		ut_flush_complete(NULL);
++	}
++
++	return 0;
++}
++
+ void
+ spdk_bdev_module_release_bdev(struct spdk_bdev *bdev)
+ {
+@@ -1057,6 +1183,8 @@ static struct {
+ 	void *arg;
+ } g_ut_held_quiesces[4];
+ static uint32_t g_ut_num_held_quiesces;
++/* Evariops 0099: the ejection epochs opened when the last one was asked for. */
++static uint32_t g_ejection_epochs_at_quiesce;
+ 
+ int
+ spdk_bdev_quiesce(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+@@ -1065,6 +1193,7 @@ spdk_bdev_quiesce(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+ 	if (g_quiesce_status == 0) {
+ 		g_ut_quiesced++;
+ 	}
++	g_ejection_epochs_at_quiesce = g_ejection_epochs;
+ 	if (g_ut_hold_quiesce) {
+ 		SPDK_CU_ASSERT_FATAL(g_ut_num_held_quiesces < SPDK_COUNTOF(g_ut_held_quiesces));
+ 		g_ut_held_quiesces[g_ut_num_held_quiesces].fn = cb_fn;
+@@ -2768,6 +2897,10 @@ test_raid1_ejection_opens_an_epoch_on_the_raids_cbt(void)
+ 
+ 	for (i = 0; i < SPDK_COUNTOF(ejections); i++) {
+ 		CU_ASSERT(ejection_epochs_run(ejections[i], NULL, member, sizeof(member)) == 1);
++		/* Evariops 0099: before the raid is drained. That waits for the writes stuck on
++		 * the member, and the cbt keeps those it already missed two rotations at most
++		 * without an epoch: 20 s, less than a path may hang. */
++		CU_ASSERT(g_ejection_epochs_at_quiesce == 1);
+ 		CU_ASSERT(strcmp(g_ejection_epoch_over, "raid1") == 0);
+ 		CU_ASSERT(strcmp(g_ejection_epoch_member, member) == 0);
+ 	}
+@@ -2801,10 +2934,11 @@ ut_no_superblock(struct raid_bdev *raid_bdev, struct raid_bdev_superblock *sb)
+ 
+ /* Evariops 0052: an epoch holds the writes a member misses from its departure on.
+  * A member that already lacked some (being rebuilt in full, behind the generation
+- * its peers carry, or joining write-only) would be seeded with less than it owes,
+- * and so would one a removal already failed to take, which may have missed writes
+- * since that attempt. None of their ejections opens an epoch, nor one with no
+- * superblock to tell: each of them is rebuilt in full. */
++ * its peers carry, or joining write-only) would be seeded with less than it owes.
++ * None of their ejections opens an epoch, nor one with no superblock to tell: each
++ * of them is rebuilt in full. A member that a removal already failed to take may
++ * have missed writes since that attempt: the epoch opened then holds them (0099), and
++ * the next attempt opens none. */
+ static void
+ test_raid1_ejection_of_a_member_behind_opens_no_epoch(void)
+ {
+@@ -2817,7 +2951,8 @@ test_raid1_ejection_of_a_member_behind_opens_no_epoch(void)
+ 				      member, sizeof(member)) == 0);
+ 	CU_ASSERT(ejection_epochs_run(UT_EJECTION_REMOVED, ut_no_superblock, member, sizeof(member)) == 0);
+ 	CU_ASSERT(ejection_epochs_run(UT_EJECTION_FAILED_AFTER_A_FAILED_REMOVAL, NULL,
+-				      member, sizeof(member)) == 0);
++				      member, sizeof(member)) == 1);
++	CU_ASSERT(g_ejection_epochs_at_quiesce == 1);
+ }
+ 
+ /* Evariops 0053: the volume the view tests create a raid for, and another one. */
+@@ -5314,6 +5449,864 @@ test_raid1_read_preference_names_one_configured_member(void)
+ 	reset_globals();
+ }
+ 
++/* Evariops 0099: attaches bdev name write-only, and returns the slot it took. */
++static struct raid_base_bdev_info *
++ut_attach_write_only(struct raid_bdev *raid_bdev, const char *name)
++{
++	struct raid_base_bdev_info *base_info;
++	int status = 1;
++
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, name, false, true, ut_add_cb, &status) == 0);
++	poll_app_thread();
++	CU_ASSERT(status == 0);
++	base_info = raid_bdev_find_base_info_by_bdev(spdk_bdev_get_by_name(name));
++	SPDK_CU_ASSERT_FATAL(base_info != NULL);
++	CU_ASSERT(base_info->write_only_pending);
++
++	return base_info;
++}
++
++/* Evariops 0099: a superblock raid1 of 128 blocks that only Nvme0n1 holds the data
++ * of: Nvme1n1 and Nvme2n1 were ejected, and num_joiners of them attached again
++ * write-only. A process copies it 4 blocks at a time. Torn down as the view tests' raid. */
++static struct raid_bdev *
++ut_raid_with_joiners(uint8_t num_joiners)
++{
++	const char *names[] = { "Nvme1n1", "Nvme2n1" };
++	const struct spdk_raid_bdev_opts opts = { .process_window_size_kb = 16 };
++	struct rpc_bdev_raid_create_ctx req;
++	struct raid_bdev *raid_bdev;
++	struct spdk_bdev *bdev;
++	uint8_t i;
++
++	ut_view_setup();
++	CU_ASSERT(raid_bdev_set_opts(&opts) == 0);
++	g_ut_alloc_superblock = true;
++	create_raid_bdev_create_req(&req, "raid1", 0, true, 0, true);
++	req.raid_level = RPC_BDEV_RAID_LEVEL_RAID1;
++	req.strip_size_kb = 0;
++	TAILQ_FOREACH(bdev, &g_bdev_list, internal.link) {
++		bdev->blockcnt = RAID_BDEV_MIN_DATA_OFFSET_SIZE / g_block_len + 128;
++	}
++	rpc_bdev_raid_create(NULL, NULL);
++	poll_app_thread();
++	free_test_req(&req);
++	CU_ASSERT(g_rpc_err == 0);
++
++	raid_bdev = raid_bdev_find_by_name("raid1");
++	SPDK_CU_ASSERT_FATAL(raid_bdev != NULL);
++	CU_ASSERT(raid_bdev->bdev.blockcnt == 128);
++	g_ut_blocks_copied = 0;
++	raid_bdev->module_private = &g_ut_blocks_copied;
++	ut_fill_sb(raid_bdev, RAID_BDEV_SB_VERSION_MINOR);
++
++	for (i = 0; i < SPDK_COUNTOF(names); i++) {
++		CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name(names[i]), NULL,
++						     NULL, NULL) == 0);
++		poll_app_thread();
++	}
++	for (i = 0; i < num_joiners; i++) {
++		ut_attach_write_only(raid_bdev, names[i]);
++	}
++	CU_ASSERT(raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE);
++	CU_ASSERT(raid_bdev->num_base_bdevs_operational == 1 + num_joiners);
++
++	return raid_bdev;
++}
++
++/* Evariops 0099: starts a seeded rebuild of target over the whole raid and polls until its
++ * process runs; what it copies waits for ut_poll_process. The raid passes for one with DIF, whose
++ * rebuild concludes without comparing its legs: this suite's complete no read. */
++static struct spdk_thread *
++ut_start_seeded_rebuild(struct raid_base_bdev_info *target)
++{
++	struct raid_bdev *raid_bdev = target->raid_bdev;
++	struct raid_bdev_seed_range *seed = calloc(1, sizeof(*seed));
++
++	SPDK_CU_ASSERT_FATAL(seed != NULL);
++	seed->num_blocks = raid_bdev->bdev.blockcnt;
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_TYPE1);
++	CU_ASSERT(raid_bdev_start_seeded_rebuild(target, seed, 1, NULL) == 0);
++	poll_app_thread();
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process != NULL);
++	spdk_thread_poll(g_latest_thread, 0, 0);
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process->thread == g_latest_thread);
++
++	return g_latest_thread;
++}
++
++/* Evariops 0099: polls until neither thread has work left. */
++static void
++ut_poll_process(struct spdk_thread *process_thread)
++{
++	while (spdk_thread_poll(process_thread, 0, 0) > 0 ||
++	       spdk_thread_poll(g_app_thread, 0, 0) > 0) {
++	}
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_DISABLE);
++}
++
++/* Evariops 0099: a raid1 whose last member holding the data leaves stops serving, as upstream's
++ * does when it runs out of members, whatever write-only joiners wait: they take writes, but
++ * hold only those. Counted as members, they kept it ONLINE, acknowledging writes that no
++ * reader would ever get back. Its superblock keeps naming the member that left as the one
++ * with the data, so the next assembly starts from it and not from a joiner. */
++static void
++test_raid1_whose_last_member_with_the_data_leaves_stops_serving(void)
++{
++	struct raid_bdev *raid_bdev;
++	uint8_t joiners;
++	int status;
++
++	for (joiners = 1; joiners <= 2; joiners++) {
++		raid_bdev = ut_raid_with_joiners(joiners);
++		g_ut_sb_writes = 0;
++
++		status = 1;
++		CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name("Nvme0n1"), NULL,
++						     ut_add_cb, &status) == 0);
++		poll_app_thread();
++
++		CU_ASSERT(status == 0);
++		CU_ASSERT(raid_bdev->state == SPDK_BDEV_RAID_STATE_OFFLINE);
++		CU_ASSERT(spdk_bdev_get_by_name("raid1") == NULL);
++		CU_ASSERT(raid_bdev->sb->base_bdevs[0].state == RAID_SB_BASE_BDEV_CONFIGURED);
++		CU_ASSERT(g_ut_sb_writes == 0);
++
++		ut_view_teardown();
++	}
++}
++
++/* Evariops 0099: the rebuild of a joiner stops with the member it copies from, even while
++ * another joiner waits: the joiners outnumbered the minimum, so it ran on with nothing to
++ * read. The joiner is not promoted. */
++static void
++test_raid1_rebuild_stops_with_the_last_member_with_the_data(void)
++{
++	struct raid_base_bdev_info *target;
++	struct raid_bdev *raid_bdev;
++	struct spdk_thread *process_thread;
++	int status = 1;
++
++	raid_bdev = ut_raid_with_joiners(2);
++	target = &raid_bdev->base_bdev_info[1];
++	process_thread = ut_start_seeded_rebuild(target);
++
++	CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name("Nvme0n1"), NULL,
++					     ut_add_cb, &status) == 0);
++	ut_poll_process(process_thread);
++
++	CU_ASSERT(status == 0);
++	CU_ASSERT(raid_bdev->process == NULL);
++	CU_ASSERT(g_ut_blocks_copied < 128);
++	CU_ASSERT(!target->is_configured);
++	CU_ASSERT(raid_bdev->state == SPDK_BDEV_RAID_STATE_OFFLINE);
++	CU_ASSERT(raid_bdev->sb->base_bdevs[0].state == RAID_SB_BASE_BDEV_CONFIGURED);
++	CU_ASSERT(raid_bdev->sb->base_bdevs[1].state == RAID_SB_BASE_BDEV_MISSING);
++
++	ut_view_teardown();
++}
++
++/* Evariops 0099: nor does a rebuild start when that member is already on its way out. The
++ * departure of another joiner stops nothing: the rebuild completes and promotes its own. */
++static void
++test_raid1_rebuild_needs_a_member_with_the_data_and_no_other_joiner(void)
++{
++	struct raid_bdev_seed_range *seed;
++	struct raid_base_bdev_info *source, *target;
++	struct raid_bdev *raid_bdev;
++	struct spdk_thread *process_thread;
++
++	raid_bdev = ut_raid_with_joiners(2);
++	source = &raid_bdev->base_bdev_info[0];
++	target = &raid_bdev->base_bdev_info[1];
++	seed = calloc(1, sizeof(*seed));
++	SPDK_CU_ASSERT_FATAL(seed != NULL);
++	seed->num_blocks = raid_bdev->bdev.blockcnt;
++	source->remove_scheduled = true;
++	CU_ASSERT(raid_bdev_start_seeded_rebuild(target, seed, 1, NULL) == 0);
++	poll_app_thread();
++	source->remove_scheduled = false;
++	CU_ASSERT(raid_bdev->process == NULL);
++	CU_ASSERT(!target->is_configured);
++	ut_view_teardown();
++
++	raid_bdev = ut_raid_with_joiners(2);
++	target = &raid_bdev->base_bdev_info[1];
++	process_thread = ut_start_seeded_rebuild(target);
++	CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name("Nvme2n1"), NULL,
++					     NULL, NULL) == 0);
++	ut_poll_process(process_thread);
++	CU_ASSERT(raid_bdev->process == NULL);
++	CU_ASSERT(g_ut_blocks_copied == 128);
++	CU_ASSERT(target->is_configured && !target->read_excluded && !target->write_only_pending);
++	CU_ASSERT(raid_bdev->sb->base_bdevs[1].state == RAID_SB_BASE_BDEV_CONFIGURED);
++	CU_ASSERT(raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE);
++	ut_view_teardown();
++}
++
++/* Evariops 0099: asks through the RPC for the rebuild of Nvme1n1 from epoch E1 of cbt T; returns
++ * its error, 0 when it started. */
++static int
++ut_seed_from_epoch(void)
++{
++	struct rpc_bdev_raid_start_seeded_rebuild_from_epoch req = {
++		.name = strdup("raid1"),
++		.base_bdev = strdup("Nvme1n1"),
++		.cbt_bdev = strdup("T"),
++		.epoch_id = strdup("E1"),
++	};
++
++	g_json_decode_obj_create = 0;
++	g_json_decode_obj_err = 0;
++	g_rpc_req = &req;
++	g_rpc_req_size = sizeof(req);
++	g_rpc_err = 0;
++	g_rpc_err_code = 0;
++	rpc_bdev_raid_start_seeded_rebuild_from_epoch(NULL, NULL);
++	g_rpc_req = NULL;
++
++	return g_rpc_err_code;
++}
++
++/* Evariops 0099: a seeded rebuild copies what the epoch holds and promotes the member, so the
++ * epoch must hold everything the member missed: its own, on the cbt over this raid, frozen since
++ * it was attached. One frozen before, as a retry finds it that does not freeze again, lacks the
++ * writes in between: it started, and promoted a member without them. */
++static void
++test_raid_seeded_rebuild_refuses_an_epoch_that_is_not_the_members(void)
++{
++	const struct raid_bdev_seed_range seed[] = {
++		{ .offset_blocks = 10, .num_blocks = 4 },
++	};
++	const int refusals[] = { -EXDEV, -ENOENT };
++	char asked[160], member[SPDK_UUID_STRING_LEN];
++	struct raid_bdev *raid_bdev;
++	size_t i;
++
++	g_epoch_seed = seed;
++	g_epoch_seed_count = SPDK_COUNTOF(seed);
++	g_ut_freeze_seq = g_ut_epoch_frozen_seq = 5;
++	raid_bdev = ut_raid_with_joiners(1);
++
++	CU_ASSERT(ut_seed_from_epoch() == -EINVAL);
++	poll_app_thread();
++	CU_ASSERT(raid_bdev->process == NULL);
++	spdk_uuid_fmt_lower(member, sizeof(member), &raid_bdev->base_bdev_info[1].uuid);
++	snprintf(asked, sizeof(asked), "T/E1 over raid1 for %s", member);
++	CU_ASSERT(strcmp(g_epoch_covers_asked, asked) == 0);
++
++	g_ut_freeze_seq = g_ut_epoch_frozen_seq = 6;
++	for (i = 0; i < SPDK_COUNTOF(refusals); i++) {
++		g_epoch_covers_rc = refusals[i];
++		CU_ASSERT(ut_seed_from_epoch() == refusals[i]);
++		poll_app_thread();
++		CU_ASSERT(raid_bdev->process == NULL);
++	}
++	g_epoch_covers_rc = 0;
++
++	/* frozen again: the member is still there, and its rebuild copies the delta */
++	CU_ASSERT(raid_bdev->base_bdev_info[1].write_only_pending);
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_TYPE1);
++	CU_ASSERT(ut_seed_from_epoch() == 0);
++	poll_app_thread();
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process != NULL);
++	ut_poll_process(g_latest_thread);
++	CU_ASSERT(g_ut_blocks_copied == 4);
++	CU_ASSERT(!raid_bdev->base_bdev_info[1].read_excluded);
++
++	/* attached again: until that is done, no freeze is known to come after it, not even one
++	 * that came after the first attach */
++	CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name("Nvme1n1"), NULL, NULL,
++					     NULL) == 0);
++	poll_app_thread();
++	g_ut_freeze_seq = g_ut_epoch_frozen_seq = 8;
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme1n1", false, true, NULL, NULL) == 0);
++	while (!raid_bdev->base_bdev_info[1].write_only_pending) {
++		SPDK_CU_ASSERT_FATAL(spdk_thread_poll(g_app_thread, 1, 0) > 0);
++	}
++	CU_ASSERT(ut_seed_from_epoch() == -EINVAL);
++	poll_app_thread();
++	CU_ASSERT(raid_bdev->process == NULL);
++
++	g_ut_freeze_seq = 0;
++	g_ut_epoch_frozen_seq = 1;
++	ut_view_teardown();
++}
++
++/* Evariops 0099: a start claims the raid's process as it returns, not once every channel took
++ * part: a second start, or an add, sent right after it, was let in, and two processes ran on
++ * one raid. The process has its thread as soon as the raid names it: a removal or a delete that
++ * came before the thread's first turn sent it a message to no thread, and crashed. */
++static void
++test_raid_process_is_claimed_when_it_starts(void)
++{
++	struct raid_base_bdev_info *target;
++	struct raid_bdev_seed_range *seed;
++	struct raid_bdev *raid_bdev;
++	int status = 1;
++
++	g_epoch_seed_count = 0;
++	raid_bdev = ut_raid_with_joiners(1);
++	target = &raid_bdev->base_bdev_info[1];
++	seed = calloc(1, sizeof(*seed));
++	SPDK_CU_ASSERT_FATAL(seed != NULL);
++	seed->num_blocks = raid_bdev->bdev.blockcnt;
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_TYPE1);
++	CU_ASSERT(raid_bdev_start_seeded_rebuild(target, seed, 1, NULL) == 0);
++	CU_ASSERT(raid_bdev->process == NULL);
++
++	CU_ASSERT(ut_seed_from_epoch() == -EBUSY);
++	CU_ASSERT(raid_bdev_start_seeded_rebuild(target, NULL, 0, NULL) == -EBUSY);
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme2n1", false, true, NULL, NULL) == -EPERM);
++	poll_app_thread();
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process != NULL);
++
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process->thread == g_latest_thread);
++	CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name("Nvme1n1"), NULL,
++					     ut_add_cb, &status) == 0);
++	ut_poll_process(g_latest_thread);
++	CU_ASSERT(status == 0);
++	CU_ASSERT(raid_bdev->process == NULL);
++	CU_ASSERT(!target->is_configured);
++	CU_ASSERT(raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE);
++
++	/* the claim went with the process, and goes with a start that fails */
++	target = ut_attach_write_only(raid_bdev, "Nvme1n1");
++	target->remove_scheduled = true;
++	CU_ASSERT(raid_bdev_start_seeded_rebuild(target, NULL, 0, NULL) == 0);
++	poll_app_thread();
++	target->remove_scheduled = false;
++	CU_ASSERT(raid_bdev->process == NULL);
++	ut_poll_process(ut_start_seeded_rebuild(target));
++	CU_ASSERT(g_ut_blocks_copied >= 128);
++	CU_ASSERT(!target->read_excluded);
++
++	ut_view_teardown();
++}
++
++/* Evariops 0099: what a rebuild copied is in the target's volatile cache until it is flushed,
++ * and the superblock then says that the target holds the data. A power loss after that write
++ * took the copy, and left a member trusted with content that it lost. The target is flushed
++ * between the last copy and the promotion. */
++static void
++test_raid_rebuild_flushes_its_target_before_promoting_it(void)
++{
++	struct raid_base_bdev_info *target;
++	struct raid_bdev *raid_bdev;
++	struct spdk_thread *thread;
++	int status = 1;
++
++	raid_bdev = ut_raid_with_joiners(1);
++	target = &raid_bdev->base_bdev_info[1];
++	/* all of the member, which in a striped raid is less than the raid */
++	CU_ASSERT(target->data_size == 128);
++	target->data_size = 64;
++	memset(&g_ut_flush, 0, sizeof(g_ut_flush));
++	g_ut_flush.hold = true;
++	thread = ut_start_seeded_rebuild(target);
++	ut_poll_process(thread);
++	CU_ASSERT(g_ut_flush.count == 1);
++	CU_ASSERT(g_ut_flush.desc == target->desc);
++	CU_ASSERT(g_ut_flush.offset_blocks == target->data_offset);
++	CU_ASSERT(g_ut_flush.num_blocks == 64);
++	CU_ASSERT(g_ut_flush.blocks_copied == 128);
++	CU_ASSERT(target->read_excluded);
++	CU_ASSERT(raid_bdev->sb->base_bdevs[1].state != RAID_SB_BASE_BDEV_CONFIGURED);
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process != NULL);
++
++	spdk_thread_send_msg(thread, ut_flush_complete, NULL);
++	ut_poll_process(thread);
++	CU_ASSERT(raid_bdev->process == NULL);
++	CU_ASSERT(!target->read_excluded);
++	CU_ASSERT(raid_bdev->sb->base_bdevs[1].state == RAID_SB_BASE_BDEV_CONFIGURED);
++	CU_ASSERT(g_ut_flush.count == 1);
++	ut_view_teardown();
++
++	/* a flush that fails: the copy may not be there, and the member is not promoted */
++	raid_bdev = ut_raid_with_joiners(1);
++	target = &raid_bdev->base_bdev_info[1];
++	g_ut_flush.hold = false;
++	g_ut_flush.fail = true;
++	ut_poll_process(ut_start_seeded_rebuild(target));
++	CU_ASSERT(raid_bdev->process == NULL);
++	CU_ASSERT(!target->is_configured);
++	CU_ASSERT(raid_bdev->sb->base_bdevs[1].state != RAID_SB_BASE_BDEV_CONFIGURED);
++	CU_ASSERT(raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE);
++
++	/* so does one that cannot be sent */
++	target = ut_attach_write_only(raid_bdev, "Nvme1n1");
++	MOCK_SET(spdk_bdev_flush_blocks, -EIO);
++	ut_poll_process(ut_start_seeded_rebuild(target));
++	MOCK_CLEAR(spdk_bdev_flush_blocks);
++	CU_ASSERT(raid_bdev->process == NULL);
++	CU_ASSERT(!target->is_configured);
++
++	/* the target leaves during the flush: the process waits for it, and ends */
++	target = ut_attach_write_only(raid_bdev, "Nvme1n1");
++	g_ut_flush.hold = true;
++	thread = ut_start_seeded_rebuild(target);
++	ut_poll_process(thread);
++	CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name("Nvme1n1"), NULL,
++					     ut_add_cb, &status) == 0);
++	ut_poll_process(thread);
++	CU_ASSERT(status == 1);
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process != NULL);
++	spdk_thread_send_msg(thread, ut_flush_complete, NULL);
++	ut_poll_process(thread);
++	CU_ASSERT(status == 0);
++	CU_ASSERT(raid_bdev->process == NULL);
++	CU_ASSERT(!target->is_configured);
++
++	/* a target without a flush is promoted without one */
++	target = ut_attach_write_only(raid_bdev, "Nvme1n1");
++	g_ut_flush.count = 0;
++	MOCK_SET(spdk_bdev_io_type_supported, false);
++	ut_poll_process(ut_start_seeded_rebuild(target));
++	MOCK_SET(spdk_bdev_io_type_supported, true);
++	CU_ASSERT(g_ut_flush.count == 0);
++	CU_ASSERT(!target->read_excluded);
++
++	memset(&g_ut_flush, 0, sizeof(g_ut_flush));
++	ut_view_teardown();
++}
++
++/* Evariops 0099: bdev name comes back with the superblock that the raid has now. */
++static void
++ut_leg_returns(struct raid_bdev *raid_bdev, const char *name)
++{
++	struct ut_leg *leg = ut_leg(name);
++
++	if (leg->sb == NULL) {
++		leg->sb = ut_sb_alloc();
++	}
++	memcpy(leg->sb, raid_bdev->sb, raid_bdev->sb->length);
++}
++
++/* Evariops 0099: adds bdev name, which came back with its superblock, and polls until that is
++ * settled. Returns the blocks its rebuild copied, 0 without one. */
++static uint64_t
++ut_add_returning(struct raid_bdev *raid_bdev, const char *name, bool skip_rebuild, bool write_only)
++{
++	int status = 1;
++
++	ut_leg_returns(raid_bdev, name);
++	g_ut_blocks_copied = 0;
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, name, skip_rebuild, write_only, ut_add_cb,
++					  &status) == 0);
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_TYPE1);
++	poll_app_thread();
++	if (raid_bdev->process != NULL) {
++		ut_poll_process(g_latest_thread);
++	}
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_DISABLE);
++	CU_ASSERT(status == 0);
++
++	return g_ut_blocks_copied;
++}
++
++/* Evariops 0099: a member that returns with its superblock takes the slot it had, whichever slot
++ * the add reserved. What the add asked for stayed on that one: a write-only member was rebuilt
++ * whole and promoted, and a later one with no request of its own, back in the slot the request
++ * was left on, was promoted without a rebuild. */
++static void
++test_raid_add_flags_follow_the_member_to_its_slot(void)
++{
++	struct raid_base_bdev_info *base_info;
++	struct raid_bdev *raid_bdev;
++
++	raid_bdev = ut_raid_with_joiners(0);
++	base_info = &raid_bdev->base_bdev_info[2];
++	CU_ASSERT(ut_add_returning(raid_bdev, "Nvme2n1", false, true) == 0);
++	CU_ASSERT(base_info->is_configured);
++	CU_ASSERT(base_info->write_only_pending);
++	CU_ASSERT(base_info->read_excluded);
++	ut_view_teardown();
++
++	raid_bdev = ut_raid_with_joiners(0);
++	CU_ASSERT(ut_add_returning(raid_bdev, "Nvme2n1", true, false) == 0);
++	CU_ASSERT(raid_bdev->base_bdev_info[2].is_configured);
++	CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name("Nvme0n1"), NULL, NULL,
++					     NULL) == 0);
++	poll_app_thread();
++	CU_ASSERT(raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE);
++	CU_ASSERT(ut_add_returning(raid_bdev, "Nvme1n1", false, false) == 128);
++	CU_ASSERT(raid_bdev->base_bdev_info[1].is_configured);
++	ut_view_teardown();
++}
++
++/* Evariops 0099: a member returns with its superblock while a joiner waits in the slot it had,
++ * which the superblock gives the joiner only once it is rebuilt. It is refused, and the joiner
++ * keeps the slot: it lost its identity to the one that returned. */
++static void
++test_raid_member_returns_to_a_slot_that_is_taken(void)
++{
++	struct raid_base_bdev_info *joiner;
++	struct raid_bdev *raid_bdev;
++	struct spdk_uuid uuid;
++	int status = 1;
++
++	raid_bdev = ut_raid_with_joiners(0);
++	ut_leg_returns(raid_bdev, "Nvme1n1");
++	joiner = ut_attach_write_only(raid_bdev, "Nvme2n1");
++	CU_ASSERT(joiner == &raid_bdev->base_bdev_info[1]);
++	spdk_uuid_copy(&uuid, &joiner->uuid);
++
++	raid_bdev_add_base_bdev(raid_bdev, "Nvme1n1", false, true, ut_add_cb, &status);
++	poll_app_thread();
++	CU_ASSERT(status == -EBUSY);
++	CU_ASSERT(spdk_uuid_compare(&joiner->uuid, &uuid) == 0);
++	CU_ASSERT(joiner->write_only_pending);
++	CU_ASSERT(raid_bdev->base_bdev_info[2].name == NULL);
++	CU_ASSERT(raid_bdev->num_base_bdevs_operational == 2);
++
++	ut_view_teardown();
++}
++
++/* Evariops 0099: a member's add is under way when the rebuild of another one starts. A write-only
++ * one is wired into the channels the rebuild writes with too: it took no write in the part
++ * already rebuilt, which no epoch frozen after its attach holds. One that needs a rebuild of
++ * its own is refused, there is one at a time. */
++static void
++test_raid_member_added_as_the_rebuild_of_another_starts(void)
++{
++	struct raid_bdev_io_channel *raid_ch;
++	struct raid_base_bdev_info *target;
++	struct raid_bdev *raid_bdev;
++	struct spdk_io_channel *ch;
++	struct spdk_thread *thread;
++	int status = 1;
++
++	raid_bdev = ut_raid_with_joiners(1);
++	target = &raid_bdev->base_bdev_info[1];
++	ch = spdk_get_io_channel(raid_bdev);
++	SPDK_CU_ASSERT_FATAL(ch != NULL);
++	raid_ch = spdk_io_channel_get_ctx(ch);
++
++	/* the superblock of the new member is being read */
++	ut_leg("Nvme2n1");
++	g_ut_sb_reads_held = true;
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme2n1", false, false, ut_add_cb,
++					  &status) == 0);
++	thread = ut_start_seeded_rebuild(target);
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_DISABLE);
++	ut_sb_read_complete();
++	poll_app_thread();
++	CU_ASSERT(status == -EBUSY);
++	CU_ASSERT(raid_bdev->base_bdev_info[2].name == NULL);
++	CU_ASSERT(raid_bdev->num_base_bdevs_operational == 2);
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_TYPE1);
++	ut_poll_process(thread);
++	CU_ASSERT(!target->read_excluded);
++
++	CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name("Nvme1n1"), NULL, NULL,
++					     NULL) == 0);
++	poll_app_thread();
++	target = ut_attach_write_only(raid_bdev, "Nvme1n1");
++	status = 1;
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme2n1", false, true, ut_add_cb,
++					  &status) == 0);
++	thread = ut_start_seeded_rebuild(target);
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_DISABLE);
++	ut_sb_read_complete();
++	/* the rebuild goes on meanwhile */
++	while (status == 1 && raid_bdev->process != NULL) {
++		spdk_thread_poll(g_app_thread, 0, 0);
++		spdk_thread_poll(thread, 0, 0);
++	}
++	CU_ASSERT(status == 0);
++	CU_ASSERT(raid_bdev->base_bdev_info[2].write_only_pending);
++	CU_ASSERT(raid_ch->base_channel[2] != NULL);
++	SPDK_CU_ASSERT_FATAL(raid_ch->process.ch_processed != NULL);
++	CU_ASSERT(raid_ch->process.ch_processed->base_channel[2] == raid_ch->base_channel[2]);
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_TYPE1);
++	ut_poll_process(thread);
++	CU_ASSERT(!target->read_excluded);
++	CU_ASSERT(raid_bdev->base_bdev_info[2].read_excluded);
++	g_ut_sb_reads_held = false;
++
++	spdk_put_io_channel(ch);
++	ut_view_teardown();
++}
++
++/* Evariops 0099: the answer to a write-only attach may be lost, and the attach asked for again:
++ * the member is there, taking every write, so the answer is the same, also while it is being
++ * rebuilt. It keeps its place, and the freeze its rebuild may start from. Before it is there, or
++ * once it is promoted, it is not what the attach asks for. */
++static void
++test_raid_write_only_attach_is_idempotent(void)
++{
++	struct raid_base_bdev_info *base_info;
++	struct raid_bdev *raid_bdev;
++	struct spdk_thread *thread;
++	int status = 1;
++
++	g_ut_freeze_seq = 3;
++	raid_bdev = ut_raid_with_joiners(0);
++	base_info = &raid_bdev->base_bdev_info[1];
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme1n1", false, true, ut_add_cb,
++					  &status) == 0);
++	while (!base_info->write_only_pending) {
++		SPDK_CU_ASSERT_FATAL(spdk_thread_poll(g_app_thread, 1, 0) > 0);
++	}
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme1n1", false, true, NULL, NULL) != 0);
++	poll_app_thread();
++	CU_ASSERT(status == 0);
++	CU_ASSERT(base_info->attached_freeze_seq == 3);
++
++	g_ut_freeze_seq = 4;
++	status = 1;
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme1n1", false, true, ut_add_cb,
++					  &status) == 0);
++	poll_app_thread();
++	CU_ASSERT(status == 0);
++	CU_ASSERT(base_info->write_only_pending);
++	CU_ASSERT(base_info->attached_freeze_seq == 3);
++	CU_ASSERT(raid_bdev->num_base_bdevs_operational == 2);
++	CU_ASSERT(raid_bdev->base_bdev_info[2].name == NULL);
++
++	thread = ut_start_seeded_rebuild(base_info);
++	status = 1;
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme1n1", false, true, ut_add_cb,
++					  &status) == 0);
++	CU_ASSERT(status == 0);
++	ut_poll_process(thread);
++	CU_ASSERT(!base_info->write_only_pending);
++
++	CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme1n1", false, true, NULL, NULL) != 0);
++	CU_ASSERT(!base_info->read_excluded);
++
++	g_ut_freeze_seq = 0;
++	ut_view_teardown();
++}
++
++/* Evariops 0099: the bandwidth cap of a rebuild is on what it copies. A seeded one paid for whole
++ * windows: one dirty block in each took as long as a full rebuild. */
++static void
++test_raid_seeded_rebuild_pays_for_what_it_copies(void)
++{
++	/* 16 blocks a window */
++	const struct spdk_raid_bdev_opts opts = {
++		.process_window_size_kb = 16 * 4,
++		.process_max_bandwidth_mb_sec = 1,
++	};
++	const struct spdk_raid_bdev_opts no_cap = { .process_window_size_kb = 16 };
++	struct raid_bdev *raid_bdev = ut_raid_with_joiners(1);
++	struct raid_bdev_seed_range *seed = calloc(8, sizeof(*seed));
++	struct spdk_thread *thread;
++	uint32_t i, ms = 0;
++
++	SPDK_CU_ASSERT_FATAL(seed != NULL);
++	SPDK_CU_ASSERT_FATAL(raid_bdev->bdev.blocklen == 4096);
++	for (i = 0; i < 8; i++) {
++		seed[i].offset_blocks = i * 16;
++		seed[i].num_blocks = 1;
++	}
++	CU_ASSERT(raid_bdev_set_opts(&opts) == 0);
++	MOCK_SET(spdk_bdev_get_dif_type, SPDK_DIF_TYPE1);
++	CU_ASSERT(raid_bdev_start_seeded_rebuild(&raid_bdev->base_bdev_info[1], seed, 8,
++						 NULL) == 0);
++	poll_app_thread();
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process != NULL);
++	thread = g_latest_thread;
++
++	while (raid_bdev->process != NULL && ms < 2000) {
++		while (spdk_thread_poll(thread, 0, 0) > 0 ||
++		       spdk_thread_poll(g_app_thread, 0, 0) > 0) {
++		}
++		spdk_delay_us(1000);
++		ms++;
++	}
++	CU_ASSERT(raid_bdev->process == NULL);
++	CU_ASSERT(g_ut_blocks_copied == 8);
++	/* seven blocks of 4 KiB paid before the last window, at 1 MiB/s; 437 ms for the windows */
++	CU_ASSERT(ms >= 20);
++	CU_ASSERT(ms <= 40);
++
++	ut_poll_process(thread);
++	CU_ASSERT(raid_bdev_set_opts(&no_cap) == 0);
++	ut_view_teardown();
++}
++
++/* Evariops 0099: what keeps a raid from coming online after its module started. */
++enum ut_configure_failure {
++	UT_CONFIGURE_SB_WRITE,
++	UT_CONFIGURE_REGISTER,
++	UT_CONFIGURE_OPEN,
++	UT_CONFIGURE_NUM_FAILURES,
++};
++
++static void
++ut_configure_fails(enum ut_configure_failure failure, int status)
++{
++	g_ut_sb_write_status = failure == UT_CONFIGURE_SB_WRITE ? status : 0;
++	g_ut_bdev_register_status = failure == UT_CONFIGURE_REGISTER ? status : 0;
++	g_ut_raid_open_status = failure == UT_CONFIGURE_OPEN ? status : 0;
++	g_ut_hold_module_stop = status != 0;
++	g_ut_module_stopping = NULL;
++}
++
++/* The module of a raid that does not come online is stopping, and reads the raid as it ends */
++static bool
++ut_module_stop_pending(struct raid_bdev *raid_bdev)
++{
++	return raid_bdev != NULL && g_ut_module_stopping == raid_bdev &&
++	       raid_bdev_find_by_name("raid1") == raid_bdev;
++}
++
++static void
++ut_module_stop_completes(void)
++{
++	struct raid_bdev *raid_bdev = g_ut_module_stopping;
++
++	g_ut_hold_module_stop = false;
++	g_ut_module_stopping = NULL;
++	if (raid_bdev != NULL && raid_bdev_find_by_name("raid1") == raid_bdev) {
++		raid_bdev_module_stop_done(raid_bdev);
++	}
++	poll_app_thread();
++}
++
++static bool
++ut_leg_claimed(const char *name)
++{
++	return spdk_bdev_get_by_name(name)->internal.claim_type != SPDK_BDEV_CLAIM_NONE;
++}
++
++/* Evariops 0099: a create that fails once its module started frees the raid, which the module
++ * still reads as it stops. It answers, and lets its legs go, once that is done. */
++static void
++test_raid_create_that_fails_waits_for_its_module(void)
++{
++	const char *const both[] = { "Nvme0n1", "Nvme1n1" };
++	enum ut_configure_failure failure;
++
++	for (failure = 0; failure < UT_CONFIGURE_NUM_FAILURES; failure++) {
++		ut_view_setup();
++		g_ut_alloc_superblock = true;
++		create_base_bdevs(0);
++
++		ut_configure_fails(failure, -EIO);
++		CU_ASSERT(ut_view_create(5, "incarnation-1", both, 2, 0) == 0);
++		CU_ASSERT(ut_module_stop_pending(raid_bdev_find_by_name("raid1")));
++		CU_ASSERT(ut_leg_claimed("Nvme0n1") && ut_leg_claimed("Nvme1n1"));
++
++		ut_module_stop_completes();
++		CU_ASSERT(g_rpc_err == 1);
++		CU_ASSERT(g_rpc_err_code == -EIO);
++		CU_ASSERT(raid_bdev_find_by_name("raid1") == NULL);
++		CU_ASSERT(!ut_leg_claimed("Nvme0n1") && !ut_leg_claimed("Nvme1n1"));
++
++		/* nothing of it stands in the way of the next one */
++		ut_configure_fails(failure, 0);
++		CU_ASSERT(ut_view_create(5, "incarnation-1", both, 2, 0) == 0);
++		ut_view_raid_online(2);
++		ut_view_teardown();
++	}
++}
++
++/* Evariops 0099: nor does a delete asked for in between free the raid under its module. */
++static void
++test_raid_delete_waits_for_a_module_stopping(void)
++{
++	const char *const both[] = { "Nvme0n1", "Nvme1n1" };
++	struct rpc_bdev_raid_delete_ctx delete_req;
++	enum ut_configure_failure failure;
++
++	for (failure = 0; failure < UT_CONFIGURE_NUM_FAILURES; failure++) {
++		ut_view_setup();
++		g_ut_alloc_superblock = true;
++		create_base_bdevs(0);
++
++		ut_configure_fails(failure, -EIO);
++		CU_ASSERT(ut_view_create(5, "incarnation-1", both, 2, 0) == 0);
++		CU_ASSERT(ut_module_stop_pending(raid_bdev_find_by_name("raid1")));
++		if (raid_bdev_find_by_name("raid1") != NULL) {
++			create_raid_bdev_delete_req(&delete_req, "raid1", 0);
++			rpc_bdev_raid_delete(NULL, NULL);
++			poll_app_thread();
++		}
++		CU_ASSERT(ut_module_stop_pending(raid_bdev_find_by_name("raid1")));
++
++		ut_module_stop_completes();
++		CU_ASSERT(g_rpc_err_code == -EIO);
++		CU_ASSERT(raid_bdev_find_by_name("raid1") == NULL);
++		CU_ASSERT(!ut_leg_claimed("Nvme0n1") && !ut_leg_claimed("Nvme1n1"));
++		ut_configure_fails(failure, 0);
++		ut_view_teardown();
++	}
++}
++
++/* Evariops 0099: discovery, and an add that brings the last member, configure a raid too, and
++ * leave it waiting when that fails: their caller hears of it once its module has stopped, and
++ * may configure it again. */
++static void
++test_raid_add_that_configures_waits_for_the_module(void)
++{
++	struct raid_bdev_superblock *sb;
++	struct raid_bdev *raid_bdev;
++	uint32_t examines;
++	int i, status;
++	bool mismatch;
++
++	for (mismatch = false; ; mismatch = true) {
++		ut_view_setup();
++		g_ut_alloc_superblock = true;
++		create_base_bdevs(0);
++		sb = ut_sb(NULL, NULL, 0);
++		sb->version.minor = 1;
++		snprintf((char *)sb->name, sizeof(sb->name), "raid1");
++		/* a size the raid does not have is found out before its superblock is written */
++		sb->raid_size = mismatch ? BLOCK_CNT / 4 : BLOCK_CNT / 2;
++		ut_sb_slot(sb, "Nvme0n1", RAID_SB_BASE_BDEV_CONFIGURED, 1);
++		ut_sb_slot(sb, "Nvme1n1", RAID_SB_BASE_BDEV_CONFIGURED, 1);
++		for (i = 0; i < 2; i++) {
++			sb->base_bdevs[i].data_size = BLOCK_CNT / 2;
++		}
++		ut_leg("Nvme0n1")->sb = sb;
++		ut_leg("Nvme1n1")->sb = sb;
++
++		ut_configure_fails(UT_CONFIGURE_SB_WRITE, -EIO);
++		examines = g_ut_examines_done;
++		raid_bdev_examine(spdk_bdev_get_by_name("Nvme0n1"));
++		poll_app_thread();
++		raid_bdev = raid_bdev_find_by_name("raid1");
++		SPDK_CU_ASSERT_FATAL(raid_bdev != NULL);
++		CU_ASSERT(ut_module_stop_pending(raid_bdev));
++		CU_ASSERT(g_ut_examines_done == examines);
++		ut_module_stop_completes();
++		CU_ASSERT(g_ut_examines_done == examines + 1);
++		CU_ASSERT(raid_bdev_find_by_name("raid1") == raid_bdev);
++		CU_ASSERT(raid_bdev->state == SPDK_BDEV_RAID_STATE_CONFIGURING);
++
++		CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name("Nvme1n1"), NULL,
++						     ut_add_cb, &status) == 0);
++		ut_configure_fails(UT_CONFIGURE_SB_WRITE, -EIO);
++		status = 1;
++		CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme1n1", false, false, ut_add_cb,
++						  &status) == 0);
++		poll_app_thread();
++		CU_ASSERT(ut_module_stop_pending(raid_bdev));
++		CU_ASSERT(status == 1);
++		ut_module_stop_completes();
++		CU_ASSERT(status == (mismatch ? -EINVAL : -EIO));
++
++		ut_configure_fails(UT_CONFIGURE_SB_WRITE, 0);
++		if (mismatch) {
++			break;
++		}
++		CU_ASSERT(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name("Nvme1n1"), NULL,
++						     ut_add_cb, &status) == 0);
++		status = 1;
++		CU_ASSERT(raid_bdev_add_base_bdev(raid_bdev, "Nvme1n1", false, false, ut_add_cb,
++						  &status) == 0);
++		poll_app_thread();
++		CU_ASSERT(status == 0);
++		CU_ASSERT(raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE);
++		ut_view_teardown();
++	}
++	ut_view_teardown();
++}
++
+ static int
+ test_new_thread_fn(struct spdk_thread *thread)
+ {
+@@ -5411,6 +6404,20 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_write_two_members_missed_is_acknowledged);
+ 	CU_ADD_TEST(suite, test_raid_member_that_missed_a_write_is_not_promoted);
+ 	CU_ADD_TEST(suite, test_raid1_read_preference_names_one_configured_member);
++	CU_ADD_TEST(suite, test_raid1_whose_last_member_with_the_data_leaves_stops_serving);
++	CU_ADD_TEST(suite, test_raid1_rebuild_stops_with_the_last_member_with_the_data);
++	CU_ADD_TEST(suite, test_raid1_rebuild_needs_a_member_with_the_data_and_no_other_joiner);
++	CU_ADD_TEST(suite, test_raid_seeded_rebuild_refuses_an_epoch_that_is_not_the_members);
++	CU_ADD_TEST(suite, test_raid_process_is_claimed_when_it_starts);
++	CU_ADD_TEST(suite, test_raid_rebuild_flushes_its_target_before_promoting_it);
++	CU_ADD_TEST(suite, test_raid_add_flags_follow_the_member_to_its_slot);
++	CU_ADD_TEST(suite, test_raid_member_returns_to_a_slot_that_is_taken);
++	CU_ADD_TEST(suite, test_raid_member_added_as_the_rebuild_of_another_starts);
++	CU_ADD_TEST(suite, test_raid_write_only_attach_is_idempotent);
++	CU_ADD_TEST(suite, test_raid_seeded_rebuild_pays_for_what_it_copies);
++	CU_ADD_TEST(suite, test_raid_create_that_fails_waits_for_its_module);
++	CU_ADD_TEST(suite, test_raid_delete_waits_for_a_module_stopping);
++	CU_ADD_TEST(suite, test_raid_add_that_configures_waits_for_the_module);
+ 
+ 	spdk_thread_lib_init(test_new_thread_fn, 0);
+ 	g_app_thread = spdk_thread_create("app_thread", NULL);
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_envelopes.c/Makefile b/test/unit/lib/bdev/raid/bdev_raid_envelopes.c/Makefile
+new file mode 100644
+index 0000000..04bbd5c
+--- /dev/null
++++ b/test/unit/lib/bdev/raid/bdev_raid_envelopes.c/Makefile
+@@ -0,0 +1,10 @@
++#  SPDX-License-Identifier: BSD-3-Clause
++#  Copyright (C) 2026 Evariops.
++#  All rights reserved.
++#
++
++SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../../../..)
++
++TEST_FILE = bdev_raid_envelopes_ut.c
++
++include $(SPDK_ROOT_DIR)/mk/spdk.unittest.mk
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_envelopes.c/bdev_raid_envelopes_ut.c b/test/unit/lib/bdev/raid/bdev_raid_envelopes.c/bdev_raid_envelopes_ut.c
+new file mode 100644
+index 0000000..80266a8
+--- /dev/null
++++ b/test/unit/lib/bdev/raid/bdev_raid_envelopes.c/bdev_raid_envelopes_ut.c
+@@ -0,0 +1,66 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Evariops.
++ *   All rights reserved.
++ */
++
++#include "spdk/stdinc.h"
++#include "spdk_internal/cunit.h"
++#include "spdk/env.h"
++
++#include "common/lib/ut_multithread.c"
++
++#include "bdev/raid/bdev_raid_envelopes.c"
++
++struct raid_all_tailq g_raid_bdev_list = TAILQ_HEAD_INITIALIZER(g_raid_bdev_list);
++
++/* Evariops 0099: the bound counts the raids a rebuild runs in, and those one was started in that
++ * has yet to reach every channel: N starts sent together were all admitted. */
++static void
++test_admit_rebuild_counts_the_starting_ones(void)
++{
++	struct raid_envelopes envelopes = {};
++	struct raid_bdev raids[2] = {};
++
++	TAILQ_INSERT_TAIL(&g_raid_bdev_list, &raids[0], global_link);
++	TAILQ_INSERT_TAIL(&g_raid_bdev_list, &raids[1], global_link);
++
++	raids[0].process = (void *)1;
++	raids[1].process_starting = true;
++	CU_ASSERT(raid_envelopes_admit_rebuild());
++
++	envelopes.max_concurrent_rebuilds = 1;
++	raid_envelopes_set(&envelopes);
++	CU_ASSERT(!raid_envelopes_admit_rebuild());
++	raids[0].process = NULL;
++	CU_ASSERT(!raid_envelopes_admit_rebuild());
++	raids[1].process_starting = false;
++	CU_ASSERT(raid_envelopes_admit_rebuild());
++	raids[1].process = (void *)1;
++	CU_ASSERT(!raid_envelopes_admit_rebuild());
++
++	envelopes.max_concurrent_rebuilds = 2;
++	raid_envelopes_set(&envelopes);
++	CU_ASSERT(raid_envelopes_admit_rebuild());
++}
++
++int
++main(int argc, char **argv)
++{
++	CU_pSuite suite = NULL;
++	unsigned int num_failures;
++
++	CU_initialize_registry();
++
++	suite = CU_add_suite("raid_envelopes", NULL, NULL);
++	CU_ADD_TEST(suite, test_admit_rebuild_counts_the_starting_ones);
++
++	allocate_threads(1);
++	set_thread(0);
++
++	num_failures = spdk_ut_run_tests(argc, argv, NULL);
++	CU_cleanup_registry();
++
++	free_threads();
++
++	return num_failures;
++}
+diff --git a/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c b/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
+index 816c249..06876db 100644
+--- a/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
++++ b/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
+@@ -670,6 +670,58 @@ test_raid1_write_error(void)
+ 	run_for_each_raid1_config(_test_raid1_write_error);
+ }
+ 
++/* Evariops 0099: a write is acknowledged once a member that holds the raid's data took it. A
++ * write-only joiner and a rebuild's target take it too, but serve no read, and are not in the
++ * superblock: a write that only they took is lost with the member that failed it. */
++static void
++_test_raid1_write_taken_by_a_joiner_alone(struct raid_bdev *raid_bdev,
++		struct raid_bdev_io_channel *raid_ch)
++{
++	struct raid1_info *r1_info = raid_bdev->module_private;
++	struct raid_base_bdev_info *base_info;
++	struct raid_bdev_io *raid_io;
++	struct spdk_bdev_io bdev_io = {};
++	bool failed;
++	int pass, i;
++
++	/* a joiner, a target, then a joiner again beside a member that does take the write */
++	for (pass = 0; pass < 3; pass++) {
++		RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++			bool waiting = raid_bdev_base_bdev_slot(base_info) != 0;
++
++			base_info->is_failed = false;
++			base_info->read_excluded = waiting && pass != 1;
++			base_info->is_process_target = waiting && pass == 1;
++		}
++		g_num_ios = 0;
++		g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
++		raid_io = get_raid_io(r1_info, raid_ch, SPDK_BDEV_IO_TYPE_WRITE, 64);
++		raid1_submit_write_request(raid_io);
++		CU_ASSERT(g_num_ios == raid_bdev->num_base_bdevs);
++
++		for (i = 0; i < g_num_ios; i++) {
++			failed = i == 0 && pass < 2;
++			bdev_io.bdev = g_ios[i].desc->bdev;
++			g_ios[i].cb(&bdev_io, !failed, g_ios[i].cb_arg);
++			CU_ASSERT(raid_bdev->base_bdev_info[i].is_failed == failed);
++		}
++		CU_ASSERT(g_io_status == (pass < 2 ? SPDK_BDEV_IO_STATUS_FAILED :
++					  SPDK_BDEV_IO_STATUS_SUCCESS));
++	}
++
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		base_info->is_failed = false;
++		base_info->read_excluded = false;
++		base_info->is_process_target = false;
++	}
++}
++
++static void
++test_raid1_write_taken_by_a_joiner_alone(void)
++{
++	run_for_each_raid1_config(_test_raid1_write_taken_by_a_joiner_alone);
++}
++
+ static void
+ _test_raid1_write_capacity_exceeded(struct raid_bdev *raid_bdev,
+ 				    struct raid_bdev_io_channel *raid_ch)
+@@ -824,7 +876,8 @@ _test_raid1_read_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel
+ 	CU_ASSERT(g_last_io_cb == raid1_read_other_completion);
+ 	raid1_read_other_completion(&bdev_io, false, raid_io);
+ 	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+-	CU_ASSERT(base_info->is_failed == true);
++	/* Evariops 0099: lost there on every member, no reason to lose one of them elsewhere */
++	CU_ASSERT(base_info->is_failed == false);
+ 
+ 	/* read from base bdev #1 fails, read from #0 succeeds */
+ 	base_info->is_failed = false;
+@@ -881,7 +934,8 @@ _test_raid1_read_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel
+ 		CU_ASSERT(base_info->is_failed == false);
+ 	} else {
+ 		CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+-		CU_ASSERT(base_info->is_failed == true);
++		/* Evariops 0099: failing the only member there is would take the raid down */
++		CU_ASSERT(base_info->is_failed == false);
+ 	}
+ }
+ 
+@@ -987,6 +1041,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid1_process_window_in_parts);
+ 	CU_ADD_TEST(suite, test_raid1_process_zero_part_written_as_zeroes);
+ 	CU_ADD_TEST(suite, test_raid1_write_error);
++	CU_ADD_TEST(suite, test_raid1_write_taken_by_a_joiner_alone);
+ 	CU_ADD_TEST(suite, test_raid1_write_capacity_exceeded);
+ 	CU_ADD_TEST(suite, test_raid1_read_error);
+ 	CU_ADD_TEST(suite, test_raid1_read_rewrite_capacity_exceeded);
+diff --git a/test/unit/unittest.sh b/test/unit/unittest.sh
+index 7c597d4..8ad11a5 100755
+--- a/test/unit/unittest.sh
++++ b/test/unit/unittest.sh
+@@ -20,6 +20,7 @@ function unittest_bdev() {
+ 	$valgrind $testdir/lib/bdev/bdev.c/bdev_ut
+ 	$valgrind $testdir/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut
+ 	$valgrind $testdir/lib/bdev/raid/bdev_raid.c/bdev_raid_ut
++	$valgrind $testdir/lib/bdev/raid/bdev_raid_envelopes.c/bdev_raid_envelopes_ut
+ 	$valgrind $testdir/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut
+ 	$valgrind $testdir/lib/bdev/raid/concat.c/concat_ut
+ 	$valgrind $testdir/lib/bdev/raid/raid0.c/raid0_ut

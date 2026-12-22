@@ -1,0 +1,861 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 6b99c55..327147b 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -478,6 +478,7 @@ raid_bdev_deconfigure_base_bdev(struct raid_base_bdev_info *base_info)
+ 	assert(base_info->is_configured);
+ 	assert(raid_bdev->num_base_bdevs_discovered);
+ 	raid_bdev->num_base_bdevs_discovered--;
++	raid_bdev->membership_version++;
+ 	base_info->is_configured = false;
+ 	base_info->is_process_target = false;
+ 	raid_bdev_base_bdev_state_touch(base_info);
+@@ -4555,8 +4556,8 @@ raid_bdev_start_rebuild(struct raid_base_bdev_info *target)
+ 	snprintf(token, sizeof(token), "auto:%s:%s:%" PRIu64,
+ 		 target->raid_bdev->bdev.name, target->name != NULL ? target->name : "?",
+ 		 spdk_get_ticks());
+-	process->outcome = raid_rebuild_outcome_open(token, target->raid_bdev->bdev.name,
+-			   target->name);
++	raid_rebuild_outcome_open(token, target->raid_bdev->bdev.name, target->name,
++				  &process->outcome);
+ 
+ 	raid_bdev_process_start(process);
+ 
+@@ -4575,6 +4576,7 @@ raid_bdev_start_seeded_rebuild(struct raid_base_bdev_info *target,
+ {
+ 	struct raid_bdev_process *process;
+ 	char auto_token[RAID_REBUILD_TOKEN_MAX];
++	int rc;
+ 
+ 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
+ 
+@@ -4594,10 +4596,6 @@ raid_bdev_start_seeded_rebuild(struct raid_base_bdev_info *target,
+ 		return -ENOMEM;
+ 	}
+ 
+-	process->seeded = true;
+-	process->seed_ranges = ranges;
+-	process->num_seed_ranges = num_ranges;
+-
+ 	/* Evariops 0015: record the attempt under the control-plane token, which
+ 	 * is deterministic per attempt so retries re-open the same entry, or under
+ 	 * an auto one when driven by rescue tooling. */
+@@ -4607,8 +4605,16 @@ raid_bdev_start_seeded_rebuild(struct raid_base_bdev_info *target,
+ 			 spdk_get_ticks());
+ 		rebuild_token = auto_token;
+ 	}
+-	process->outcome = raid_rebuild_outcome_open(rebuild_token,
+-			   target->raid_bdev->bdev.name, target->name);
++	rc = raid_rebuild_outcome_open(rebuild_token, target->raid_bdev->bdev.name, target->name,
++				       &process->outcome);
++	if (rc == -EBUSY) {
++		raid_bdev_process_free(process);
++		return rc;
++	}
++
++	process->seeded = true;
++	process->seed_ranges = ranges;
++	process->num_seed_ranges = num_ranges;
+ 
+ 	raid_bdev_process_start(process);
+ 
+@@ -4883,6 +4889,7 @@ raid_bdev_configure_base_bdev_cont(struct raid_base_bdev_info *base_info)
+ 	base_info->is_configured = true;
+ 	raid_bdev_base_bdev_state_touch(base_info);
+ 
++	raid_bdev->membership_version++;
+ 	raid_bdev->num_base_bdevs_discovered++;
+ 	assert(raid_bdev->num_base_bdevs_discovered <= raid_bdev->num_base_bdevs);
+ 	assert(raid_bdev->num_base_bdevs_operational <= raid_bdev->num_base_bdevs);
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 246221b..2b25064 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -312,6 +312,10 @@ struct raid_bdev {
+ 	void				*sb_io_md_buf;
+ 	uint32_t			sb_io_md_buf_size;
+ 
++	/* Evariops 0096: advanced as a member joins or leaves, so that a verify pass
++	 * tells the legs it began with from others in the same slots. */
++	uint32_t			membership_version;
++
+ 	/* Raid bdev background process, e.g. rebuild */
+ 	struct raid_bdev_process	*process;
+ 
+@@ -333,6 +337,11 @@ struct raid_bdev {
+ 	bool				verify_active;
+ 	char				verify_token[RAID_VERIFY_TOKEN_MAX];
+ 	int64_t				verify_since;		/* unix seconds, 0 = none */
++	/* Evariops 0096: up to where a scan from the raid's start, over as many calls as
++	 * it took, found its legs alike, and which legs these were. */
++	uint64_t			verify_clean_lba;
++	uint32_t			verify_clean_version;
++	uint32_t			verify_clean_legs;
+ 
+ 	/* Callback and context for raid_bdev configuration */
+ 	raid_bdev_action_cb		configure_cb;
+diff --git a/module/bdev/raid/bdev_raid_outcomes.c b/module/bdev/raid/bdev_raid_outcomes.c
+index c16138c..3512019 100644
+--- a/module/bdev/raid/bdev_raid_outcomes.c
++++ b/module/bdev/raid/bdev_raid_outcomes.c
+@@ -76,11 +76,13 @@ raid_rebuild_outcome_find(const char *token)
+ 	return NULL;
+ }
+ 
+-struct raid_rebuild_outcome *
+-raid_rebuild_outcome_open(const char *token, const char *raid_name, const char *base_bdev_name)
++int
++raid_rebuild_outcome_open(const char *token, const char *raid_name, const char *base_bdev_name,
++			  struct raid_rebuild_outcome **_outcome)
+ {
+ 	struct raid_rebuild_outcome *outcome;
+ 
++	*_outcome = NULL;
+ 	assert(token != NULL);
+ 	assert(strnlen(token, RAID_REBUILD_TOKEN_MAX) < RAID_REBUILD_TOKEN_MAX);
+ 
+@@ -97,10 +99,15 @@ raid_rebuild_outcome_open(const char *token, const char *raid_name, const char *
+ 			spdk_spin_unlock(&g_raid_rebuild_outcomes_lock);
+ 			SPDK_ERRLOG("Failed to allocate rebuild outcome for token '%s' — "
+ 				    "the attempt will be unobservable in the registry\n", token);
+-			return NULL;
++			return -ENOMEM;
+ 		}
+ 		snprintf(outcome->token, sizeof(outcome->token), "%s", token);
+ 		TAILQ_INSERT_TAIL(&g_raid_rebuild_outcomes, outcome, link);
++	} else if (outcome->state == RAID_REBUILD_OUTCOME_RUNNING ||
++		   outcome->state == RAID_REBUILD_OUTCOME_VERIFYING) {
++		spdk_spin_unlock(&g_raid_rebuild_outcomes_lock);
++		SPDK_ERRLOG("Token '%s' names an attempt under way\n", token);
++		return -EBUSY;
+ 	} else {
+ 		free(outcome->raid_name);
+ 		free(outcome->base_bdev_name);
+@@ -116,7 +123,8 @@ raid_rebuild_outcome_open(const char *token, const char *raid_name, const char *
+ 
+ 	spdk_spin_unlock(&g_raid_rebuild_outcomes_lock);
+ 
+-	return outcome;
++	*_outcome = outcome;
++	return 0;
+ }
+ 
+ void
+diff --git a/module/bdev/raid/bdev_raid_outcomes.h b/module/bdev/raid/bdev_raid_outcomes.h
+index ef563c4..33006a0 100644
+--- a/module/bdev/raid/bdev_raid_outcomes.h
++++ b/module/bdev/raid/bdev_raid_outcomes.h
+@@ -35,11 +35,13 @@ enum raid_rebuild_outcome_state {
+ 
+ struct raid_rebuild_outcome;
+ 
+-/* Open, or reset if the token already exists, the entry for a rebuild attempt.
+- * Returns NULL on allocation failure; every other function here is NULL-safe,
+- * so a rebuild without an entry is unobservable rather than fatal. */
+-struct raid_rebuild_outcome *raid_rebuild_outcome_open(const char *token,
+-		const char *raid_name, const char *base_bdev_name);
++/* Open, or reset if the token names an attempt that ended, the entry for a rebuild
++ * attempt. Evariops 0096: -EBUSY, and the entry left alone, while the attempt it names
++ * is under way: two attempts would share the entry, and the end of one free it under
++ * the other. -ENOMEM leaves *outcome NULL, which every other function here takes: a
++ * rebuild without an entry is unobservable rather than fatal. */
++int raid_rebuild_outcome_open(const char *token, const char *raid_name, const char *base_bdev_name,
++			      struct raid_rebuild_outcome **outcome);
+ 
+ void raid_rebuild_outcome_add_bytes(struct raid_rebuild_outcome *outcome, uint64_t bytes);
+ 
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index 88eb9a0..41d4db2 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -42,6 +42,10 @@ struct raid_verify_ctx {
+ 	struct spdk_bdev_desc		*desc;		/* on the raid bdev (lock owner) */
+ 	struct spdk_io_channel		*ch;		/* raid channel for the LBA lock */
+ 	struct raid_base_bdev_info	*arbiter;
++	/* Evariops 0096: the legs compared from end to end, as they stood when the
++	 * pass began. */
++	uint32_t			membership_version;
++	uint32_t			num_legs;
+ 	struct raid_verify_range	*ranges;
+ 	uint32_t			num_ranges;
+ 	uint32_t			cur;
+@@ -80,6 +84,7 @@ struct raid_verify_ctx {
+ 	uint64_t			max_blocks;
+ 	uint64_t			next_lba;	/* resume point; meaningless when complete */
+ 	bool				complete;	/* every requested range was walked */
++	bool				scan;		/* of the raid, not of ranges named */
+ 	uint64_t			verified_blocks;
+ 	uint64_t			divergent_blocks;
+ 	struct raid_verify_range	divergent[RAID_VERIFY_MAX_REPORTED];
+@@ -89,13 +94,46 @@ struct raid_verify_ctx {
+ 
+ static void raid_verify_next(struct raid_verify_ctx *c);
+ 
++/* Evariops 0096: whether a pass that found no divergence covers what it is about: the
++ * ranges the caller named, or else the whole raid. The last call of a scan cut into
++ * calls does when the calls before it covered the rest and found the same legs alike:
++ * its own complete says only that it reached the end. */
++static bool
++raid_verify_covers(struct raid_verify_ctx *c)
++{
++	struct raid_bdev *raid_bdev = c->raid_bdev;
++
++	if (!c->scan) {
++		return c->complete;
++	}
++
++	if (raid_bdev->verify_clean_version != c->membership_version ||
++	    raid_bdev->verify_clean_legs != c->num_legs ||
++	    raid_bdev->verify_clean_lba < c->ranges[0].start_lba) {
++		return false;
++	}
++
++	raid_bdev->verify_clean_lba = spdk_max(raid_bdev->verify_clean_lba,
++					       c->complete ? raid_bdev->bdev.blockcnt : c->next_lba);
++
++	return c->complete;
++}
++
+ static void
+ raid_verify_complete(struct raid_verify_ctx *c, int rc)
+ {
+ 	struct spdk_json_write_ctx *w;
++	bool verified = false;
+ 	uint32_t i;
+ 
+ 	spdk_poller_unregister(&c->pace_poller);
++	if (rc == 0) {
++		if (c->divergent_blocks > 0) {
++			c->raid_bdev->verify_clean_lba = 0;
++		} else {
++			verified = raid_verify_covers(c);
++		}
++	}
+ 	/* Evariops 0034: release the single-flight claim HERE — the one terminal every
+ 	 * path funnels through, success or failure. Releasing it anywhere else leaks
+ 	 * the raid into a permanent -EBUSY. */
+@@ -115,7 +153,6 @@ raid_verify_complete(struct raid_verify_ctx *c, int rc)
+ 
+ 	if (c->outcome != NULL) {
+ 		enum raid_rebuild_outcome_state terminal;
+-		bool verified = false;
+ 
+ 		if (rc != 0) {
+ 			terminal = RAID_REBUILD_OUTCOME_FAILED;
+@@ -123,7 +160,6 @@ raid_verify_complete(struct raid_verify_ctx *c, int rc)
+ 			terminal = RAID_REBUILD_OUTCOME_DIVERGENT;
+ 		} else {
+ 			terminal = RAID_REBUILD_OUTCOME_SUCCEEDED;
+-			verified = true;
+ 		}
+ 		raid_rebuild_outcome_finish(c->outcome, terminal, verified);
+ 	}
+@@ -190,6 +226,55 @@ raid_verify_finish(struct raid_verify_ctx *c, int rc)
+ 	raid_verify_complete(c, rc);
+ }
+ 
++static uint32_t
++raid_verify_count_legs(struct raid_bdev *raid_bdev, struct raid_base_bdev_info **first)
++{
++	struct raid_base_bdev_info *base_info;
++	uint32_t num_legs = 0;
++
++	*first = NULL;
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		if (base_info->is_configured && !base_info->read_excluded &&
++		    base_info->desc != NULL) {
++			if (*first == NULL) {
++				*first = base_info;
++			}
++			num_legs++;
++		}
++	}
++
++	return num_legs;
++}
++
++/* Whether the pass may go on: checked as it takes its next chunk, before each read
++ * and before it concludes, since the raid is free to change between two chunks. */
++static int
++raid_verify_check(struct raid_verify_ctx *c)
++{
++	struct raid_bdev *raid_bdev = c->raid_bdev;
++	struct raid_base_bdev_info *arbiter;
++
++	if (c->removed) {
++		return -ENODEV;
++	}
++	/* A background process appeared (rebuild) — its writes would show up
++	 * as phantom divergences. Abort cleanly; the caller re-drives. */
++	if (raid_bdev->process != NULL) {
++		return -EBUSY;
++	}
++	/* Evariops 0096: a leg left, joined or was replaced. The chunks before and after
++	 * would not be about the same legs, and with one leg left nothing is compared
++	 * at all. */
++	if (raid_bdev->membership_version != c->membership_version ||
++	    raid_verify_count_legs(raid_bdev, &arbiter) != c->num_legs || arbiter != c->arbiter) {
++		SPDK_ERRLOG("raid verify: the legs of '%s' changed after %" PRIu64
++			    " blocks — start over\n", raid_bdev->bdev.name, c->verified_blocks);
++		return -EAGAIN;
++	}
++
++	return 0;
++}
++
+ static struct raid_base_bdev_info *
+ raid_verify_next_leg(struct raid_verify_ctx *c)
+ {
+@@ -289,14 +374,9 @@ raid_verify_compare_leg(struct raid_verify_ctx *c)
+ 	struct raid_base_bdev_info *leg;
+ 	int rc;
+ 
+-	if (c->removed) {
+-		raid_verify_finish(c, -ENODEV);
+-		return;
+-	}
+-	/* A background process appeared (rebuild) — its writes would show up
+-	 * as phantom divergences. Abort cleanly; the caller re-drives. */
+-	if (c->raid_bdev->process != NULL) {
+-		raid_verify_finish(c, -EBUSY);
++	rc = raid_verify_check(c);
++	if (rc != 0) {
++		raid_verify_finish(c, rc);
+ 		return;
+ 	}
+ 
+@@ -401,15 +481,10 @@ raid_verify_syndrome_next_member(struct raid_verify_ctx *c)
+ 	uint64_t member_lba;
+ 	int rc;
+ 
+-	if (c->removed) {
+-		raid_verify_finish(c, -ENODEV);
+-		return;
+-	}
+-	/* Same guard as the mirror walk: a background process (rebuild)
+-	 * rewrites strips under us — phantom divergences. Abort cleanly;
+-	 * the caller re-drives. */
+-	if (raid_bdev->process != NULL) {
+-		raid_verify_finish(c, -EBUSY);
++	/* Same guard as the mirror walk */
++	rc = raid_verify_check(c);
++	if (rc != 0) {
++		raid_verify_finish(c, rc);
+ 		return;
+ 	}
+ 
+@@ -523,8 +598,9 @@ raid_verify_next(struct raid_verify_ctx *c)
+ 	uint64_t remaining, pace_bytes;
+ 	int rc;
+ 
+-	if (c->removed) {
+-		raid_verify_finish(c, -ENODEV);
++	rc = raid_verify_check(c);
++	if (rc != 0) {
++		raid_verify_finish(c, rc);
+ 		return;
+ 	}
+ 
+@@ -659,10 +735,10 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 	struct rpc_bdev_raid_verify_ranges req = {};
+ 	struct raid_verify_ctx *c = NULL;
+ 	struct raid_bdev *raid_bdev;
+-	struct raid_base_bdev_info *base_info, *arbiter = NULL;
+-	uint32_t configured = 0, verify_mb_sec, i;
++	struct raid_base_bdev_info *arbiter;
++	uint32_t configured, verify_mb_sec, i;
+ 	uint64_t buf_len, strip_blocks = 0, stripe_blocks = 0;
+-	bool syndrome;
++	bool syndrome, scan = false;
+ 	char detail[192];
+ 	char auto_token[RAID_REBUILD_TOKEN_MAX];
+ 	const char *token;
+@@ -726,15 +802,7 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 		goto cleanup;
+ 	}
+ 
+-	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+-		if (base_info->is_configured && !base_info->read_excluded &&
+-		    base_info->desc != NULL) {
+-			if (arbiter == NULL) {
+-				arbiter = base_info;
+-			}
+-			configured++;
+-		}
+-	}
++	configured = raid_verify_count_legs(raid_bdev, &arbiter);
+ 	if (syndrome) {
+ 		/* With any member unreadable there is no redundancy left to
+ 		 * check against — repair first, verify after. */
+@@ -785,6 +853,7 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 		req.ranges[0].start_lba = req.start_lba;
+ 		req.ranges[0].num_blocks = raid_bdev->bdev.blockcnt - req.start_lba;
+ 		req.num_ranges = 1;
++		scan = true;
+ 	} else if (req.start_lba != 0) {
+ 		spdk_jsonrpc_send_error_response(request, -EINVAL,
+ 						 "start_lba applies to the whole-raid scan only — "
+@@ -869,7 +938,17 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 	} else {
+ 		token = req.token;
+ 	}
+-	c->outcome = raid_rebuild_outcome_open(token, req.name, "(verify_ranges)");
++	rc = raid_rebuild_outcome_open(token, req.name, "(verify_ranges)", &c->outcome);
++	if (rc == -EBUSY) {
++		spdk_put_io_channel(c->ch);
++		spdk_bdev_close(c->desc);
++		spdk_dma_free(c->buf_arb);
++		spdk_dma_free(c->buf_leg);
++		free(c);
++		spdk_jsonrpc_send_error_response_fmt(request, rc, "token '%s' names an attempt under way",
++						     token);
++		goto cleanup;
++	}
+ 	raid_rebuild_outcome_set_verifying(c->outcome);
+ 
+ 	/* Audit trail: this is a long-lived reader holding LBA locks. */
+@@ -880,6 +959,14 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 	c->request = request;
+ 	c->raid_bdev = raid_bdev;
+ 	c->arbiter = arbiter;
++	c->membership_version = raid_bdev->membership_version;
++	c->num_legs = configured;
++	c->scan = scan;
++	if (scan && req.start_lba == 0) {
++		raid_bdev->verify_clean_lba = 0;
++		raid_bdev->verify_clean_version = c->membership_version;
++		raid_bdev->verify_clean_legs = c->num_legs;
++	}
+ 	c->syndrome = syndrome;
+ 	c->strip_blocks = strip_blocks;
+ 	c->stripe_blocks = stripe_blocks;
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 7b3952d..e724bc2 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -12,6 +12,8 @@
+ #include "thread/thread_internal.h"
+ #include "bdev/raid/bdev_raid.c"
+ #include "bdev/raid/bdev_raid_rpc.c"
++#include "bdev/raid/bdev_raid_outcomes.c"
++#include "bdev/raid/bdev_raid_verify_ranges.c"
+ #include "common/lib/test_env.c"
+ #include "common/lib/json/common_stubs.h"
+ 
+@@ -280,6 +282,9 @@ raid_bdev_free_superblock(struct raid_bdev *raid_bdev)
+ /* Evariops 0095: a base bdev never completes a read, unless the test has them read
+  * zeroes: the verify pass of a raid1 rebuild compares two members. */
+ static bool g_ut_base_reads_zeroes;
++/* Evariops 0096: the base bdev whose blocks read otherwise, from this one on. */
++static const struct spdk_bdev *g_ut_base_diverges;
++static uint64_t g_ut_base_diverges_from;
+ 
+ int
+ spdk_bdev_readv_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+@@ -294,6 +299,10 @@ spdk_bdev_readv_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel *
+ 		for (i = 0; i < iovcnt; i++) {
+ 			memset(iov[i].iov_base, 0, iov[i].iov_len);
+ 		}
++		if (g_ut_base_diverges == (void *)desc &&
++		    offset_blocks + num_blocks > g_ut_base_diverges_from) {
++			memset(iov[0].iov_base, 0xab, 1);
++		}
+ 		cb(NULL, true, cb_arg);
+ 	}
+ 
+@@ -317,22 +326,36 @@ DEFINE_STUB_V(spdk_bdev_io_complete_nvme_status, (struct spdk_bdev_io *bdev_io,
+  * audit is stubbed rather than linked. */
+ DEFINE_STUB_V(spdk_jsonrpc_request_audit, (struct spdk_jsonrpc_request *request,
+ 	      const char *method, const char *detail));
+-/* Evariops 0015: a rebuild records its outcome in a registry. None is opened here,
+- * which the raid allows: a rebuild without an entry is only unobservable. */
+-DEFINE_STUB(raid_rebuild_outcome_open, struct raid_rebuild_outcome *, (const char *token,
+-		const char *raid_name, const char *base_bdev_name), NULL);
+-DEFINE_STUB_V(raid_rebuild_outcome_add_bytes, (struct raid_rebuild_outcome *outcome,
+-	      uint64_t bytes));
+-DEFINE_STUB_V(raid_rebuild_outcome_finish, (struct raid_rebuild_outcome *outcome,
+-	      enum raid_rebuild_outcome_state terminal, bool verified));
+-DEFINE_STUB_V(raid_rebuild_outcomes_write_json, (struct spdk_json_write_ctx *w,
+-	      const char *token_filter));
+ /* Evariops 0017: a member is reported with its CBT epoch. The CBT module is not part
+  * of this suite: no member has one (-ENODEV). */
+ DEFINE_STUB(vbdev_cbt_query_latest_epoch, int, (const char *bdev_name,
+ 		struct vbdev_cbt_epoch_facts *out), -ENODEV);
+-/* Evariops 0018: a rebuild's outcome turns to verifying before its verify pass. */
+-DEFINE_STUB_V(raid_rebuild_outcome_set_verifying, (struct raid_rebuild_outcome *outcome));
++/* Evariops 0096: a verify pass locks each chunk it compares. What a test has happen
++ * once so many chunks are unlocked happens between two of them. */
++static uint32_t g_ut_chunks_unlocked;
++static uint32_t g_ut_gap_after_chunk;
++static void (*g_ut_gap_fn)(void);
++
++int
++spdk_bdev_lock_lba_range(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, uint64_t offset,
++			 uint64_t length, spdk_bdev_lba_range_cb cb_fn, void *cb_arg)
++{
++	cb_fn(NULL, cb_arg, 0);
++
++	return 0;
++}
++
++int
++spdk_bdev_unlock_lba_range(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, uint64_t offset,
++			   uint64_t length, spdk_bdev_lba_range_cb cb_fn, void *cb_arg)
++{
++	if (++g_ut_chunks_unlocked == g_ut_gap_after_chunk) {
++		g_ut_gap_fn();
++	}
++	cb_fn(NULL, cb_arg, 0);
++
++	return 0;
++}
+ /* Evariops 0019, 0052: a raid1 ejection opens a CBT epoch for the member that
+  * leaves. The CBT module is not part of this suite: this fake records what the
+  * raid asks it for. */
+@@ -815,7 +838,7 @@ spdk_json_write_named_string(struct spdk_json_write_ctx *w, const char *name, co
+ 			SPDK_CU_ASSERT_FATAL(g_get_raids_output[g_get_raids_count] != NULL);
+ 			g_get_raids_count++;
+ 		}
+-	} else {
++	} else if (g_rpc_req != NULL) {
+ 		struct rpc_bdev_raid_create_ctx *req = g_rpc_req;
+ 		if (strcmp(name, "raid_level") == 0) {
+ 			CU_ASSERT(strcmp(val, raid_bdev_level_to_str((enum spdk_bdev_raid_level)req->raid_level)) == 0);
+@@ -2726,6 +2749,7 @@ ut_view_teardown(void)
+ 	g_ut_sb_write_status = 0;
+ 	g_ut_sb_writes_land = false;
+ 	g_ut_base_reads_zeroes = false;
++	g_ut_base_diverges = NULL;
+ 	g_max_base_drives = g_ut_saved_max_base_drives;
+ }
+ 
+@@ -4104,6 +4128,319 @@ test_raid_view_create_refuses_a_leg_with_a_damaged_superblock(void)
+ 	ut_view_teardown();
+ }
+ 
++/* Evariops 0096: a verify pass over a raid1 of its first num_legs base bdevs, eight
++ * chunks long, during which gap_fn runs between two chunks. Returns the outcome its
++ * token is left with, and the error the RPC answered in *rc. */
++#define UT_VERIFY_CHUNKS	8
++
++static struct raid_rebuild_outcome *
++ut_verify_ranges(uint64_t start_lba, uint64_t max_blocks, int *rc)
++{
++	struct rpc_bdev_raid_verify_ranges req = {
++		.name = strdup("raid1"),
++		.token = strdup("verify-ut"),
++		.start_lba = start_lba,
++		.max_blocks = max_blocks,
++	};
++	struct raid_rebuild_outcome *outcome;
++
++	SPDK_CU_ASSERT_FATAL(req.name != NULL && req.token != NULL);
++	g_rpc_req = &req;
++	g_rpc_req_size = sizeof(req);
++	g_json_decode_obj_create = 0;
++	g_json_decode_obj_err = 0;
++	g_rpc_err = 0;
++	g_rpc_err_code = 0;
++	g_test_multi_raids = 1;
++	g_ut_chunks_unlocked = 0;
++	rpc_bdev_raid_verify_ranges(NULL, NULL);
++	poll_app_thread();
++	g_test_multi_raids = 0;
++	g_rpc_req = NULL;
++	*rc = g_rpc_err ? g_rpc_err_code : 0;
++
++	outcome = raid_rebuild_outcome_find("verify-ut");
++	SPDK_CU_ASSERT_FATAL(outcome != NULL);
++	CU_ASSERT(!raid_bdev_find_by_name("raid1")->verify_active);
++
++	return outcome;
++}
++
++static struct raid_bdev *
++ut_verify_setup(uint8_t num_legs)
++{
++	const char *const legs[] = { "Nvme0n1", "Nvme1n1", "Nvme2n1" };
++	struct raid_bdev *raid_bdev;
++
++	ut_view_setup();
++	g_ut_alloc_superblock = true;
++	create_base_bdevs(0);
++	CU_ASSERT(ut_view_create(1, "incarnation-1", legs, num_legs, 3) == 0);
++	raid_bdev = ut_view_raid_online(num_legs);
++	raid_bdev->bdev.blockcnt = UT_VERIFY_CHUNKS * RAID_VERIFY_CHUNK_BLOCKS;
++	g_ut_base_reads_zeroes = true;
++
++	return raid_bdev;
++}
++
++static void
++ut_verify_teardown(void)
++{
++	g_ut_gap_after_chunk = 0;
++	ut_view_teardown();
++}
++
++static void
++ut_leg_leaves(const char *name)
++{
++	int status = 1;
++
++	SPDK_CU_ASSERT_FATAL(raid_bdev_remove_base_bdev(spdk_bdev_get_by_name(name), NULL,
++			     ut_add_cb, &status) == 0);
++	poll_app_thread();
++	CU_ASSERT(status == 0);
++}
++
++static void
++ut_leg_joins(const char *name)
++{
++	int status = 1;
++
++	SPDK_CU_ASSERT_FATAL(raid_bdev_add_base_bdev(raid_bdev_find_by_name("raid1"), name, true, false,
++			     ut_add_cb, &status) == 0);
++	poll_app_thread();
++	CU_ASSERT(status == 0);
++}
++
++static void
++ut_gap_arbiter_leaves(void)
++{
++	ut_leg_leaves("Nvme0n1");
++}
++
++static void
++ut_gap_leg_leaves(void)
++{
++	ut_leg_leaves("Nvme1n1");
++}
++
++static void
++ut_gap_leg_joins(void)
++{
++	ut_leg_joins("Nvme2n1");
++}
++
++static void
++ut_gap_leg_leaves_and_returns(void)
++{
++	ut_leg_leaves("Nvme1n1");
++	ut_leg_joins("Nvme1n1");
++}
++
++/* Evariops 0096: a verify pass says that the legs it named at its start hold the
++ * same content from end to end. A leg that leaves, joins or is replaced between two
++ * chunks, the arbiter first, ends the pass with an error and a failed outcome:
++ * a chunk compared with nothing is not verified, and neither is the leg the
++ * chunks before never saw. */
++static void
++test_raid_verify_ranges_ends_when_its_legs_change(void)
++{
++	static const struct {
++		void	(*gap_fn)(void);
++		uint8_t	num_legs;
++		/* when it takes place */
++		uint32_t after_chunk;
++	} cases[] = {
++		{ ut_gap_leg_leaves, 2, 1 },
++		{ ut_gap_leg_leaves, 3, 1 },
++		{ ut_gap_arbiter_leaves, 2, 1 },
++		{ ut_gap_arbiter_leaves, 3, 1 },
++		{ ut_gap_leg_joins, 2, 1 },
++		{ ut_gap_leg_leaves_and_returns, 2, 1 },
++		/* the pass has yet to conclude */
++		{ ut_gap_leg_leaves, 2, UT_VERIFY_CHUNKS },
++	};
++	struct raid_rebuild_outcome *outcome;
++	size_t i;
++	int rc;
++
++	for (i = 0; i < SPDK_COUNTOF(cases); i++) {
++		ut_verify_setup(cases[i].num_legs);
++		/* past the first chunk, the leg that leaves diverges */
++		g_ut_base_diverges = spdk_bdev_get_by_name("Nvme1n1");
++		g_ut_base_diverges_from = UT_VERIFY_CHUNKS * RAID_VERIFY_CHUNK_BLOCKS;
++		if (cases[i].after_chunk == 1) {
++			g_ut_base_diverges_from = RAID_VERIFY_CHUNK_BLOCKS;
++		}
++		g_ut_gap_fn = cases[i].gap_fn;
++		g_ut_gap_after_chunk = cases[i].after_chunk;
++
++		outcome = ut_verify_ranges(0, 0, &rc);
++		CU_ASSERT(rc == -EAGAIN);
++		CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_FAILED);
++		CU_ASSERT(!raid_rebuild_outcome_is_succeeded_verified("verify-ut"));
++		CU_ASSERT(g_ut_chunks_unlocked - cases[i].after_chunk <= 1);
++		ut_verify_teardown();
++	}
++
++	/* the legs stay: the pass goes to its end and tells what it saw */
++	ut_verify_setup(3);
++	outcome = ut_verify_ranges(0, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(g_ut_chunks_unlocked == UT_VERIFY_CHUNKS);
++	CU_ASSERT(raid_rebuild_outcome_is_succeeded_verified("verify-ut"));
++
++	g_ut_base_diverges = spdk_bdev_get_by_name("Nvme2n1");
++	g_ut_base_diverges_from = 0;
++	outcome = ut_verify_ranges(0, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_DIVERGENT);
++	CU_ASSERT(!raid_rebuild_outcome_is_succeeded_verified("verify-ut"));
++	ut_verify_teardown();
++}
++
++/* Evariops 0096: only a pass that went over all it is about is verified. A scan of the
++ * raid cut into calls is, at its last call, once the calls before covered the rest from
++ * the start and found the same legs alike there. */
++static void
++test_raid_verify_ranges_partial_pass_is_not_verified(void)
++{
++	const uint64_t chunk = RAID_VERIFY_CHUNK_BLOCKS;
++	struct raid_rebuild_outcome *outcome;
++	struct raid_bdev *raid_bdev;
++	uint64_t lba;
++	int rc;
++
++	raid_bdev = ut_verify_setup(2);
++
++	/* a tail no call led to */
++	outcome = ut_verify_ranges(6 * chunk, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(g_ut_chunks_unlocked == 2);
++	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_SUCCEEDED);
++	CU_ASSERT(!outcome->verified);
++
++	/* a scan in four calls, one of them made twice */
++	for (lba = 0; lba < raid_bdev->bdev.blockcnt; lba += 2 * chunk) {
++		outcome = ut_verify_ranges(lba, 2 * chunk, &rc);
++		CU_ASSERT(rc == 0);
++		CU_ASSERT(g_ut_chunks_unlocked == 2);
++		CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_SUCCEEDED);
++		CU_ASSERT(outcome->verified == (lba == 6 * chunk));
++		if (lba == 2 * chunk) {
++			outcome = ut_verify_ranges(lba, 2 * chunk, &rc);
++			CU_ASSERT(rc == 0);
++			CU_ASSERT(!outcome->verified);
++		}
++	}
++
++	/* calls that leave a gap */
++	ut_verify_ranges(0, 2 * chunk, &rc);
++	outcome = ut_verify_ranges(3 * chunk, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(!outcome->verified);
++
++	/* an earlier call found the legs apart */
++	g_ut_base_diverges = spdk_bdev_get_by_name("Nvme1n1");
++	g_ut_base_diverges_from = 0;
++	outcome = ut_verify_ranges(0, 2 * chunk, &rc);
++	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_DIVERGENT);
++	g_ut_base_diverges = NULL;
++	outcome = ut_verify_ranges(2 * chunk, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_SUCCEEDED);
++	CU_ASSERT(!outcome->verified);
++
++	/* an earlier call was about another leg */
++	ut_verify_ranges(0, 2 * chunk, &rc);
++	ut_gap_leg_leaves_and_returns();
++	outcome = ut_verify_ranges(2 * chunk, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(!outcome->verified);
++
++	outcome = ut_verify_ranges(0, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(outcome->verified);
++	ut_verify_teardown();
++}
++
++/* Evariops 0096: starts the seeded rebuild, with nothing to copy, of a member attached
++ * write-only. Returns the error the RPC answered. */
++static int
++ut_seeded_rebuild(const char *base_bdev, const char *token)
++{
++	struct rpc_bdev_raid_start_seeded_rebuild req = {
++		.name = strdup("raid1"),
++		.base_bdev = strdup(base_bdev),
++		.rebuild_token = strdup(token),
++	};
++
++	SPDK_CU_ASSERT_FATAL(req.name != NULL && req.base_bdev != NULL && req.rebuild_token != NULL);
++	g_rpc_req = &req;
++	g_rpc_req_size = sizeof(req);
++	g_json_decode_obj_create = 0;
++	g_json_decode_obj_err = 0;
++	g_rpc_err = 0;
++	rpc_bdev_raid_start_seeded_rebuild(NULL, NULL);
++	g_rpc_req = NULL;
++
++	return g_rpc_err ? g_rpc_err_code : 0;
++}
++
++static void
++ut_leg_joins_write_only(const char *name)
++{
++	int status = 1;
++
++	SPDK_CU_ASSERT_FATAL(raid_bdev_add_base_bdev(raid_bdev_find_by_name("raid1"), name, false, true,
++			     ut_add_cb, &status) == 0);
++	poll_app_thread();
++	CU_ASSERT(status == 0);
++}
++
++static int g_ut_token_reused_rc;
++
++static void
++ut_gap_token_reused(void)
++{
++	g_ut_token_reused_rc = ut_seeded_rebuild("Nvme2n1", "verify-ut");
++	g_rpc_err = 0;
++}
++
++/* Evariops 0096: a token names one attempt at a time. Started under the token of an
++ * attempt under way, another one is refused and leaves the outcome alone: they would
++ * share its entry, and the first to end would seal it, then purge it, under the other. */
++static void
++test_raid_outcome_token_of_an_attempt_under_way_is_refused(void)
++{
++	struct raid_rebuild_outcome *outcome;
++	struct raid_bdev *raid_bdev;
++	int rc;
++
++	raid_bdev = ut_verify_setup(2);
++	ut_leg_joins_write_only("Nvme2n1");
++
++	g_ut_token_reused_rc = 1;
++	g_ut_gap_fn = ut_gap_token_reused;
++	g_ut_gap_after_chunk = 1;
++	outcome = ut_verify_ranges(0, 0, &rc);
++	CU_ASSERT(g_ut_token_reused_rc == -EBUSY);
++	CU_ASSERT(raid_bdev->process == NULL);
++	CU_ASSERT(raid_bdev->base_bdev_info[2].write_only_pending);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_SUCCEEDED);
++	CU_ASSERT(outcome->verified);
++
++	/* once the attempt is over, a retry takes the token again */
++	CU_ASSERT(ut_seeded_rebuild("Nvme2n1", "verify-ut") == 0);
++	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_RUNNING);
++	CU_ASSERT(!outcome->verified);
++	poll_app_thread();
++	ut_run_process(raid_bdev);
++	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_SUCCEEDED);
++	ut_verify_teardown();
++}
++
+ /* Evariops 0079: the read preference names one configured member of a raid1, and
+  * leaves with it. The suite's own module stands in for raid1. */
+ static void
+@@ -4249,6 +4586,9 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_view_create_never_takes_its_members_back_in_time);
+ 	CU_ADD_TEST(suite, test_raid_view_member_joining_takes_the_epoch_of_its_peers);
+ 	CU_ADD_TEST(suite, test_raid_view_create_refuses_a_leg_with_a_damaged_superblock);
++	CU_ADD_TEST(suite, test_raid_verify_ranges_ends_when_its_legs_change);
++	CU_ADD_TEST(suite, test_raid_verify_ranges_partial_pass_is_not_verified);
++	CU_ADD_TEST(suite, test_raid_outcome_token_of_an_attempt_under_way_is_refused);
+ 	CU_ADD_TEST(suite, test_raid1_read_preference_names_one_configured_member);
+ 
+ 	spdk_thread_lib_init(test_new_thread_fn, 0);
