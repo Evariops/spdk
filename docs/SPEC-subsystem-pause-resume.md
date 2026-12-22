@@ -72,8 +72,8 @@ Two RPCs, both `SPDK_RPC_RUNTIME`, both responding **only after the state-change
 | Param | Type | Required | Semantics |
 |:------|:-----|:--------:|:----------|
 | `nqn` | string | ✅ | subsystem NQN, resolved via `spdk_nvmf_tgt_find_subsystem` (`nvmf.h:686`) |
-| `nsid` | uint32 | ◻ (default = first namespace) | namespace to drain. **`0` is rewritten to the subsystem's first namespace id**, never passed through: `spdk_nvmf_subsystem_pause(ss, 0, …)` freezes only admin queues and does **not** queue/drain namespace I/O (`nvmf.h:642-660`) — that is not a barrier. Our replicas expose exactly one namespace, so the default is correct; the param exists for explicitness. If the subsystem has **no** namespace (resolution still yields `0`), the pause is refused with `-EINVAL` rather than acking a barrier that drains nothing. |
-| `ttl_ms` | uint32 | ◻ (default 30000, max 60000) | server-side auto-resume deadline; `0`→default, `>max`→clamped. Refreshed on every re-pause. **Keep below the host I/O timeout** (`nvme_core.io_timeout`, Linux default 30 s): a pause that outlasts it makes the host abort/reset despite the target queuing without error (R2, §8). |
+| `nsid` | uint32 | ◻ (default = first namespace) | namespace to drain. **`0` is rewritten to the subsystem's first namespace id**, never passed through: `spdk_nvmf_subsystem_pause(ss, 0, …)` freezes only admin queues and does **not** queue/drain namespace I/O (`nvmf.h:642-660`) — that is not a barrier. Our replicas expose exactly one namespace, so the default is correct; the param exists for explicitness. If the subsystem has **no** namespace (resolution still yields `0`), the pause is refused with `-EINVAL` rather than acking a barrier that drains nothing. An nsid the subsystem does not have is refused the same way (0089). |
+| `ttl_ms` | uint32 | ◻ (default 30000, max 60000) | deadline of the drain (0089), then, restarted at the ack, server-side auto-resume deadline; `0`→default, `>max`→clamped. Refreshed on every re-pause. **Keep below the host I/O timeout** (`nvme_core.io_timeout`, Linux default 30 s): a pause that outlasts it makes the host abort/reset despite the target queuing without error (R2, §8). |
 | `tgt_name` | string | ◻ (default: the single default target) | multi-target deployments only |
 
 **Response** — sent from the pause-done callback ⇒ in-flight I/O has completed, new I/O is now queued target-side, host sees **zero** errors:
@@ -86,8 +86,9 @@ Two RPCs, both `SPDK_RPC_RUNTIME`, both responding **only after the state-change
 **Semantics & invariants**
 
 - **Drain-certified:** success ⇒ the namespace is quiesced (callback `ctrlr.c:5306-5325`). A caller that snapshots after a `200 OK` is guaranteed no in-flight writes mid-capture.
-- **Idempotent:** re-`pause` of an already-standing-paused subsystem **succeeds** and **refreshes the TTL** (does not re-issue the state change). Makes controller retries safe (PR-7). A re-`pause` that races an in-flight resume is refused with `-EAGAIN` ("resume in progress"; see §2.3) instead of acking a barrier the subsystem is already leaving.
-- **Self-healing:** if no `resume` arrives within `ttl_ms`, the server auto-resumes and logs a `WARN`. A leaked pause can never strand a replica.
+- **Idempotent:** re-`pause` of an already-standing-paused subsystem for the same namespace **succeeds** (another namespace: `-EBUSY`, 0089) and **refreshes the TTL** (does not re-issue the state change). Makes controller retries safe (PR-7). A re-`pause` that races an in-flight resume is refused with `-EAGAIN` ("resume in progress"; see §2.3) instead of acking a barrier the subsystem is already leaving.
+- **Self-healing:** if no `resume` arrives within `ttl_ms`, the server auto-resumes and logs a `WARN`. A leaked pause can never strand a replica. A drain that lasts longer than `ttl_ms` is given up too: the pause answers `-ETIMEDOUT` (0089).
+- **It holds:** an operation of the target that pauses and resumes the subsystem for itself (listing controllers, a namespace resize or hot-remove) does not end it (0089).
 - **Barrier token:** the response carries an opaque `token` identifying *this* standing pause. Pass it back to `resume` to learn whether the freeze stayed intact (§2.2). A fresh token is minted on every new pause (so a TTL auto-resume + re-pause changes it) and the token namespace changes across a process restart, so a stale token can never falsely validate a broken barrier (R1/R3, §8).
 
 ### 2.2 `nvmf_subsystem_resume`
@@ -102,7 +103,8 @@ Two RPCs, both `SPDK_RPC_RUNTIME`, both responding **only after the state-change
 | Param | Type | Required | Semantics |
 |:------|:-----|:--------:|:----------|
 | `nqn` | string | ✅ | subsystem NQN |
-| `token` | string | ◻ | the `pause` token; when present, `resume` reports `barrier_intact` and only resumes the matching standing pause |
+| `token` | string | ◻ | the `pause` token; when present, `resume` reports `barrier_intact` and only resumes the matching standing pause; malformed or empty → `-EINVAL` (0089) |
+| `force` | bool | ◻ | resume whatever stands or drains; the token is ignored |
 | `tgt_name` | string | ◻ | as above |
 
 **Response** — sent from the resume-done callback:
@@ -115,7 +117,7 @@ Two RPCs, both `SPDK_RPC_RUNTIME`, both responding **only after the state-change
 
 - **Idempotent no-op:** `resume` of a subsystem with **no standing pause** (already resumed, or TTL auto-resumed) returns `{ "resumed": false }` success — never an error. Critical: after a controller restart it may `resume` defensively without knowing the prior state.
 - **Cancels the TTL:** explicit resume wins over the timer; the registry entry is freed only in the resume-done callback (so a failed resume keeps the entry retryable).
-- **Barrier integrity (`barrier_intact`):** when a `token` is supplied, it is `true` iff the namespace stayed continuously frozen under *that* pause until this resume; `false` if the TTL auto-resumed early, the target restarted (RAM-only registry, §3.3), or a different pause is now live. This lets the controller **invalidate a snapshot whose barrier broke** instead of silently accepting a non-atomic group snapshot (R1/R3, §8). A token mismatch resumes nothing (the live barrier is left untouched). Without a token, `barrier_intact` mirrors `resumed` and carries no continuity guarantee.
+- **Barrier integrity (`barrier_intact`):** when a `token` is supplied, it is `true` iff the namespace stayed continuously frozen under *that* pause until this resume; `false` if the TTL auto-resumed early, the target restarted (RAM-only registry, §3.3), the subsystem was stopped, or a different pause is now live. This lets the controller **invalidate a snapshot whose barrier broke** instead of silently accepting a non-atomic group snapshot (R1/R3, §8). A token mismatch resumes nothing (the live barrier is left untouched). Without a token, `barrier_intact` mirrors `resumed` and carries no continuity guarantee.
 
 ### 2.3 Errors
 
@@ -128,7 +130,13 @@ Two RPCs, both `SPDK_RPC_RUNTIME`, both responding **only after the state-change
 | wrong-state transition (subsystem not Active) — surfaced via the completion-callback `status`, **not** the dispatch return | `-1` (`-EPERM` text) from the callback path; a **debug** build asserts (`subsystem.c:516,551,582`) |
 | re-pause while a resume is in flight | `-EAGAIN` ("resume in progress") |
 | subsystem has no namespace (nsid resolves to `0`) | `-EINVAL` ("no namespace to drain") |
-| OOM arming the TTL after a successful pause | subsystem is **resumed back** (best-effort) before returning `-ENOMEM` — never leave a pause we cannot auto-heal |
+| out of memory | `-32603`, before anything is paused |
+| drain longer than `ttl_ms` | `-ETIMEDOUT` |
+| forced resume during the drain | the pause answers `-ECANCELED` |
+| pause, or un-forced and token-less resume, while a pause drains | `-EAGAIN` |
+| forced resume while another change still holds the subsystem | `-EAGAIN` |
+| re-pause for another nsid | `-EBUSY` |
+| malformed token | `-EINVAL` |
 
 ---
 
@@ -136,19 +144,22 @@ Two RPCs, both `SPDK_RPC_RUNTIME`, both responding **only after the state-change
 
 ### 3.1 Placement & integration
 
-A **new source file** `lib/nvmf/nvmf_pause_rpc.c`, added by the patch, plus a one-line hunk in `lib/nvmf/Makefile` appending `nvmf_pause_rpc.c` to the `C_SRCS` list (the multi-line assignment at lines 12–14, after `mdns_server.c`). Rationale identical to SPEC-60A §3.1: a new file's only conflict surface across upstream releases is the Makefile line; appending to `nvmf_rpc.c` (which churns every release) would create recurring conflicts. The file uses **only public headers** (`spdk/nvmf.h`, `spdk/rpc.h`, `spdk/thread.h`) — no nvmf internals — so it links cleanly; `SPDK_RPC_REGISTER` is constructor-based and works from any linked object.
+A **new source file** `lib/nvmf/nvmf_pause_rpc.c`, added by the patch, plus a one-line hunk in `lib/nvmf/Makefile` appending `nvmf_pause_rpc.c` to the `C_SRCS` list (the multi-line assignment at lines 12–14, after `mdns_server.c`). Rationale identical to SPEC-60A §3.1: a new file's only conflict surface across upstream releases is the Makefile line; appending to `nvmf_rpc.c` (which churns every release) would create recurring conflicts. The file uses `nvmf_internal.h` for the standing hold (`nvmf_subsystem_hold`, `_release`, `_hold_cancel`, 0089); `SPDK_RPC_REGISTER` is constructor-based and works from any linked object.
 
 ### 3.2 Implementation overview
 
-The implementation lives in **`lib/nvmf/nvmf_pause_rpc.c`**, delivered by `patches/0003-nvmf-add-subsystem-pause-resume-rpc.patch` (§3.4) — that file is the source of truth; this section records the design it must satisfy. It uses **only public headers** (`spdk/nvmf.h`, `spdk/rpc.h`, `spdk/thread.h`, `spdk/env.h`) — no nvmf internals — so it links cleanly, and `SPDK_RPC_REGISTER` is constructor-based (works from any linked object).
+The implementation lives in **`lib/nvmf/nvmf_pause_rpc.c`**, delivered by `patches/0003-nvmf-add-subsystem-pause-resume-rpc.patch` (§3.4) — that file is the source of truth; this section records the design it must satisfy. It uses `nvmf_internal.h` for the standing hold, and `SPDK_RPC_REGISTER` is constructor-based (works from any linked object).
 
-**Standing-pause registry.** A process-RAM `TAILQ`, one entry per paused subsystem, each holding: the subsystem handle, cached NQN and drained `nsid`, the last requested `ttl_ms`, a barrier `epoch`, a `state` (`PSTATE_PAUSED` or `PSTATE_RESUMING`), and a one-shot TTL poller. It is lock-free: every access is on the app thread, whatever the CPU mask, and asserts it (0078, R4 §8).
+**Standing-pause registry.** A process-RAM `TAILQ`, one entry per paused subsystem, each holding: the subsystem handle, cached NQN and drained `nsid`, the last requested `ttl_ms`, a barrier `epoch`, a `state` (`PSTATE_PAUSING`, `PSTATE_PAUSED` or `PSTATE_RESUMING`), and a one-shot TTL poller. It is lock-free: every access is on the app thread, whatever the CPU mask, and asserts it (0078, R4 §8).
 
-**State machine.** Every transition resolves through the public `spdk_nvmf_subsystem_pause/resume` C API and **replies only from the completion callback** — a `200 OK` certifies the drain / the resume; replying earlier would re-introduce the in-flight-I/O race that makes `blob_freeze_io` insufficient (§1).
+**State machine.** Every transition resolves through the subsystem's hold and release (`subsystem.c`: the hold is part of the subsystem's state, cleared by the one function that writes it) and **replies only from the completion callback** — a `200 OK` certifies the drain / the resume; replying earlier would re-introduce the in-flight-I/O race that makes `blob_freeze_io` insufficient (§1).
 
 | Trigger | Behaviour |
 |:--|:--|
-| `pause`, no entry | dispatch pause → callback inserts the entry (`PSTATE_PAUSED`, fresh `epoch`), arms the TTL, replies `paused:true` + `token` |
+| `pause`, no entry | insert the entry (`PSTATE_PAUSING`), arm the TTL, dispatch the hold → callback sets `PSTATE_PAUSED`, fresh `epoch`, re-arms the TTL, replies `paused:true` + `token` |
+| `pause`, or un-forced `resume` without a token, entry `PSTATE_PAUSING` | `-EAGAIN` |
+| TTL expiry or forced `resume`, entry `PSTATE_PAUSING` | the hold is given up; the pause answers `-ETIMEDOUT` or `-ECANCELED` |
+| subsystem stopped | the entry is dropped |
 | `pause`, entry `PSTATE_PAUSED` | idempotent: refresh the TTL and re-ack (no re-drain) |
 | `pause`, entry `PSTATE_RESUMING` | `-EAGAIN` — the subsystem is leaving Paused; do not ack a false barrier |
 | `resume`, entry `PSTATE_PAUSED` (token match / no token) | entry → `PSTATE_RESUMING`, **stays in the registry**, dispatch resume; callback frees it on success, or reverts to `PSTATE_PAUSED` + re-arms the TTL on failure |
@@ -163,12 +174,11 @@ The implementation lives in **`lib/nvmf/nvmf_pause_rpc.c`**, delivered by `patch
 - **One-shot poller idiom.** SPDK has no one-shot timer; `SPDK_POLLER_REGISTER(fn, p, ttl_us)` fires every `ttl_us` — the handler unregisters itself on first fire. Period is **microseconds** (`ttl_ms * 1000`).
 - **Thread confinement removes data races, not sequencing races.** The lock-free `g_paused` is safe because every access is on the app thread, whatever the CPU mask (0078). The RPC handlers run there, and the TTL poller is registered there. nvmf calls a pause's or a resume's completion on the subsystem's thread, the one that created it, the RPC's. Each access asserts it. But completions are async, so an in-flight resume can overlap a later pause/resume RPC. The `PSTATE_RESUMING` state handles that on one thread: the entry stays in the registry while a resume is outstanding, a concurrent resume becomes a `{resumed:false}` no-op (never a second dispatch → no double-free), and a concurrent re-pause is refused with `-EAGAIN`. The entry is freed only on resume *success*; on *failure* it reverts to `PSTATE_PAUSED` and re-arms its TTL.
 - **A wrong-state pause/resume fails via the callback, not the return value.** `spdk_nvmf_subsystem_pause/resume` return `< 0` only for `-EINVAL` (no SPDK thread) or `-ENOMEM`; concurrent state changes are *queued*, not rejected, so there is **no** `-EBUSY`/`-EAGAIN` from dispatch. An impossible transition (e.g. pausing an Inactive subsystem) is reported as `status = -1` in the completion callback — and **asserts/aborts in a debug build** (`subsystem.c:516,551,582`). Our callers only ever pause an Active replica, so this is a defensive path; `pause_done`/`resume_done` already surface a non-zero `status` as the error.
-- The OOM-after-pause undo (`spdk_nvmf_subsystem_resume(ss, NULL, NULL)`) is best-effort; verify a NULL `cb_fn` is accepted in this checkout (it is for the internal callers) — otherwise pass a trivial no-op callback.
 
 ### 3.3 Threading & safety
 
 - `spdk_nvmf_subsystem_pause/resume` are safe to *initiate* from the RPC thread — every existing nvmf RPC does exactly this (`nvmf_rpc.c:943,…`); SPDK messages the subsystem's own thread internally and calls back on completion. No manual thread hopping needed for the state change.
-- The **TTL poller** runs on the thread that registered it (the app/RPC thread). Its only action is to call `spdk_nvmf_subsystem_resume`, again safe to initiate from there.
+- The **TTL poller** runs on the thread that registered it (the app/RPC thread). It releases the hold, or gives up one that still drains, again safe to initiate from there.
 - **Crash safety:** the registry is process-RAM. An SPDK restart loses it and every subsystem reloads **Active** — no subsystem is ever stuck Paused after a target crash (§1 non-goal). The controller's restore/poll logic must therefore treat "subsystem unexpectedly Active" as a benign auto-clear, not an error (it re-issues the barrier if it still needs one). Mirrors the RAM-only reasoning of spdk-csi SPEC-66 H17 (`check_shallow_copy`).
 
 ### 3.4 Patch & build integration
@@ -234,12 +244,12 @@ Severity = Likelihood × Impact, scored against the two things that matter: the 
 | # | Risk | L | I | Status / mitigation |
 |:--|:--|:-:|:-:|:--|
 | **R1** | TTL auto-resume mid-fan-out silently breaks atomicity — a replica un-freezes while the controller still snapshots others, and its `resume` looks identical to a clean one. | M | High | **Mitigated.** `pause` mints a `token`; `resume` returns `barrier_intact` (§2). A TTL break changes the token → `barrier_intact:false` → controller discards the snapshot. Also size `ttl_ms` > worst-case fan-out. |
-| **R2** | `ttl_ms` outlasting the host I/O timeout → host aborts/resets despite the target queuing without error; the "zero host errors" property is conditional. | M-H | High | **Mitigated.** `PAUSE_TTL_MAX_MS` 600 s → 60 s; §2.1 requires the pause stay below `nvme_core.io_timeout` (Linux default 30 s); long-pause test added (§4). |
+| **R2** | `ttl_ms` outlasting the host I/O timeout → host aborts/resets despite the target queuing without error; the "zero host errors" property is conditional. | M-H | High | **Mitigated.** `PAUSE_TTL_MAX_MS` 600 s → 60 s; §2.1 requires the pause stay below `nvme_core.io_timeout` (Linux default 30 s); long-pause test added (§4). Keep Alive is served during a pause, so the keep-alive timeout does not bound it (0089). |
 | **R3** | Target crash mid-barrier → replica reloads Active; a snapshot taken in that window is non-atomic but the controller may not notice. | L-M | High | **Mitigated.** Same `token`: the per-process nonce changes across restart, so a pre-crash token yields `barrier_intact:false`. Controller must verify the token (DoD §7). |
 | **R4** | Data races on the lock-free registry once the CPU mask widens → memory corruption. | L | High | **Closed (0078).** The registry is confined to the app thread whatever the mask: the RPC handlers, the TTL poller and the pause/resume completions all run there, and each access asserts it. Played on `-m 0x3` by `multireactor-functional.sh`. |
 | **R5** | `git apply` Makefile hunk is fuzz-free; two carried patches each have one → a version-bump can break the build. | M@bump | M (CI-caught) | **Accepted.** CI applies patches on `${SPDK_VERSION}` each PR (§4); the new `.c` file has no conflict surface. |
 | **R6** | Mixed-image group during rollout → heterogeneous barrier (some replicas drained, some ANA best-effort). | M | M-H | **Accepted.** Controller responsibility (weakest-link: degrade the whole group if any member lacks the capability). |
-| **R7** | RPC is a strong availability lever (freeze a replica up to 60 s) if the RPC socket is ever exposed. | L | M-H | **Accepted.** Inherits SPDK's trusted-socket model; the TTL bounds the worst case (auto-heal). |
+| **R7** | RPC is a strong availability lever (freeze a replica up to 120 s: drain deadline, then TTL) if the RPC socket is ever exposed. | L | M-H | **Accepted.** Inherits SPDK's trusted-socket model; the TTL bounds the worst case (auto-heal). |
 | **R8** | Debug build `assert/abort` if a subsystem is paused while not Active. | L | High (debug only) | **Mitigated by discipline + docs.** Callers only pause Active replicas; SPDK serializes concurrent state changes; release builds return `status=-1` (§2.3, §3.2). |
 | **R9** | `resumed:false` during `PSTATE_RESUMING`, then that resume fails → controller belief ≠ reality until the TTL. | L | L | **Accepted.** Self-heals via TTL; with a token the controller sees `barrier_intact:false` and retries. |
 | **R10** | New `-EAGAIN` (re-pause during resume) unhandled by an old controller. | L | L | **Mitigated.** Pinned in the contract test (§4); controller treats `-EAGAIN` as retryable. |
