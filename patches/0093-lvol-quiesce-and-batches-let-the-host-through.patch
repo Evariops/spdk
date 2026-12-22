@@ -1,0 +1,1018 @@
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index ac32d94..2c8fffb 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -2255,13 +2255,4 @@ vbdev_lvol_set_external_parent(struct spdk_lvol *lvol, const char *esnap_name,
+ 	spdk_bdev_close(desc);
+ }
+ 
+-/* Evariops 0062 */
+-int
+-vbdev_lvol_quiesce_bdev(struct spdk_bdev *bdev, bool unquiesce,
+-			spdk_bdev_quiesce_cb cb_fn, void *cb_arg)
+-{
+-	return unquiesce ? spdk_bdev_unquiesce(bdev, &g_lvol_if, cb_fn, cb_arg) :
+-	       spdk_bdev_quiesce(bdev, &g_lvol_if, cb_fn, cb_arg);
+-}
+-
+ SPDK_LOG_REGISTER_COMPONENT(vbdev_lvol)
+diff --git a/module/bdev/lvol/vbdev_lvol.h b/module/bdev/lvol/vbdev_lvol.h
+index 963d181..288bc3d 100644
+--- a/module/bdev/lvol/vbdev_lvol.h
++++ b/module/bdev/lvol/vbdev_lvol.h
+@@ -146,11 +146,4 @@ int vbdev_lvol_shallow_copy(struct spdk_lvol *lvol, const char *bdev_name,
+ void vbdev_lvol_set_external_parent(struct spdk_lvol *lvol, const char *esnap_name,
+ 				    spdk_lvol_op_complete cb_fn, void *cb_arg);
+ 
+-/**
+- * Evariops 0062: quiesce (or unquiesce) an lvol bdev as the module that registered
+- * it, which spdk_bdev_quiesce requires. See vbdev_lvol_quiesce_rpc.c.
+- */
+-int vbdev_lvol_quiesce_bdev(struct spdk_bdev *bdev, bool unquiesce,
+-			    spdk_bdev_quiesce_cb cb_fn, void *cb_arg);
+-
+ #endif /* SPDK_VBDEV_LVOL_H */
+diff --git a/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c b/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
+index 908987a..5b06f4d 100644
+--- a/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
+@@ -10,8 +10,8 @@
+  * NVMe-oF subsystem is drained at its subsystem; one served to its node's kernel
+  * by a ublk disk has no subsystem, so it is quiesced at its lvol: I/O submitted
+  * after the quiesce waits, and the answer comes once the I/O in flight has
+- * completed. spdk_bdev_quiesce is a C API only, callable by the module that
+- * registered the bdev (vbdev_lvol_quiesce_bdev).
++ * completed. spdk_bdev_quiesce_range is a C API only, callable by the module that
++ * registered the bdev.
+  *
+  * A quiesce holds at most ttl_ms: a caller that dies between the quiesce and the
+  * unquiesce must not leave the volume's I/O waiting forever. Past it the lvol is
+@@ -34,6 +34,9 @@ struct lvol_quiesce {
+ 	char				*name;
+ 	struct spdk_poller		*ttl_poller;
+ 	uint32_t			ttl_ms;
++	/* Evariops 0093: a quiesce is released by the exact range it was taken with. With the size
++	 * the volume had taken since, it was not, and the volume's I/O was held for ever. */
++	uint64_t			num_blocks;
+ 	struct spdk_jsonrpc_request	*request;
+ 	bool				held;
+ 	TAILQ_ENTRY(lvol_quiesce)	link;
+@@ -93,7 +96,8 @@ lvol_quiesce_expired(void *ctx)
+ 	}
+ 
+ 	q->held = false;
+-	rc = vbdev_lvol_quiesce_bdev(bdev, true, lvol_quiesce_expired_done, q);
++	rc = spdk_bdev_unquiesce_range(bdev, bdev->module, 0, q->num_blocks,
++				       lvol_quiesce_expired_done, q);
+ 	if (rc != 0) {
+ 		lvol_quiesce_expired_done(q, rc);
+ 	}
+@@ -168,7 +172,9 @@ rpc_bdev_lvol_quiesce(struct spdk_jsonrpc_request *request, const struct spdk_js
+ 	q->request = request;
+ 	TAILQ_INSERT_TAIL(&g_lvol_quiesces, q, link);
+ 
+-	rc = vbdev_lvol_quiesce_bdev(bdev, false, rpc_bdev_lvol_quiesce_done, q);
++	q->num_blocks = spdk_bdev_get_num_blocks(bdev);
++	rc = spdk_bdev_quiesce_range(bdev, bdev->module, 0, q->num_blocks,
++				     rpc_bdev_lvol_quiesce_done, q);
+ 	if (rc != 0) {
+ 		rpc_bdev_lvol_quiesce_done(q, rc);
+ 	}
+@@ -226,7 +232,8 @@ rpc_bdev_lvol_unquiesce(struct spdk_jsonrpc_request *request, const struct spdk_
+ 	spdk_poller_unregister(&q->ttl_poller);
+ 	q->held = false;
+ 	q->request = request;
+-	rc = vbdev_lvol_quiesce_bdev(bdev, true, rpc_bdev_lvol_unquiesce_done, q);
++	rc = spdk_bdev_unquiesce_range(bdev, bdev->module, 0, q->num_blocks,
++				       rpc_bdev_lvol_unquiesce_done, q);
+ 	if (rc != 0) {
+ 		rpc_bdev_lvol_unquiesce_done(q, rc);
+ 	}
+diff --git a/module/bdev/lvol/vbdev_lvol_tier_rpc.c b/module/bdev/lvol/vbdev_lvol_tier_rpc.c
+index 8142b21..e3fad2d 100644
+--- a/module/bdev/lvol/vbdev_lvol_tier_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_tier_rpc.c
+@@ -160,6 +160,7 @@ struct relocate_ctx {
+ 	uint64_t			old_lba;
+ 	uint64_t			new_lba;
+ 	uint64_t			cluster_blocks;
++	uint64_t			quiesced_blocks;	/* Evariops 0093: what to release */
+ 	bool				quiesced;	/* lvol bdev quiesce held */
+ 	bool				frozen;		/* blob freeze held */
+ 	bool				ref_held;	/* our own blob open-ref */
+@@ -225,8 +226,8 @@ relocate_unfrozen(void *cb_arg, int status)
+ 	spdk_blob_relocate_end(c->blob);
+ 	if (c->quiesced) {
+ 		c->quiesced = false;
+-		if (spdk_bdev_unquiesce(c->lvol_bdev, c->lvol_bdev->module,
+-					relocate_unquiesced, c) == 0) {
++		if (spdk_bdev_unquiesce_range(c->lvol_bdev, c->lvol_bdev->module, 0,
++					      c->quiesced_blocks, relocate_unquiesced, c) == 0) {
+ 			return;
+ 		}
+ 		SPDK_ERRLOG("relocate: UNQUIESCE DISPATCH FAILED — lvol I/O left held!\n");
+@@ -351,7 +352,11 @@ relocate_blob_opened(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 	}
+ 	assert(blob == c->blob);
+ 	c->ref_held = true;
+-	rc = spdk_bdev_quiesce(c->lvol_bdev, c->lvol_bdev->module, relocate_quiesced, c);
++	/* Evariops 0093: a quiesce is released by the exact range it was taken with, and the
++	 * bdev may take a new size meanwhile. */
++	c->quiesced_blocks = spdk_bdev_get_num_blocks(c->lvol_bdev);
++	rc = spdk_bdev_quiesce_range(c->lvol_bdev, c->lvol_bdev->module, 0, c->quiesced_blocks,
++				     relocate_quiesced, c);
+ 	if (rc != 0) {
+ 		relocate_finish(c, rc);
+ 	}
+@@ -465,13 +470,21 @@ cleanup:
+ }
+ SPDK_RPC_REGISTER("bdev_lvol_relocate_cluster", rpc_bdev_lvol_relocate_cluster, SPDK_RPC_RUNTIME)
+ 
+-/* ===================== batch relocate — ONE freeze over N clusters ============
+- * bdev_lvol_relocate_cluster freezes and unfreezes per cluster; here the freeze
+- * is taken ONCE and every item runs claim -> copy -> commit under it, in order.
++/* ===================== batch relocate — one freeze over many clusters =========
++ * bdev_lvol_relocate_cluster freezes and unfreezes per cluster; here every item runs
++ * claim -> copy -> commit, in order, under one freeze per slice of the batch.
+  * `verify` is forwarded to each copy; false skips the read-back. The first error
+- * stops the batch, releases that item's claim, and reports how many committed. */
++ * stops the batch, releases that item's claim, and reports how many committed.
++ *
++ * Evariops 0093: the volume's I/O is held for a slice, not for the whole batch, which
++ * can last minutes: the host's requests timed out. Once a slice has lasted
++ * RPC_BATCH_SLICE_MS, the cluster under way is its last: the I/O held runs, then the
++ * next slice drains and holds it again. In between the volume is as free as before the
++ * batch: its trims give clusters back, and another operation may take the blob, or
++ * delete the volume, which ends the batch there. */
+ 
+ #define RPC_BATCH_MAX 4096u
++#define RPC_BATCH_SLICE_MS 50
+ 
+ struct batch_item {
+ 	uint64_t cluster_num;
+@@ -505,6 +518,10 @@ struct batch_ctx {
+ 	struct spdk_blob		*blob;
+ 	struct vbdev_tier		*tier;
+ 	struct spdk_bdev		*lvol_bdev;	/* quiesce target */
++	struct spdk_bdev_desc		*lvol_desc;	/* keeps it between two slices */
++	bool				removed;	/* it waits for us to be deleted */
++	uint64_t			slice_end;	/* in ticks */
++	bool				over;		/* no slice follows */
+ 	uint64_t			cluster_blocks;
+ 	bool				verify;
+ 	struct batch_item		*items;
+@@ -514,7 +531,9 @@ struct batch_ctx {
+ 	uint64_t			cur_old_lba;
+ 	uint64_t			cur_new_lba;
+ 	bool				cur_claimed;
++	uint64_t			quiesced_blocks;	/* Evariops 0093: what to release */
+ 	bool				quiesced;	/* lvol bdev quiesce held */
++	bool				blob_held;	/* spdk_blob_relocate_begin() */
+ 	bool				frozen;
+ 	bool				ref_held;	/* our own blob open-ref */
+ 	struct claim_cursor		cc;		/* resume hint */
+@@ -522,12 +541,16 @@ struct batch_ctx {
+ };
+ 
+ static void batch_step(struct batch_ctx *c);
++static void batch_slice_start(void *arg);
+ 
+ static void
+ batch_reply(struct batch_ctx *c, int rc)
+ {
+ 	struct spdk_json_write_ctx *w;
+ 
++	if (c->lvol_desc != NULL) {
++		spdk_bdev_close(c->lvol_desc);
++	}
+ 	/* Partial success is still a success at the RPC layer: the caller reads
+ 	 * `relocated` and retries the remainder. A hard rc only when NOTHING moved. */
+ 	if (rc == 0 || c->done > 0) {
+@@ -572,6 +595,12 @@ batch_unquiesced(void *cb_arg, int status)
+ 	struct batch_ctx *c = cb_arg;
+ 
+ 	(void)status;
++	if (!c->over) {
++		/* Not from here: a deletion that waits for the end of the quiesces has queued a
++		 * message, which must run before the next one starts. */
++		spdk_thread_send_msg(spdk_get_thread(), batch_slice_start, c);
++		return;
++	}
+ 	batch_ref_close_or_reply(c);
+ }
+ 
+@@ -582,38 +611,56 @@ batch_unfrozen(void *cb_arg, int status)
+ 
+ 	(void)status;
+ 	/* Before the held host I/O runs: a trim gives no cluster back while the blob is held. */
+-	spdk_blob_relocate_end(c->blob);
++	if (c->blob_held) {
++		c->blob_held = false;
++		spdk_blob_relocate_end(c->blob);
++	}
+ 	if (c->quiesced) {
+ 		c->quiesced = false;
+-		if (spdk_bdev_unquiesce(c->lvol_bdev, c->lvol_bdev->module,
+-					batch_unquiesced, c) == 0) {
++		if (spdk_bdev_unquiesce_range(c->lvol_bdev, c->lvol_bdev->module, 0,
++					      c->quiesced_blocks, batch_unquiesced, c) == 0) {
+ 			return;
+ 		}
+ 		SPDK_ERRLOG("relocate batch: UNQUIESCE DISPATCH FAILED — lvol I/O left held!\n");
++		if (!c->over) {
++			c->over = true;
++			c->rc = -ENOMEM;
++		}
+ 	}
+ 	batch_ref_close_or_reply(c);
+ }
+ 
+-/* Terminal: release any un-committed claim, unfreeze + unquiesce ONCE, drop
+- * ref, reply. */
++/* Unfreeze and unquiesce; then the next slice, or the reply. */
+ static void
+-batch_finish(struct batch_ctx *c, int rc)
++batch_slice_stop(struct batch_ctx *c)
+ {
+-	c->rc = rc;
+-	if (c->cur_claimed) {
+-		spdk_blob_release_cluster_lba(c->blob, c->cur_new_lba);
+-		c->cur_claimed = false;
+-	}
+ 	if (c->frozen) {
+ 		c->frozen = false;
+ 		if (spdk_blob_unfreeze_io(c->blob, batch_unfrozen, c) == 0) {
+ 			return;
+ 		}
+ 		SPDK_ERRLOG("relocate batch: UNFREEZE DISPATCH FAILED — blob I/O left frozen!\n");
++		if (!c->over) {
++			c->over = true;
++			c->rc = -ENOMEM;
++		}
+ 	}
+ 	batch_unfrozen(c, 0);
+ }
+ 
++/* Terminal: release any un-committed claim, stop the slice, drop the ref, reply. */
++static void
++batch_finish(struct batch_ctx *c, int rc)
++{
++	c->rc = rc;
++	c->over = true;
++	if (c->cur_claimed) {
++		spdk_blob_release_cluster_lba(c->blob, c->cur_new_lba);
++		c->cur_claimed = false;
++	}
++	batch_slice_stop(c);
++}
++
+ static void
+ batch_committed(void *cb_arg, int bserrno)
+ {
+@@ -626,6 +673,10 @@ batch_committed(void *cb_arg, int bserrno)
+ 	}
+ 	c->done++;
+ 	c->cur++;
++	if (c->cur < c->num_items && spdk_get_ticks() >= c->slice_end) {
++		batch_slice_stop(c);
++		return;
++	}
+ 	batch_step(c);		/* next cluster, still under the same freeze */
+ }
+ 
+@@ -696,7 +747,7 @@ batch_frozen(void *cb_arg, int status)
+ }
+ 
+ /* See relocate_quiesced: host I/O has drained and new I/O is held above the
+- * blob->LBA translation for the whole batch. */
++ * blob->LBA translation for the whole slice. */
+ static void
+ batch_quiesced(void *cb_arg, int status)
+ {
+@@ -708,12 +759,49 @@ batch_quiesced(void *cb_arg, int status)
+ 		return;
+ 	}
+ 	c->quiesced = true;
++	c->slice_end = spdk_get_ticks() + RPC_BATCH_SLICE_MS * spdk_get_ticks_hz() / 1000;
++	if (!c->blob_held) {
++		rc = spdk_blob_relocate_begin(c->blob);
++		if (rc != 0) {
++			batch_finish(c, rc);
++			return;
++		}
++		c->blob_held = true;
++	}
+ 	rc = spdk_blob_freeze_io(c->blob, batch_frozen, c);
+ 	if (rc != 0) {
+ 		batch_finish(c, rc);
+ 	}
+ }
+ 
++static void
++batch_slice_start(void *arg)
++{
++	struct batch_ctx *c = arg;
++	int rc;
++
++	if (c->removed) {
++		batch_finish(c, -ENODEV);
++		return;
++	}
++	c->quiesced_blocks = spdk_bdev_get_num_blocks(c->lvol_bdev);	/* as for the single form */
++	rc = spdk_bdev_quiesce_range(c->lvol_bdev, c->lvol_bdev->module, 0, c->quiesced_blocks,
++				     batch_quiesced, c);
++	if (rc != 0) {
++		batch_finish(c, rc);
++	}
++}
++
++static void
++batch_lvol_bdev_event(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *event_ctx)
++{
++	struct batch_ctx *c = event_ctx;
++
++	if (type == SPDK_BDEV_EVENT_REMOVE) {
++		c->removed = true;
++	}
++}
++
+ static void
+ batch_blob_opened(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ {
+@@ -726,10 +814,14 @@ batch_blob_opened(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 	}
+ 	assert(blob == c->blob);
+ 	c->ref_held = true;
+-	rc = spdk_bdev_quiesce(c->lvol_bdev, c->lvol_bdev->module, batch_quiesced, c);
++	/* A deletion waits for the end of a quiesce, and of this for the time between two. */
++	rc = spdk_bdev_open_ext(spdk_bdev_get_name(c->lvol_bdev), false, batch_lvol_bdev_event, c,
++				&c->lvol_desc);
+ 	if (rc != 0) {
+ 		batch_finish(c, rc);
++		return;
+ 	}
++	batch_slice_start(c);
+ }
+ 
+ struct rpc_lvol_relocate_batch {
+@@ -849,6 +941,7 @@ rpc_bdev_lvol_relocate_clusters(struct spdk_jsonrpc_request *request,
+ 	}
+ 	c->request = request;
+ 	c->blob = blob;
++	c->blob_held = true;
+ 	c->tier = tier;
+ 	c->lvol_bdev = bdev;
+ 	c->cluster_blocks = cluster_size / blocklen;
+@@ -857,8 +950,7 @@ rpc_bdev_lvol_relocate_clusters(struct spdk_jsonrpc_request *request,
+ 	req.items = NULL;
+ 	c->num_items = (uint32_t)req.num_items;
+ 
+-	/* Pin the blob, quiesce and freeze ONCE, then run the whole batch under that
+-	 * held window. */
++	/* Pin the blob and the bdev, then run the batch, slice by slice. */
+ 	spdk_bs_open_blob(lvol->lvol_store->blobstore, spdk_blob_get_id(blob),
+ 			  batch_blob_opened, c);
+ cleanup:
+@@ -1046,7 +1138,8 @@ remap_start(struct spdk_jsonrpc_request *request, struct vbdev_tier *tier, struc
+ 		move = &c->moves[c->num_moves];
+ 		move->cluster_num = it->cluster_num;
+ 		c->precheck_rc = remap_one_precheck(tier, blob, it,
+-						    claim_cursor_for(&cc, it->dst_lba_start, it->dst_lba_count),
++						    claim_cursor_for(&cc, it->dst_lba_start,
++								    it->dst_lba_count),
+ 						    &move->old_lba, &move->new_lba);
+ 		if (c->precheck_rc != 0) {
+ 			break;
+@@ -1059,7 +1152,8 @@ remap_start(struct spdk_jsonrpc_request *request, struct vbdev_tier *tier, struc
+ 		return;
+ 	}
+ 	/* Pin the blob for the whole async chain. */
+-	spdk_bs_open_blob(lvol->lvol_store->blobstore, spdk_blob_get_id(blob), remap_blob_opened, c);
++	spdk_bs_open_blob(lvol->lvol_store->blobstore, spdk_blob_get_id(blob),
++			  remap_blob_opened, c);
+ }
+ 
+ static void
+diff --git a/test/unit/lib/bdev/Makefile b/test/unit/lib/bdev/Makefile
+index aebe990..a8f9bdc 100644
+--- a/test/unit/lib/bdev/Makefile
++++ b/test/unit/lib/bdev/Makefile
+@@ -6,7 +6,7 @@
+ SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../..)
+ include $(SPDK_ROOT_DIR)/mk/spdk.common.mk
+ 
+-DIRS-y = bdev.c part.c scsi_nvme.c gpt vbdev_lvol.c vbdev_lvol_tier.c mt raid bdev_zone.c vbdev_zone_block.c nvme
++DIRS-y = bdev.c part.c scsi_nvme.c gpt vbdev_lvol.c vbdev_lvol_quiesce.c vbdev_lvol_tier.c mt raid bdev_zone.c vbdev_zone_block.c nvme
+ 
+ DIRS-$(CONFIG_CRYPTO) += crypto.c
+ DIRS-$(CONFIG_URING) += bdev_uring.c
+diff --git a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+index 848249a..5d604f3 100644
+--- a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+@@ -73,11 +73,6 @@ DEFINE_STUB_V(vbdev_tier_set_usage_provider, (struct vbdev_tier *t, vbdev_tier_u
+ DEFINE_STUB_V(vbdev_tier_clear_usage_provider, (struct vbdev_tier *t));
+ DEFINE_STUB(spdk_bs_count_allocated_clusters_in_lba_range, uint64_t,
+ 	    (struct spdk_blob_store *bs, uint64_t lba_start, uint64_t lba_count), 0);
+-/* Evariops 0062: vbdev_lvol_quiesce_bdev, exercised through its RPC on a live target. */
+-DEFINE_STUB(spdk_bdev_quiesce, int, (struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+-				     spdk_bdev_quiesce_cb cb_fn, void *cb_arg), 0);
+-DEFINE_STUB(spdk_bdev_unquiesce, int, (struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+-				       spdk_bdev_quiesce_cb cb_fn, void *cb_arg), 0);
+ 
+ struct spdk_blob {
+ 	uint64_t	id;
+diff --git a/test/unit/lib/bdev/vbdev_lvol_quiesce.c/Makefile b/test/unit/lib/bdev/vbdev_lvol_quiesce.c/Makefile
+new file mode 100644
+index 0000000..e1d8dc5
+--- /dev/null
++++ b/test/unit/lib/bdev/vbdev_lvol_quiesce.c/Makefile
+@@ -0,0 +1,12 @@
++#  SPDX-License-Identifier: BSD-3-Clause
++#  Copyright (C) 2026 Evariops.
++#  All rights reserved.
++#
++
++SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../../..)
++
++TEST_FILE = vbdev_lvol_quiesce_ut.c
++
++SPDK_LIB_LIST = json
++
++include $(SPDK_ROOT_DIR)/mk/spdk.unittest.mk
+diff --git a/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c b/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c
+new file mode 100644
+index 0000000..c33035b
+--- /dev/null
++++ b/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c
+@@ -0,0 +1,231 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Evariops.
++ *   All rights reserved.
++ */
++
++/*
++ * bdev_lvol_quiesce and bdev_lvol_unquiesce over a model of bdev.c's quiesce: one range at a time,
++ * which only its exact offset and length release.
++ */
++
++#include "spdk/stdinc.h"
++
++#include "spdk_internal/cunit.h"
++#include "spdk/json.h"
++#include "spdk/jsonrpc.h"
++
++#include "common/lib/ut_multithread.c"
++#include "bdev/lvol/vbdev_lvol_quiesce_rpc.c"
++
++DEFINE_STUB_V(spdk_rpc_register_method, (const char *method, spdk_rpc_method_handler func,
++		uint32_t state_mask));
++
++static struct spdk_bdev_module g_ut_module = { .name = "lvol" };
++static struct spdk_bdev g_lvol_bdev = { .name = "uuid", .module = &g_ut_module };
++static struct spdk_lvol g_lvol;
++static bool g_ut_bdev_gone;
++
++struct spdk_bdev *
++spdk_bdev_get_by_name(const char *name)
++{
++	return g_ut_bdev_gone ? NULL : &g_lvol_bdev;
++}
++
++const char *
++spdk_bdev_get_name(const struct spdk_bdev *bdev)
++{
++	return bdev->name;
++}
++
++uint64_t
++spdk_bdev_get_num_blocks(const struct spdk_bdev *bdev)
++{
++	return bdev->blockcnt;
++}
++
++struct spdk_lvol *
++vbdev_lvol_get_from_bdev(struct spdk_bdev *bdev)
++{
++	return &g_lvol;
++}
++
++static struct {
++	bool			held;
++	uint64_t		offset;
++	uint64_t		length;
++	spdk_bdev_quiesce_cb	cb_fn;
++	void			*cb_arg;
++	int			status;		/* of the next quiesce */
++} g_ut_range;
++
++static void
++ut_range_done(void *arg)
++{
++	g_ut_range.cb_fn(g_ut_range.cb_arg, g_ut_range.status);
++}
++
++int
++spdk_bdev_quiesce_range(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
++			uint64_t offset, uint64_t length, spdk_bdev_quiesce_cb cb_fn, void *cb_arg)
++{
++	CU_ASSERT(module == &g_ut_module);
++	CU_ASSERT(!g_ut_range.held);
++	g_ut_range.held = g_ut_range.status == 0;
++	g_ut_range.offset = offset;
++	g_ut_range.length = length;
++	g_ut_range.cb_fn = cb_fn;
++	g_ut_range.cb_arg = cb_arg;
++	spdk_thread_send_msg(spdk_get_thread(), ut_range_done, NULL);
++	return 0;
++}
++
++int
++spdk_bdev_unquiesce_range(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
++			  uint64_t offset, uint64_t length, spdk_bdev_quiesce_cb cb_fn, void *cb_arg)
++{
++	CU_ASSERT(module == &g_ut_module);
++	if (!g_ut_range.held || offset != g_ut_range.offset || length != g_ut_range.length) {
++		return -EINVAL;
++	}
++	g_ut_range.held = false;
++	g_ut_range.cb_fn = cb_fn;
++	g_ut_range.cb_arg = cb_arg;
++	spdk_thread_send_msg(spdk_get_thread(), ut_range_done, NULL);
++	return 0;
++}
++
++struct spdk_jsonrpc_request {
++	bool	done;
++	int	error;
++};
++
++void
++spdk_jsonrpc_send_bool_response(struct spdk_jsonrpc_request *request, bool value)
++{
++	CU_ASSERT(!request->done);
++	CU_ASSERT(value);
++	request->done = true;
++}
++
++void
++spdk_jsonrpc_send_error_response(struct spdk_jsonrpc_request *request, int error_code,
++				 const char *msg)
++{
++	CU_ASSERT(!request->done);
++	request->error = error_code;
++	request->done = true;
++}
++
++void
++spdk_jsonrpc_send_error_response_fmt(struct spdk_jsonrpc_request *request, int error_code,
++				     const char *fmt, ...)
++{
++	spdk_jsonrpc_send_error_response(request, error_code, fmt);
++}
++
++/* Returns the error of the answer, 0 for a success. */
++static int
++ut_rpc(spdk_rpc_method_handler handler, const char *params)
++{
++	struct spdk_jsonrpc_request req = {};
++	struct spdk_json_val values[16];
++	char json[256];
++	void *end;
++
++	snprintf(json, sizeof(json), "%s", params);
++	SPDK_CU_ASSERT_FATAL(spdk_json_parse(json, strlen(json), values, SPDK_COUNTOF(values), &end,
++					     SPDK_JSON_PARSE_FLAG_DECODE_IN_PLACE) > 0);
++	handler(&req, values);
++	poll_threads();
++	CU_ASSERT(req.done);
++	return req.error;
++}
++
++#define UT_QUIESCE	ut_rpc(rpc_bdev_lvol_quiesce, "{\"name\":\"lvs/v\",\"ttl_ms\":100}")
++#define UT_UNQUIESCE	ut_rpc(rpc_bdev_lvol_unquiesce, "{\"name\":\"lvs/v\"}")
++
++static void
++quiesce_holds_until_unquiesced(void)
++{
++	CU_ASSERT(UT_UNQUIESCE == -ENOENT);
++	CU_ASSERT(UT_QUIESCE == 0);
++	CU_ASSERT(g_ut_range.held);
++	CU_ASSERT(g_ut_range.offset == 0 && g_ut_range.length == g_lvol_bdev.blockcnt);
++	CU_ASSERT(UT_QUIESCE == -EALREADY);
++	CU_ASSERT(UT_UNQUIESCE == 0);
++	CU_ASSERT(!g_ut_range.held);
++	CU_ASSERT(UT_UNQUIESCE == -ENOENT);
++
++	g_ut_range.status = -EIO;
++	CU_ASSERT(UT_QUIESCE == -EIO);
++	g_ut_range.status = 0;
++	CU_ASSERT(UT_UNQUIESCE == -ENOENT);
++
++	CU_ASSERT(ut_rpc(rpc_bdev_lvol_quiesce, "{\"name\":\"lvs/v\",\"ttl_ms\":0}") == -EINVAL);
++	CU_ASSERT(ut_rpc(rpc_bdev_lvol_quiesce, "{\"name\":\"lvs/v\",\"ttl_ms\":60001}") == -EINVAL);
++}
++
++/* The caller died: the volume's I/O runs again at the end of the ttl. */
++static void
++quiesce_ends_with_its_ttl(void)
++{
++	CU_ASSERT(UT_QUIESCE == 0);
++	spdk_delay_us(99 * 1000);
++	poll_threads();
++	CU_ASSERT(g_ut_range.held);
++	spdk_delay_us(1000);
++	poll_threads();
++	CU_ASSERT(!g_ut_range.held);
++	CU_ASSERT(UT_UNQUIESCE == -ENOENT);
++
++	/* The volume was deleted meanwhile: there is nothing to release, nor to remember. */
++	CU_ASSERT(UT_QUIESCE == 0);
++	g_ut_bdev_gone = true;
++	spdk_delay_us(100 * 1000);
++	poll_threads();
++	g_ut_bdev_gone = false;
++	g_ut_range.held = false;
++	CU_ASSERT(TAILQ_EMPTY(&g_lvol_quiesces));
++}
++
++/* Resized while quiesced, a volume is released all the same: by its caller, or by the ttl. The
++ * range of its new size was never quiesced, and its I/O was held for ever. */
++static void
++quiesce_survives_a_resize(void)
++{
++	const uint64_t blockcnt = g_lvol_bdev.blockcnt;
++
++	CU_ASSERT(UT_QUIESCE == 0);
++	g_lvol_bdev.blockcnt = blockcnt * 2;
++	CU_ASSERT(UT_UNQUIESCE == 0);
++	CU_ASSERT(!g_ut_range.held);
++
++	CU_ASSERT(UT_QUIESCE == 0);
++	CU_ASSERT(g_ut_range.length == blockcnt * 2);
++	g_lvol_bdev.blockcnt = blockcnt;
++	spdk_delay_us(100 * 1000);
++	poll_threads();
++	CU_ASSERT(!g_ut_range.held);
++	CU_ASSERT(TAILQ_EMPTY(&g_lvol_quiesces));
++	g_ut_range.held = false;
++}
++
++int
++main(int argc, char **argv)
++{
++	CU_pSuite suite;
++	unsigned int num_failures;
++
++	CU_initialize_registry();
++	suite = CU_add_suite("vbdev_lvol_quiesce", NULL, NULL);
++	CU_ADD_TEST(suite, quiesce_holds_until_unquiesced);
++	CU_ADD_TEST(suite, quiesce_ends_with_its_ttl);
++	CU_ADD_TEST(suite, quiesce_survives_a_resize);
++
++	g_lvol_bdev.blockcnt = 1024;
++	allocate_threads(1);
++	set_thread(0);
++	num_failures = spdk_ut_run_tests(argc, argv, NULL);
++	free_threads();
++	return num_failures;
++}
+diff --git a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+index e6ec75a..ca5b73e 100644
+--- a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+@@ -73,6 +73,49 @@ spdk_bdev_get_block_size(const struct spdk_bdev *bdev)
+ 	return DEV_BUFFER_BLOCKLEN;
+ }
+ 
++uint64_t
++spdk_bdev_get_num_blocks(const struct spdk_bdev *bdev)
++{
++	return bdev->blockcnt;
++}
++
++const char *
++spdk_bdev_get_name(const struct spdk_bdev *bdev)
++{
++	return bdev->name;
++}
++
++/* The deletion of the volume waits for the quiesces of its bdev, then for the descriptors. */
++struct spdk_bdev_desc {
++	spdk_bdev_event_cb_t	event_cb;
++	void			*event_ctx;
++};
++
++static struct spdk_bdev_desc g_ut_desc;
++static bool g_ut_deleting;
++static bool g_ut_removing;
++static bool g_ut_deleted;
++
++int
++spdk_bdev_open_ext(const char *bdev_name, bool write, spdk_bdev_event_cb_t event_cb,
++		   void *event_ctx, struct spdk_bdev_desc **desc)
++{
++	CU_ASSERT(spdk_bdev_get_by_name(bdev_name) == &g_lvol_bdev);
++	CU_ASSERT(!write && !g_ut_deleted && g_ut_desc.event_cb == NULL);
++	g_ut_desc.event_cb = event_cb;
++	g_ut_desc.event_ctx = event_ctx;
++	*desc = &g_ut_desc;
++	return 0;
++}
++
++void
++spdk_bdev_close(struct spdk_bdev_desc *desc)
++{
++	CU_ASSERT(desc == &g_ut_desc && desc->event_cb != NULL);
++	desc->event_cb = NULL;
++	g_ut_deleted = g_ut_removing;
++}
++
+ struct spdk_lvol *
+ vbdev_lvol_get_from_bdev(struct spdk_bdev *bdev)
+ {
+@@ -161,6 +204,8 @@ struct ut_quiesce {
+ static TAILQ_HEAD(, ut_host_io) g_ut_held_io = TAILQ_HEAD_INITIALIZER(g_ut_held_io);
+ static TAILQ_HEAD(, ut_quiesce) g_ut_quiesces = TAILQ_HEAD_INITIALIZER(g_ut_quiesces);
+ static uint32_t g_ut_inflight;
++/* Fires when the next host I/O completes, once. */
++static void (*g_ut_host_io_hook)(void);
+ 
+ static bool
+ ut_overlaps(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
+@@ -176,6 +221,37 @@ ut_quiesce_held(void *arg)
+ 	q->cb_fn(q->cb_arg, 0);
+ }
+ 
++static void
++ut_remove_notify(void *arg)
++{
++	if (g_ut_desc.event_cb != NULL) {
++		g_ut_desc.event_cb(SPDK_BDEV_EVENT_REMOVE, &g_lvol_bdev, g_ut_desc.event_ctx);
++	}
++}
++
++static void
++ut_unregister(void *arg)
++{
++	if (!TAILQ_EMPTY(&g_ut_quiesces) || g_ut_removing) {
++		return;
++	}
++	g_ut_removing = true;
++	g_ut_deleted = g_ut_desc.event_cb == NULL;
++	spdk_thread_send_msg(spdk_get_thread(), ut_remove_notify, NULL);
++}
++
++static void
++ut_quiesce_released(void *arg)
++{
++	struct ut_quiesce *q = arg;
++
++	if (g_ut_deleting) {
++		spdk_thread_send_msg(spdk_get_thread(), ut_unregister, NULL);
++	}
++	q->cb_fn(q->cb_arg, 0);
++	free(q);
++}
++
+ /* Start the quiesces nothing held overlaps, complete those whose I/O has drained. */
+ static void
+ ut_quiesces_progress(void)
+@@ -203,9 +279,14 @@ static void
+ ut_host_io_done(void *cb_arg, int bserrno)
+ {
+ 	struct ut_host_io *io = cb_arg;
++	void (*hook)(void) = g_ut_host_io_hook;
+ 
+ 	io->status = bserrno;
+ 	io->done = true;
++	g_ut_host_io_hook = NULL;
++	if (hook != NULL) {
++		hook();
++	}
+ 	g_ut_inflight--;
+ 	ut_quiesces_progress();
+ }
+@@ -233,6 +314,7 @@ spdk_bdev_quiesce_range(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+ 
+ 	SPDK_CU_ASSERT_FATAL(q != NULL);
+ 	CU_ASSERT(module == bdev->module);
++	CU_ASSERT(!g_ut_deleted);
+ 	q->offset = offset;
+ 	q->length = length;
+ 	q->cb_fn = cb_fn;
+@@ -273,9 +355,7 @@ spdk_bdev_unquiesce_range(struct spdk_bdev *bdev, struct spdk_bdev_module *modul
+ 	}
+ 	q->cb_fn = cb_fn;
+ 	q->cb_arg = cb_arg;
+-	spdk_thread_send_msg(spdk_get_thread(), ut_quiesce_held, q);
+-	/* The message is the last to use it. */
+-	spdk_thread_send_msg(spdk_get_thread(), free, q);
++	spdk_thread_send_msg(spdk_get_thread(), ut_quiesce_released, q);
+ 	ut_quiesces_progress();
+ 	return 0;
+ }
+@@ -287,9 +367,8 @@ spdk_bdev_unquiesce(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+ 	return spdk_bdev_unquiesce_range(bdev, module, 0, bdev->blockcnt, cb_fn, cb_arg);
+ }
+ 
+-/* Submits, polls, and returns the I/O: done, or held by a quiesce. Free it with ut_io_free(). */
+ static struct ut_host_io *
+-ut_host_io_start(enum spdk_blob_op_type op, uint64_t offset, uint64_t length, char pattern)
++ut_host_io_alloc(enum spdk_blob_op_type op, uint64_t offset, uint64_t length, char pattern)
+ {
+ 	struct ut_host_io *io = calloc(1, sizeof(*io));
+ 
+@@ -300,6 +379,15 @@ ut_host_io_start(enum spdk_blob_op_type op, uint64_t offset, uint64_t length, ch
+ 	io->op = op;
+ 	io->offset = offset;
+ 	io->length = length;
++	return io;
++}
++
++/* Submits, polls, and returns the I/O: done, or held by a quiesce. Free it with ut_io_free(). */
++static struct ut_host_io *
++ut_host_io_start(enum spdk_blob_op_type op, uint64_t offset, uint64_t length, char pattern)
++{
++	struct ut_host_io *io = ut_host_io_alloc(op, offset, length, pattern);
++
+ 	ut_host_submit(io);
+ 	poll_threads();
+ 	return io;
+@@ -811,6 +899,154 @@ remapped_cluster_is_unreadable_until_written(void)
+ 	CU_ASSERT(ut_host_verify(0, UT_CLUSTER_BLOCKS, 'C') == 0);
+ }
+ 
++static void
++ut_lvol_bdev_resized(void)
++{
++	g_lvol_bdev.blockcnt *= 2;
++}
++
++/* The lvol bdev takes its new size while a relocation holds its I/O. It is released all the same:
++ * the range of the new size was never quiesced, and the I/O was held for ever. */
++static void
++relocate_releases_a_resized_volume(void)
++{
++	struct spdk_jsonrpc_request req;
++	struct ut_host_io *io;
++	uint32_t i;
++
++	CU_ASSERT(ut_host_write(0, 2 * UT_CLUSTER_BLOCKS, 'A') == 0);
++	for (i = 0; i < 2; i++) {
++		SPDK_CU_ASSERT_FATAL(!g_ut_moves[i].remap);
++		g_ut_copy_hook = ut_lvol_bdev_resized;
++		ut_rpc(&req, g_ut_moves[i].handler, g_ut_moves[i].fmt, i, UT_BAND1_WINDOW);
++		CU_ASSERT(req.done && req.error == 0);
++		CU_ASSERT(TAILQ_EMPTY(&g_ut_quiesces));
++		io = ut_host_io_start(SPDK_BLOB_READ, 0, 1, 0);
++		CU_ASSERT(io->done && io->status == 0);
++		if (!io->done) {
++			TAILQ_INIT(&g_ut_held_io);
++			free(TAILQ_FIRST(&g_ut_quiesces));
++			TAILQ_INIT(&g_ut_quiesces);
++		}
++		ut_io_free(io);
++	}
++}
++
++/* Each copy of the batch takes 30 ms. During the first, the host writes and trims clusters that the
++ * batch moves later on. */
++static struct ut_host_io *g_ut_slice_write;
++static struct ut_host_io *g_ut_slice_unmap;
++static uint32_t g_ut_slice_copies;
++static uint32_t g_ut_slice_max_held;
++
++static void
++ut_slow_copy(void)
++{
++	if (g_ut_slice_copies++ == 0) {
++		g_ut_slice_write = ut_host_io_alloc(SPDK_BLOB_WRITE, 5 * UT_CLUSTER_BLOCKS + 1, 1, 'N');
++		ut_host_submit(g_ut_slice_write);
++		g_ut_slice_unmap = ut_host_io_alloc(SPDK_BLOB_UNMAP, 6 * UT_CLUSTER_BLOCKS, UT_CLUSTER_BLOCKS,
++						    0);
++		ut_host_submit(g_ut_slice_unmap);
++	}
++	spdk_delay_us(30 * 1000);
++	if (!g_ut_slice_write->done) {
++		g_ut_slice_max_held = g_ut_slice_copies;
++	}
++	g_ut_copy_hook = ut_slow_copy;
++}
++
++static void
++ut_relocate_batch(struct spdk_jsonrpc_request *req, uint32_t num, uint64_t dst_lba, uint64_t dst_count)
++{
++	char params[2048];
++	uint32_t i, len;
++
++	len = snprintf(params, sizeof(params),
++		       "{\"name\":\"lvs/v\",\"tier_name\":\"tier\",\"clusters\":[");
++	for (i = 0; i < num; i++) {
++		len += snprintf(&params[len], sizeof(params) - len, "%s{\"cluster_num\":%u,"
++				"\"dst_lba_start\":%" PRIu64 ",\"dst_lba_count\":%" PRIu64 "}",
++				i ? "," : "", i, dst_lba, dst_count);
++	}
++	snprintf(&params[len], sizeof(params) - len, "]}");
++
++	g_ut_slice_copies = 0;
++	g_ut_slice_max_held = 0;
++	g_ut_copy_hook = ut_slow_copy;
++	ut_rpc(req, rpc_bdev_lvol_relocate_clusters, "%s", params);
++	g_ut_copy_hook = NULL;
++	CU_ASSERT(req->done && req->error == 0);
++	CU_ASSERT(TAILQ_EMPTY(&g_ut_quiesces));
++	CU_ASSERT(g_blob->frozen_refcnt == 0);
++
++	CU_ASSERT(g_ut_slice_write->done && g_ut_slice_write->status == 0);
++	CU_ASSERT(g_ut_slice_unmap->done && g_ut_slice_unmap->status == 0);
++	ut_io_free(g_ut_slice_write);
++	ut_io_free(g_ut_slice_unmap);
++}
++
++/* A batch holds the volume's I/O for the time of a slice, not for its whole length; what the host
++ * did between two slices moves with the clusters. */
++static void
++relocate_batch_lets_the_host_through(void)
++{
++	struct spdk_jsonrpc_request req;
++	uint32_t i;
++
++	CU_ASSERT(ut_host_write(0, 7 * UT_CLUSTER_BLOCKS, 'O') == 0);
++	ut_relocate_batch(&req, 7, UT_BAND1_WINDOW);
++	/* Two copies make a slice. */
++	CU_ASSERT(g_ut_slice_max_held == 2);
++
++	/* Cluster 6 went with the trim: the batch says where it stopped, and why. */
++	CU_ASSERT(strstr(req.result, "\"relocated\":6,\"requested\":7,\"error\":-2") != NULL);
++	CU_ASSERT(spdk_blob_get_cluster_lba(g_blob, 6) == 0);
++	for (i = 0; i < 6; i++) {
++		CU_ASSERT(spdk_blob_get_cluster_lba(g_blob, i) >= UT_BAND1_CLUSTER * UT_CLUSTER_BLOCKS);
++	}
++	CU_ASSERT(ut_host_verify(0, 5 * UT_CLUSTER_BLOCKS + 1, 'O') == 0);
++	CU_ASSERT(ut_host_verify(5 * UT_CLUSTER_BLOCKS + 1, 1, 'N') == 0);
++	CU_ASSERT(ut_host_verify(5 * UT_CLUSTER_BLOCKS + 2, UT_CLUSTER_BLOCKS - 2, 'O') == 0);
++	CU_ASSERT(!g_blob->locked_operation_in_progress);
++}
++
++static void
++ut_blob_taken(void)
++{
++	CU_ASSERT(spdk_blob_relocate_begin(g_blob) == 0);
++}
++
++static void
++ut_lvol_bdev_delete(void)
++{
++	g_ut_deleting = true;
++}
++
++/* Between two slices, another operation takes the blob, or the volume is deleted. The batch stops
++ * there, or a slice later, and the deletion waits for that. */
++static void
++relocate_batch_gives_way(void)
++{
++	struct spdk_jsonrpc_request req;
++
++	CU_ASSERT(ut_host_write(0, 7 * UT_CLUSTER_BLOCKS, 'O') == 0);
++	g_ut_host_io_hook = ut_blob_taken;
++	ut_relocate_batch(&req, 5, UT_BAND1_WINDOW);
++	CU_ASSERT(strstr(req.result, "\"relocated\":2,\"requested\":5,\"error\":-16") != NULL);
++	CU_ASSERT(g_blob->locked_operation_in_progress);
++	spdk_blob_relocate_end(g_blob);
++	CU_ASSERT(ut_host_verify(0, 5 * UT_CLUSTER_BLOCKS, 'O') == 0);
++
++	g_ut_host_io_hook = ut_lvol_bdev_delete;
++	ut_relocate_batch(&req, 5, 0, UT_BAND1_CLUSTER * UT_CLUSTER_BLOCKS);
++	CU_ASSERT(strstr(req.result, "\"relocated\":4,\"requested\":5,\"error\":-19") != NULL);
++	CU_ASSERT(!g_blob->locked_operation_in_progress);
++	CU_ASSERT(g_ut_deleted);
++	g_ut_deleting = g_ut_removing = g_ut_deleted = false;
++	CU_ASSERT(ut_host_verify(0, 5 * UT_CLUSTER_BLOCKS, 'O') == 0);
++}
++
+ /* The batch stops at the first item its guards refuse, and remaps those before it. */
+ static void
+ remap_batch_stops_at_the_first_refused_item(void)
+@@ -855,6 +1091,9 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, moves_and_blob_operations_exclude_each_other);
+ 	CU_ADD_TEST(suite, remapped_cluster_is_unreadable_until_written);
+ 	CU_ADD_TEST(suite, remap_batch_stops_at_the_first_refused_item);
++	CU_ADD_TEST(suite, relocate_releases_a_resized_volume);
++	CU_ADD_TEST(suite, relocate_batch_lets_the_host_through);
++	CU_ADD_TEST(suite, relocate_batch_gives_way);
+ 
+ 	allocate_threads(2);
+ 	set_thread(0);
+diff --git a/test/unit/unittest.sh b/test/unit/unittest.sh
+index 7898164..7c597d4 100755
+--- a/test/unit/unittest.sh
++++ b/test/unit/unittest.sh
+@@ -29,6 +29,7 @@ function unittest_bdev() {
+ 	$valgrind $testdir/lib/bdev/part.c/part_ut
+ 	$valgrind $testdir/lib/bdev/scsi_nvme.c/scsi_nvme_ut
+ 	$valgrind $testdir/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut
++	$valgrind $testdir/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut
+ 	$valgrind $testdir/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut
+ 	$valgrind $testdir/lib/bdev/vbdev_zone_block.c/vbdev_zone_block_ut
+ 	$valgrind $testdir/lib/bdev/mt/bdev.c/bdev_ut
