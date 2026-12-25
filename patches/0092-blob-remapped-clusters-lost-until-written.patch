@@ -1,0 +1,2619 @@
+diff --git a/include/spdk/blob.h b/include/spdk/blob.h
+index 1c242fb..c764fc4 100644
+--- a/include/spdk/blob.h
++++ b/include/spdk/blob.h
+@@ -615,7 +615,8 @@ void spdk_blob_relocate_end(struct spdk_blob *blob);
+  * only once the new extent is durable, so a crash leaves at most an orphan cluster
+  * that load-time replay reclaims. Runs on the metadata thread. Fails with -EBUSY on
+  * a snapshot, whose clusters are shared copy-on-write with its clones. The caller
+- * holds the blob, see spdk_blob_relocate_begin().
++ * holds the blob, see spdk_blob_relocate_begin(). A lost cluster gets -ENODATA, see
++ * spdk_blob_remap_lost_clusters().
+  *
+  * A compare-and-swap: when the cluster does not map to old_lba any more, nothing
+  * changes and cb_fn gets -ESTALE.
+@@ -629,17 +630,84 @@ void spdk_blob_relocate_end(struct spdk_blob *blob);
+  * \param cluster_num Cluster index within the blob.
+  * \param old_lba Physical LBA the cluster maps to, the one its data was read from.
+  * \param new_lba Physical LBA the cluster now maps to.
+- * \param release_old True returns the old cluster to the pool. False quarantines
+- * it - keeps it marked allocated - so the allocator cannot hand out a range that
+- * sits on storage known to be unhealthy.
+  * \param cb_fn Called on completion.
+  * \param cb_arg Argument passed to cb_fn.
+  *
+  * \return 0 if the commit was dispatched, negative errno otherwise.
+  */
+ int spdk_blob_relocate_commit(struct spdk_blob *blob, uint64_t cluster_num, uint64_t old_lba,
+-			      uint64_t new_lba, bool release_old, spdk_blob_op_complete cb_fn,
+-			      void *cb_arg);
++			      uint64_t new_lba, spdk_blob_op_complete cb_fn, void *cb_arg);
++
++/** A cluster to re-point without its data, see spdk_blob_remap_lost_clusters(). */
++struct spdk_blob_remap {
++	/** Cluster index within the blob. */
++	uint64_t cluster_num;
++	/** Physical LBA the cluster maps to. */
++	uint64_t old_lba;
++	/** Physical LBA it is to map to, claimed by the caller. */
++	uint64_t new_lba;
++};
++
++/**
++ * Remap completion callback.
++ *
++ * \param cb_arg Callback argument.
++ * \param num_remapped Number of clusters remapped, the first ones of the list.
++ * \param bserrno 0 if they all were, else the errno that stopped the remap.
++ */
++typedef void (*spdk_blob_remap_complete)(void *cb_arg, uint32_t num_remapped, int bserrno);
++
++/**
++ * Re-point clusters whose data is lost (their storage is dead) at new ones, with no
++ * copy. A remapped cluster is lost: a read that touches a block of it not written
++ * since fails with -EIO, so that a redundancy layer above reads its other copies, and
++ * nobody reads what the last owner of the cluster left there. Each write makes the
++ * blocks it covers readable. The write that completes the cluster is acknowledged once
++ * the data and the metadata that has the cluster whole are durable. Until then, a load
++ * of the blobstore makes the whole cluster unreadable again.
++ *
++ * While a blob has lost clusters, the operations that would share them or carry them
++ * elsewhere get -ENODATA: snapshot, clone, inflate, decouple, shallow copy, and the
++ * relocation of a lost cluster. An unmap does not give a lost cluster back.
++ *
++ * The old clusters stay allocated until the next load, so that the allocator does not
++ * hand out storage known to be dead. Each move is a compare-and-swap, as for
++ * spdk_blob_relocate_commit(), and the first error stops the remap. Once dispatched,
++ * the remap owns the claims on every new_lba. The caller holds the blob, see
++ * spdk_blob_relocate_begin().
++ *
++ * \param blob Blob owning the clusters.
++ * \param moves Clusters to remap. Copied, the caller may free it on return.
++ * \param num_moves Number of moves.
++ * \param cb_fn Called on completion.
++ * \param cb_arg Argument passed to cb_fn.
++ *
++ * \return 0 if the remap was dispatched, negative errno otherwise: -EBUSY for a
++ * snapshot, -EPERM for a read-only blob.
++ */
++int spdk_blob_remap_lost_clusters(struct spdk_blob *blob, const struct spdk_blob_remap *moves,
++				  uint32_t num_moves, spdk_blob_remap_complete cb_fn, void *cb_arg);
++
++/**
++ * Get the number of lost clusters of a blob: remapped with no copy, and not wholly
++ * written since. To be called on the metadata thread.
++ *
++ * \param blob Blob to query.
++ *
++ * \return number of lost clusters.
++ */
++uint32_t spdk_blob_get_num_lost_clusters(struct spdk_blob *blob);
++
++/**
++ * Tell whether a cluster of a blob is lost, see spdk_blob_remap_lost_clusters(). To be
++ * called on the metadata thread.
++ *
++ * \param blob Blob to query.
++ * \param cluster_num Cluster index within the blob.
++ *
++ * \return true if the cluster is lost.
++ */
++bool spdk_blob_is_cluster_lost(struct spdk_blob *blob, uint64_t cluster_num);
+ 
+ /**
+  * Release a cluster claimed by spdk_blob_claim_cluster_in_range() that was never
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 63be554..2e2e04f 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -82,6 +82,17 @@ blob_id_cmp(struct spdk_blob *blob1, struct spdk_blob *blob2)
+ 
+ RB_GENERATE_STATIC(spdk_blob_tree, spdk_blob, link, blob_id_cmp);
+ 
++static int
++blob_lost_cmp(struct spdk_blob_lost_cluster *a, struct spdk_blob_lost_cluster *b)
++{
++	if (a->cluster_num != b->cluster_num) {
++		return a->cluster_num < b->cluster_num ? -1 : 1;
++	}
++	return a->cluster < b->cluster ? -1 : a->cluster > b->cluster;
++}
++
++RB_GENERATE_STATIC(spdk_blob_lost_tree, spdk_blob_lost_cluster, link, blob_lost_cmp);
++
+ static void
+ blob_verify_md_op(struct spdk_blob *blob)
+ {
+@@ -328,6 +339,7 @@ blob_alloc(struct spdk_blob_store *bs, spdk_blob_id id)
+ 	TAILQ_INIT(&blob->pending_persists);
+ 	TAILQ_INIT(&blob->persists_to_complete);
+ 	TAILQ_INIT(&blob->cluster_op_queue);
++	RB_INIT(&blob->lost_clusters);
+ 
+ 	return blob;
+ }
+@@ -345,6 +357,283 @@ xattrs_free(struct spdk_xattr_tailq *xattrs)
+ 	}
+ }
+ 
++/* ===== Evariops 0092: lost clusters, see struct spdk_blob_lost_cluster ===== */
++
++static struct spdk_blob_lost_cluster *
++blob_lost_find(struct spdk_blob *blob, uint64_t cluster_num, uint64_t lba)
++{
++	struct spdk_blob_lost_cluster find;
++
++	find.cluster_num = cluster_num;
++	find.cluster = lba / bs_cluster_to_lba(blob->bs, 1);
++	return RB_FIND(spdk_blob_lost_tree, &blob->lost_clusters, &find);
++}
++
++static int
++blob_lost_add(struct spdk_blob *blob, uint32_t cluster_num, uint32_t cluster)
++{
++	struct spdk_blob_lost_cluster *lost, *existing;
++
++	lost = calloc(1, sizeof(*lost));
++	if (lost == NULL) {
++		return -ENOMEM;
++	}
++	lost->cluster_num = cluster_num;
++	lost->cluster = cluster;
++
++	spdk_spin_lock(&blob->bs->used_lock);
++	existing = RB_INSERT(spdk_blob_lost_tree, &blob->lost_clusters, lost);
++	if (existing == NULL) {
++		blob->num_lost_clusters++;
++	}
++	spdk_spin_unlock(&blob->bs->used_lock);
++
++	if (existing != NULL) {
++		free(lost);
++	}
++	/* The internal xattr that lists them. */
++	blob->invalid_flags |= SPDK_BLOB_INTERNAL_XATTR;
++	return 0;
++}
++
++/* With used_lock held, but for a blob nobody else can reach. */
++static void
++blob_lost_remove(struct spdk_blob *blob, struct spdk_blob_lost_cluster *lost)
++{
++	RB_REMOVE(spdk_blob_lost_tree, &blob->lost_clusters, lost);
++	blob->num_lost_clusters--;
++	free(lost->written);
++	free(lost);
++}
++
++static bool
++blob_lost_is_whole(struct spdk_blob *blob, struct spdk_blob_lost_cluster *lost)
++{
++	return lost->num_written == bs_io_units_per_cluster(blob);
++}
++
++static bool
++blob_lost_is_mapped(struct spdk_blob *blob, struct spdk_blob_lost_cluster *lost)
++{
++	return lost->cluster_num < blob->active.num_clusters &&
++	       blob->active.clusters[lost->cluster_num] == bs_cluster_to_lba(blob->bs, lost->cluster);
++}
++
++static bool
++blob_lost_test(struct spdk_blob_lost_cluster *lost, uint64_t io_unit)
++{
++	return lost->written != NULL && (lost->written[io_unit / 64] & (1ULL << (io_unit % 64)));
++}
++
++/* A metadata page holds the clusters that are not whole yet; a whole one leaves with the next
++ * persist, which flushes the device before it writes the page that commits it. */
++static void
++blob_lost_persist_begin(struct spdk_blob *blob)
++{
++	struct spdk_blob_lost_cluster *lost;
++
++	spdk_spin_lock(&blob->bs->used_lock);
++	RB_FOREACH(lost, spdk_blob_lost_tree, &blob->lost_clusters) {
++		lost->leaving = blob_lost_is_whole(blob, lost) ||
++				lost->cluster_num >= blob->active.num_clusters;
++	}
++	spdk_spin_unlock(&blob->bs->used_lock);
++}
++
++/* With used_lock held, before the clusters a shrink drops are released. */
++static void
++blob_lost_persist_committed(struct spdk_blob *blob)
++{
++	struct spdk_blob_lost_cluster *lost, *tmp;
++
++	RB_FOREACH_SAFE(lost, spdk_blob_lost_tree, &blob->lost_clusters, tmp) {
++		/* A cluster dropped by a shrink may be back already, by a resize that followed. */
++		if (lost->leaving && (blob_lost_is_whole(blob, lost) ||
++				      lost->cluster_num >= blob->active.num_clusters)) {
++			blob_lost_remove(blob, lost);
++		}
++	}
++}
++
++struct blob_lost_write_ctx {
++	struct spdk_blob		*blob;
++	uint32_t			cluster_num;
++	uint64_t			lba;
++	uint32_t			io_unit;	/* in the cluster */
++	uint32_t			num_io_units;
++	struct spdk_thread		*thread;
++	int				rc;
++	spdk_blob_op_complete		cb_fn;
++	void				*cb_arg;
++};
++
++static void blob_sync_md(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg);
++
++static void
++blob_lost_write_cpl(void *arg)
++{
++	struct blob_lost_write_ctx *ctx = arg;
++
++	ctx->cb_fn(ctx->cb_arg, ctx->rc);
++	free(ctx);
++}
++
++static void
++blob_lost_settled(void *cb_arg, int bserrno)
++{
++	struct blob_lost_write_ctx *ctx = cb_arg;
++
++	if (bserrno != 0) {
++		SPDK_ERRLOG("Blob 0x%" PRIx64 " cluster %u: written whole, but its metadata still has it "
++			    "lost: %s\n", ctx->blob->id, ctx->cluster_num, spdk_strerror(-bserrno));
++	}
++	ctx->rc = bserrno;
++	spdk_thread_send_msg(ctx->thread, blob_lost_write_cpl, ctx);
++}
++
++static void
++blob_lost_settle_msg(void *arg)
++{
++	struct blob_lost_write_ctx *ctx = arg;
++
++	ctx->blob->state = SPDK_BLOB_STATE_DIRTY;
++	blob_sync_md(ctx->blob, blob_lost_settled, ctx);
++}
++
++/* The write that completes a cluster is acknowledged once the metadata has it whole: after the
++ * last write of a rebuild, no restart brings the loss back. */
++static void
++blob_lost_write_done(void *cb_arg, int bserrno)
++{
++	struct blob_lost_write_ctx *ctx = cb_arg;
++	struct spdk_blob *blob = ctx->blob;
++	struct spdk_blob_lost_cluster *lost;
++	bool settle = false;
++	uint32_t i;
++
++	ctx->rc = bserrno;
++	if (bserrno == 0) {
++		spdk_spin_lock(&blob->bs->used_lock);
++		lost = blob_lost_find(blob, ctx->cluster_num, ctx->lba);
++		if (lost != NULL && !blob_lost_is_whole(blob, lost)) {
++			if (ctx->num_io_units == bs_io_units_per_cluster(blob)) {
++				lost->num_written = ctx->num_io_units;
++			}
++			for (i = ctx->io_unit; !blob_lost_is_whole(blob, lost) &&
++			     i < ctx->io_unit + ctx->num_io_units; i++) {
++				if (!blob_lost_test(lost, i)) {
++					lost->written[i / 64] |= 1ULL << (i % 64);
++					lost->num_written++;
++				}
++			}
++			settle = blob_lost_is_whole(blob, lost);
++		}
++		spdk_spin_unlock(&blob->bs->used_lock);
++	}
++
++	if (settle) {
++		spdk_thread_send_msg(blob->bs->md_thread, blob_lost_settle_msg, ctx);
++	} else {
++		blob_lost_write_cpl(ctx);
++	}
++}
++
++/* For an I/O within one cluster, allocated at lba. Returns the errno to fail it with, or 0; a
++ * write then completes through blob_lost_write_done(). */
++static int
++blob_lost_submit(struct spdk_blob *blob, uint64_t offset, uint64_t length, uint64_t lba,
++		 bool read, spdk_blob_op_complete *cb_fn, void **cb_arg)
++{
++	struct spdk_blob_lost_cluster *lost;
++	struct blob_lost_write_ctx *ctx;
++	uint32_t units = bs_io_units_per_cluster(blob);
++	uint32_t io_unit = offset % units, i;
++	uint64_t *written = NULL;
++	bool partial;
++	int rc = 0;
++
++	spdk_spin_lock(&blob->bs->used_lock);
++	lost = blob_lost_find(blob, offset / units, lba);
++	if (lost != NULL && blob_lost_is_whole(blob, lost)) {
++		lost = NULL;
++	}
++	for (i = io_unit; read && lost != NULL && rc == 0 && i < io_unit + length; i++) {
++		rc = blob_lost_test(lost, i) ? 0 : -EIO;
++	}
++	partial = lost != NULL && lost->written == NULL && length != units;
++	spdk_spin_unlock(&blob->bs->used_lock);
++
++	if (lost == NULL || read) {
++		return rc;
++	}
++
++	ctx = calloc(1, sizeof(*ctx));
++	if (partial) {
++		written = calloc(spdk_divide_round_up(units, 64), sizeof(*written));
++	}
++	if (ctx == NULL || (partial && written == NULL)) {
++		free(ctx);
++		free(written);
++		return -ENOMEM;
++	}
++	if (partial) {
++		spdk_spin_lock(&blob->bs->used_lock);
++		lost = blob_lost_find(blob, offset / units, lba);
++		if (lost != NULL && lost->written == NULL) {
++			lost->written = written;
++			written = NULL;
++		}
++		spdk_spin_unlock(&blob->bs->used_lock);
++		free(written);
++	}
++	ctx->blob = blob;
++	ctx->cluster_num = offset / units;
++	ctx->lba = lba;
++	ctx->io_unit = io_unit;
++	ctx->num_io_units = length;
++	ctx->thread = spdk_get_thread();
++	ctx->cb_fn = *cb_fn;
++	ctx->cb_arg = *cb_arg;
++	*cb_fn = blob_lost_write_done;
++	*cb_arg = ctx;
++	return 0;
++}
++
++/* For the operations that would share or carry elsewhere what is not there. */
++static int
++blob_lost_refuse(struct spdk_blob *blob, const char *op)
++{
++	if (blob->num_lost_clusters == 0) {
++		return 0;
++	}
++	SPDK_ERRLOG("Blob 0x%" PRIx64 ": no %s while it has lost clusters (%u)\n", blob->id, op,
++		    blob->num_lost_clusters);
++	return -ENODATA;
++}
++
++uint32_t
++spdk_blob_get_num_lost_clusters(struct spdk_blob *blob)
++{
++	struct spdk_blob_lost_cluster *lost;
++	uint32_t num = 0;
++
++	blob_verify_md_op(blob);
++
++	RB_FOREACH(lost, spdk_blob_lost_tree, &blob->lost_clusters) {
++		num += blob_lost_is_mapped(blob, lost);
++	}
++	return num;
++}
++
++bool
++spdk_blob_is_cluster_lost(struct spdk_blob *blob, uint64_t cluster_num)
++{
++	blob_verify_md_op(blob);
++
++	return cluster_num < blob->active.num_clusters && blob->active.clusters[cluster_num] != 0 &&
++	       blob_lost_find(blob, cluster_num, blob->active.clusters[cluster_num]) != NULL;
++}
++
+ static void
+ blob_unref_back_bs_dev(struct spdk_blob *blob)
+ {
+@@ -355,6 +644,8 @@ blob_unref_back_bs_dev(struct spdk_blob *blob)
+ static void
+ blob_free(struct spdk_blob *blob)
+ {
++	struct spdk_blob_lost_cluster *lost;
++
+ 	assert(blob != NULL);
+ 	assert(TAILQ_EMPTY(&blob->pending_persists));
+ 	assert(TAILQ_EMPTY(&blob->persists_to_complete));
+@@ -369,6 +660,9 @@ blob_free(struct spdk_blob *blob)
+ 
+ 	xattrs_free(&blob->xattrs);
+ 	xattrs_free(&blob->xattrs_internal);
++	while ((lost = RB_MIN(spdk_blob_lost_tree, &blob->lost_clusters)) != NULL) {
++		blob_lost_remove(blob, lost);
++	}
+ 
+ 	if (blob->back_bs_dev) {
+ 		blob_unref_back_bs_dev(blob);
+@@ -638,6 +932,27 @@ blob_mark_clean(struct spdk_blob *blob)
+ 	return 0;
+ }
+ 
++static int
++blob_deserialize_lost(struct spdk_blob *blob, struct spdk_blob_md_descriptor_xattr *desc)
++{
++	const uint8_t *value = (const uint8_t *)desc->name + desc->name_length;
++	uint32_t pair[2];
++	uint32_t i;
++	int rc;
++
++	if (desc->value_length % sizeof(pair) != 0) {
++		return -EINVAL;
++	}
++	for (i = 0; i < desc->value_length; i += sizeof(pair)) {
++		memcpy(pair, value + i, sizeof(pair));
++		rc = blob_lost_add(blob, pair[0], pair[1]);
++		if (rc != 0) {
++			return rc;
++		}
++	}
++	return 0;
++}
++
+ static int
+ blob_deserialize_xattr(struct spdk_blob *blob,
+ 		       struct spdk_blob_md_descriptor_xattr *desc_xattr, bool internal)
+@@ -650,6 +965,11 @@ blob_deserialize_xattr(struct spdk_blob *blob,
+ 		return -EINVAL;
+ 	}
+ 
++	if (internal && desc_xattr->name_length == strlen(BLOB_LOST_CLUSTERS) &&
++	    memcmp(desc_xattr->name, BLOB_LOST_CLUSTERS, desc_xattr->name_length) == 0) {
++		return blob_deserialize_lost(blob, desc_xattr);
++	}
++
+ 	xattr = calloc(1, sizeof(*xattr));
+ 	if (xattr == NULL) {
+ 		return -ENOMEM;
+@@ -1365,6 +1685,54 @@ blob_serialize_xattrs(const struct spdk_blob *blob,
+ 	return 0;
+ }
+ 
++/* Evariops 0092: as internal xattrs of one name, as many as it takes. */
++static int
++blob_serialize_lost(const struct spdk_blob *blob, struct spdk_blob_md_page **pages,
++		    uint32_t *page_count, uint8_t **buf, size_t *remaining_sz)
++{
++	const size_t name_len = strlen(BLOB_LOST_CLUSTERS);
++	struct spdk_blob_md_descriptor_xattr *desc = NULL;
++	struct spdk_blob_lost_cluster *lost;
++	struct spdk_blob_md_page *page;
++	uint32_t pair[2];
++	int rc;
++
++	RB_FOREACH(lost, spdk_blob_lost_tree, (struct spdk_blob_lost_tree *)&blob->lost_clusters) {
++		if (lost->leaving) {
++			continue;
++		}
++		if (desc != NULL && *remaining_sz < sizeof(pair)) {
++			desc = NULL;
++		}
++		if (desc == NULL) {
++			if (*remaining_sz < sizeof(*desc) + name_len + sizeof(pair)) {
++				rc = blob_serialize_add_page(blob, pages, page_count, &page);
++				if (rc < 0) {
++					return rc;
++				}
++				*buf = (uint8_t *)page->descriptors;
++				*remaining_sz = sizeof(page->descriptors);
++			}
++			desc = (struct spdk_blob_md_descriptor_xattr *)*buf;
++			desc->type = SPDK_MD_DESCRIPTOR_TYPE_XATTR_INTERNAL;
++			desc->length = sizeof(desc->name_length) + sizeof(desc->value_length) + name_len;
++			desc->name_length = name_len;
++			desc->value_length = 0;
++			memcpy(desc->name, BLOB_LOST_CLUSTERS, name_len);
++			*buf += sizeof(*desc) + name_len;
++			*remaining_sz -= sizeof(*desc) + name_len;
++		}
++		pair[0] = lost->cluster_num;
++		pair[1] = lost->cluster;
++		memcpy(*buf, pair, sizeof(pair));
++		desc->length += sizeof(pair);
++		desc->value_length += sizeof(pair);
++		*buf += sizeof(pair);
++		*remaining_sz -= sizeof(pair);
++	}
++	return 0;
++}
++
+ static int
+ blob_serialize(const struct spdk_blob *blob, struct spdk_blob_md_page **pages,
+ 	       uint32_t *page_count)
+@@ -1409,6 +1777,11 @@ blob_serialize(const struct spdk_blob *blob, struct spdk_blob_md_page **pages,
+ 		return rc;
+ 	}
+ 
++	rc = blob_serialize_lost(blob, pages, page_count, &buf, &remaining_sz);
++	if (rc < 0) {
++		return rc;
++	}
++
+ 	if (blob->use_extent_table) {
+ 		/* Serialize extent table */
+ 		rc = blob_serialize_extent_table(blob, pages, cur_page, page_count, &buf, &remaining_sz);
+@@ -1449,9 +1822,21 @@ static void
+ blob_load_final(struct spdk_blob_load_ctx *ctx, int bserrno)
+ {
+ 	struct spdk_blob		*blob = ctx->blob;
++	struct spdk_blob_lost_cluster	*lost, *tmp;
++	bool				stale = false;
+ 
+ 	if (bserrno == 0) {
++		/* Evariops 0092: listed for a remap that was cut short before it moved the cluster. */
++		RB_FOREACH_SAFE(lost, spdk_blob_lost_tree, &blob->lost_clusters, tmp) {
++			if (!blob_lost_is_mapped(blob, lost)) {
++				blob_lost_remove(blob, lost);
++				stale = true;
++			}
++		}
+ 		blob_mark_clean(blob);
++		if (stale && !blob->md_ro) {
++			blob->state = SPDK_BLOB_STATE_DIRTY;
++		}
+ 	}
+ 
+ 	ctx->cb_fn(ctx->seq, ctx->cb_arg, bserrno);
+@@ -2015,6 +2400,7 @@ blob_persist_clear_clusters_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserr
+ 	}
+ 
+ 	spdk_spin_lock(&bs->used_lock);
++	blob_lost_persist_committed(blob);	/* Evariops 0092 */
+ 	/* Release all clusters that were truncated */
+ 	for (i = blob->active.num_clusters; i < blob->active.cluster_array_size; i++) {
+ 		uint32_t cluster_num = bs_lba_to_cluster(bs, blob->active.clusters[i]);
+@@ -2459,6 +2845,7 @@ blob_persist_generate_new_md(struct spdk_blob_persist_ctx *ctx)
+ 	int rc;
+ 
+ 	/* Generate the new metadata */
++	blob_lost_persist_begin(blob);	/* Evariops 0092 */
+ 	rc = blob_serialize(blob, &ctx->pages, &blob->active.num_pages);
+ 	if (rc < 0) {
+ 		blob_persist_complete(seq, ctx, rc);
+@@ -3319,6 +3706,20 @@ blob_request_submit_op_single(struct spdk_io_channel *_ch, struct spdk_blob *blo
+ 
+ 	is_allocated = blob_calculate_lba_and_lba_count(blob, offset, length, &lba, &lba_count);
+ 
++	/* Evariops 0092 */
++	if (spdk_unlikely(blob->num_lost_clusters != 0) && is_allocated && length != 0 &&
++	    op_type != SPDK_BLOB_UNMAP) {
++		int rc = blob_lost_submit(blob, offset, length, lba, op_type == SPDK_BLOB_READ,
++					  &cb_fn, &cb_arg);
++
++		if (rc != 0) {
++			cb_fn(cb_arg, rc);
++			return;
++		}
++		cpl.u.blob_basic.cb_fn = cb_fn;
++		cpl.u.blob_basic.cb_arg = cb_arg;
++	}
++
+ 	switch (op_type) {
+ 	case SPDK_BLOB_READ: {
+ 		spdk_bs_batch_t *batch;
+@@ -3662,6 +4063,18 @@ blob_request_submit_rw_iov(struct spdk_blob *blob, struct spdk_io_channel *_chan
+ 
+ 		is_allocated = blob_calculate_lba_and_lba_count(blob, offset, length, &lba, &lba_count);
+ 
++		/* Evariops 0092 */
++		if (spdk_unlikely(blob->num_lost_clusters != 0) && is_allocated) {
++			int rc = blob_lost_submit(blob, offset, length, lba, read, &cb_fn, &cb_arg);
++
++			if (rc != 0) {
++				cb_fn(cb_arg, rc);
++				return;
++			}
++			cpl.u.blob_basic.cb_fn = cb_fn;
++			cpl.u.blob_basic.cb_arg = cb_arg;
++		}
++
+ 		if (read) {
+ 			spdk_bs_sequence_t *seq;
+ 
+@@ -3882,6 +4295,7 @@ bs_dev_destroy(void *io_device)
+ 	spdk_bit_array_free(&bs->used_blobids);
+ 	spdk_bit_array_free(&bs->used_md_pages);
+ 	spdk_bit_pool_free(&bs->used_clusters);
++	spdk_bit_array_free(&bs->quarantined_clusters);
+ 	/*
+ 	 * If this function is called for any reason except a successful unload,
+ 	 * the unload_cpl type will be NONE and this will be a nop.
+@@ -6184,6 +6598,8 @@ static void
+ bs_unload_read_super_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+ 	struct spdk_bs_load_ctx	*ctx = cb_arg;
++	struct spdk_blob_store *bs = ctx->bs;
++	uint32_t cluster;
+ 	int rc;
+ 
+ 	if (bserrno != 0) {
+@@ -6197,6 +6613,22 @@ bs_unload_read_super_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 		return;
+ 	}
+ 
++	/* Evariops 0092: the super block has not been clean since the first metadata write. */
++	if (bs->replay_at_load) {
++		SPDK_NOTICELOG("Left unclean: the next load tells the used clusters from the extents\n");
++		bs_unload_finish(ctx, 0);
++		return;
++	}
++	if (bs->quarantined_clusters != NULL) {
++		spdk_spin_lock(&bs->used_lock);
++		while ((cluster = spdk_bit_array_find_first_set(bs->quarantined_clusters, 0)) !=
++		       UINT32_MAX) {
++			spdk_bit_array_clear(bs->quarantined_clusters, cluster);
++			bs_release_cluster(bs, cluster);
++		}
++		spdk_spin_unlock(&bs->used_lock);
++	}
++
+ 	bs_write_used_md(seq, cb_arg, bs_unload_write_used_pages_cpl);
+ }
+ 
+@@ -7151,6 +7583,12 @@ bs_snapshot_origblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno
+ 		return;
+ 	}
+ 
++	ctx->bserrno = blob_lost_refuse(_blob, "snapshot");
++	if (ctx->bserrno != 0) {
++		spdk_blob_close(_blob, bs_clone_snapshot_cleanup_finish, ctx);
++		return;
++	}
++
+ 	_blob->locked_operation_in_progress = true;
+ 
+ 	spdk_blob_opts_init(&opts, sizeof(opts));
+@@ -7264,6 +7702,12 @@ bs_clone_origblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 		return;
+ 	}
+ 
++	ctx->bserrno = blob_lost_refuse(_blob, "clone");
++	if (ctx->bserrno != 0) {
++		spdk_blob_close(_blob, bs_clone_snapshot_cleanup_finish, ctx);
++		return;
++	}
++
+ 	_blob->locked_operation_in_progress = true;
+ 
+ 	spdk_blob_opts_init(&opts, sizeof(opts));
+@@ -7481,6 +7925,12 @@ bs_inflate_blob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 		return;
+ 	}
+ 
++	ctx->bserrno = blob_lost_refuse(_blob, "inflate or decouple");
++	if (ctx->bserrno != 0) {
++		spdk_blob_close(_blob, bs_clone_snapshot_cleanup_finish, ctx);
++		return;
++	}
++
+ 	_blob->locked_operation_in_progress = true;
+ 
+ 	switch (_blob->parent_id) {
+@@ -7744,6 +8194,12 @@ blobstore block size\n", _blob->id);
+ 		return;
+ 	}
+ 
++	ctx->bserrno = blob_lost_refuse(_blob, "shallow copy");
++	if (ctx->bserrno != 0) {
++		spdk_blob_close(_blob, bs_shallow_copy_cleanup_finish, ctx);
++		return;
++	}
++
+ 	_blob->locked_operation_in_progress = true;
+ 
+ 	ctx->cluster = 0;
+@@ -8901,6 +9357,20 @@ spdk_bs_delete_blob(struct spdk_blob_store *bs, spdk_blob_id blobid,
+ 
+ /* START spdk_bs_open_blob */
+ 
++/* Evariops 0092: the load found clusters listed as lost that are not (blob_load_final). Taken off
++ * the list on the device before one of them can be allocated to this blob again. */
++static void
++bs_open_blob_synced(void *cb_arg, int bserrno)
++{
++	spdk_bs_sequence_t *seq = cb_arg;
++
++	if (bserrno != 0) {
++		SPDK_ERRLOG("Blob 0x%" PRIx64 ": its list of lost clusters could not be updated: %s\n",
++			    seq->cpl.u.blob_handle.blob->id, spdk_strerror(-bserrno));
++	}
++	bs_sequence_finish(seq, 0);
++}
++
+ static void
+ bs_open_blob_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+@@ -8928,6 +9398,10 @@ bs_open_blob_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	spdk_bit_array_set(blob->bs->open_blobids, blob->id);
+ 	RB_INSERT(spdk_blob_tree, &blob->bs->open_blobs, blob);
+ 
++	if (blob->state == SPDK_BLOB_STATE_DIRTY) {
++		blob_sync_md(blob, bs_open_blob_synced, seq);
++		return;
++	}
+ 	bs_sequence_finish(seq, bserrno);
+ }
+ 
+@@ -9556,22 +10030,56 @@ struct blob_relocate_ctx {
+ 	struct spdk_thread		*orig_thread;
+ 	spdk_blob_op_complete		cb_fn;
+ 	void				*cb_arg;
+-	bool				release_old;	/* false = quarantine the old cluster */
+ 	bool				restoring;	/* the extent goes back to old_lba */
++	bool				held;		/* and may not have: new_lba stays claimed */
+ 	int				rc;
++
++	/* Evariops 0092: a remap, one commit after the other. */
++	struct spdk_blob_remap		*moves;
++	uint32_t			num_moves;
++	uint32_t			cur;
++	spdk_blob_remap_complete	remap_cb_fn;
+ };
+ 
+ static void blob_relocate_write_extent(struct blob_relocate_ctx *ctx);
++static void blob_remap_committed(struct blob_relocate_ctx *ctx);
+ 
+ static void
+ blob_relocate_done(void *arg)
+ {
+ 	struct blob_relocate_ctx *ctx = arg;
+ 
+-	ctx->cb_fn(ctx->cb_arg, ctx->rc);
++	if (ctx->moves != NULL) {
++		ctx->remap_cb_fn(ctx->cb_arg, ctx->cur, ctx->rc);
++	} else {
++		ctx->cb_fn(ctx->cb_arg, ctx->rc);
++	}
++	spdk_free(ctx->page);
++	free(ctx->moves);
+ 	free(ctx);
+ }
+ 
++/*
++ * Evariops 0092: keep a cluster of a dead band from the allocator until the next load. A load
++ * that follows a clean unload does not go through the extents, it reads the list of the used
++ * clusters: the unload takes the quarantined ones off that list, or they were lost for ever.
++ */
++static void
++bs_quarantine_cluster(struct spdk_blob_store *bs, uint64_t lba)
++{
++	uint32_t cluster = bs_lba_to_cluster(bs, lba);
++
++	/* The first one, or a blobstore grown since. */
++	if (bs->quarantined_clusters == NULL ||
++	    cluster >= spdk_bit_array_capacity(bs->quarantined_clusters)) {
++		spdk_bit_array_resize(&bs->quarantined_clusters, bs->total_clusters);
++	}
++	if (bs->quarantined_clusters == NULL ||
++	    spdk_bit_array_set(bs->quarantined_clusters, cluster) != 0) {
++		bs->replay_at_load = true;
++	}
++}
++
+ /* Evariops 0091: the commit leaves its extent page to the next cluster operation on it. */
+ static void
+ blob_relocate_commit_end(struct blob_relocate_ctx *ctx, int bserrno)
+@@ -9580,8 +10088,10 @@ blob_relocate_commit_end(struct blob_relocate_ctx *ctx, int bserrno)
+ 		blob_op_cluster_rm_and_trigger(&ctx->op);
+ 	}
+ 	ctx->rc = bserrno;
+-	spdk_free(ctx->page);
+-	ctx->page = NULL;
++	if (ctx->moves != NULL) {
++		blob_remap_committed(ctx);
++		return;
++	}
+ 	spdk_thread_send_msg(ctx->orig_thread, blob_relocate_done, ctx);
+ }
+ 
+@@ -9591,20 +10101,7 @@ blob_relocate_extent_durable(void *cb_arg, int bserrno)
+ 	struct blob_relocate_ctx *ctx = cb_arg;
+ 	struct spdk_blob_store *bs = ctx->blob->bs;
+ 
+-	if (bserrno == 0) {
+-		if (ctx->old_lba != 0 && ctx->release_old) {
+-			/* Release the old cluster ONLY once the new extent is durable. */
+-			spdk_spin_lock(&bs->used_lock);
+-			bs_release_cluster(bs, (uint32_t)bs_lba_to_cluster(bs, ctx->old_lba));
+-			spdk_spin_unlock(&bs->used_lock);
+-		}
+-		/* release_old == false quarantines the old cluster instead of returning it
+-		 * to the pool: it is used when the old copy sits on unhealthy storage, and
+-		 * freeing that bit would let the allocator hand the same range back to a
+-		 * normal write. The quarantine is an in-RAM leak for this instance only:
+-		 * the next load rebuilds used_clusters from the extents, which now point at
+-		 * new_lba. */
+-	} else {
++	if (bserrno != 0) {
+ 		/*
+ 		 * Evariops 0091: the persist failed, undo the in-memory swap, and write the extent
+ 		 * again. A failed completion is ambiguous: the write may have reached the media. Left
+@@ -9617,26 +10114,39 @@ blob_relocate_extent_durable(void *cb_arg, int bserrno)
+ 		blob_relocate_write_extent(ctx);
+ 		return;
+ 	}
+-	blob_relocate_commit_end(ctx, bserrno);
++
++	/* Release the old cluster ONLY once the new extent is durable. A remap quarantines it
++	 * instead of returning it to the pool: it sits on unhealthy storage, and the allocator would
++	 * hand the same range back to a normal write. */
++	if (ctx->moves == NULL) {
++		spdk_spin_lock(&bs->used_lock);
++		bs_release_cluster(bs, (uint32_t)bs_lba_to_cluster(bs, ctx->old_lba));
++		spdk_spin_unlock(&bs->used_lock);
++	} else {
++		bs_quarantine_cluster(bs, ctx->old_lba);
++	}
++	blob_relocate_commit_end(ctx, 0);
+ }
+ 
+ /*
+  * Evariops 0091: the claim on new_lba ends here. Released when no extent on the media can point
+  * at it, held otherwise: given back, it could be committed to another blob too, two owners after
+  * a restart, and replay has no double-reference detection. That costs one cluster until the next
+- * load.
++ * load, which goes through the extents, even after a clean unload.
+  */
+ static void
+ blob_relocate_extent_restored(void *cb_arg, int bserrno)
+ {
+ 	struct blob_relocate_ctx *ctx = cb_arg;
+ 
+-	if (bserrno == 0) {
+-		spdk_blob_release_cluster_lba(ctx->blob, ctx->new_lba);
+-	} else {
++	if (bserrno != 0) {
+ 		SPDK_ERRLOG("Blob 0x%" PRIx64 " cluster %" PRIu64 ": extent neither moved nor restored "
+ 			    "(%s), the cluster at LBA %" PRIu64 " is out of use until the next load\n",
+ 			    ctx->blob->id, ctx->cluster_num, spdk_strerror(-bserrno), ctx->new_lba);
++		ctx->held = true;
++		ctx->blob->bs->replay_at_load = true;
++	} else if (ctx->moves == NULL) {
++		spdk_blob_release_cluster_lba(ctx->blob, ctx->new_lba);
+ 	}
+ 	blob_relocate_commit_end(ctx, ctx->rc);
+ }
+@@ -9700,16 +10210,50 @@ blob_relocate_commit_msg(void *arg)
+ 			return;
+ 		}
+ 	}
+-	/* The caller has already copied the data to new_lba. Overwrite the map entry
++	/* The data is at new_lba, or the cluster is listed as lost. Overwrite the map entry
+ 	 * in place (the cluster count is unchanged), then persist the extent page. */
+ 	blob->active.clusters[ctx->cluster_num] = ctx->new_lba;
+ 	blob_relocate_write_extent(ctx);
+ }
+ 
++/*
++ * Evariops 0091: through the queue that serializes the cluster operations of an extent page,
++ * as an allocation or a release goes. A remap holds no host I/O: a write allocating another
++ * cluster of the same extent page writes that page too, and of two writes in flight to one
++ * block, the older may land last. The newer mapping was then lost at the next load.
++ */
++static void
++blob_relocate_commit_start(struct blob_relocate_ctx *ctx)
++{
++	ctx->op.blob = ctx->blob;
++	ctx->op.cluster_num = (uint32_t)ctx->cluster_num;
++	ctx->op.msg_fn = blob_relocate_commit_msg;
++	spdk_thread_send_msg(ctx->blob->bs->md_thread, _blob_cluster_op, &ctx->op);
++}
++
++static struct blob_relocate_ctx *
++blob_relocate_ctx_alloc(struct spdk_blob *blob, void *cb_arg)
++{
++	struct blob_relocate_ctx *ctx;
++
++	ctx = calloc(1, sizeof(*ctx));
++	if (ctx == NULL) {
++		return NULL;
++	}
++	ctx->page = spdk_zmalloc(blob->bs->md_page_size, 0, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
++	if (ctx->page == NULL) {
++		free(ctx);
++		return NULL;
++	}
++	ctx->blob = blob;
++	ctx->orig_thread = spdk_get_thread();
++	ctx->cb_arg = cb_arg;
++	return ctx;
++}
++
+ int
+ spdk_blob_relocate_commit(struct spdk_blob *blob, uint64_t cluster_num, uint64_t old_lba,
+-			  uint64_t new_lba, bool release_old, spdk_blob_op_complete cb_fn,
+-			  void *cb_arg)
++			  uint64_t new_lba, spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+ 	struct blob_relocate_ctx *ctx;
+ 
+@@ -9725,35 +10269,186 @@ spdk_blob_relocate_commit(struct spdk_blob *blob, uint64_t cluster_num, uint64_t
+ 	if (old_lba == 0) {
+ 		return -EINVAL;
+ 	}
++	/* Evariops 0092: what was copied is not the cluster's data. */
++	if (spdk_blob_is_cluster_lost(blob, cluster_num)) {
++		return -ENODATA;
++	}
+ 
+-	ctx = calloc(1, sizeof(*ctx));
++	ctx = blob_relocate_ctx_alloc(blob, cb_arg);
+ 	if (ctx == NULL) {
+ 		return -ENOMEM;
+ 	}
+-	ctx->blob = blob;
+ 	ctx->cluster_num = cluster_num;
+ 	ctx->old_lba = old_lba;
+ 	ctx->new_lba = new_lba;
+-	ctx->release_old = release_old;
+-	ctx->orig_thread = spdk_get_thread();
+ 	ctx->cb_fn = cb_fn;
+-	ctx->cb_arg = cb_arg;
+-	ctx->page = spdk_zmalloc(blob->bs->md_page_size, 0, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+-	if (ctx->page == NULL) {
++	blob_relocate_commit_start(ctx);
++	return 0;
++}
++
++/*
++ * Evariops 0092: the remap of clusters whose data is lost. In this order: the clusters are listed
++ * as lost at their new place, and that is durable; then the extents move, one after the other. Cut
++ * short anywhere, a cluster is at its old place, or at the new one and listed.
++ */
++
++static void
++blob_remap_unlisted(void *cb_arg, int bserrno)
++{
++	struct blob_relocate_ctx *ctx = cb_arg;
++	uint32_t i;
++
++	if (bserrno != 0) {
++		SPDK_ERRLOG("Blob 0x%" PRIx64 ": the clusters of a failed remap (%u) are still listed as "
++			    "lost (%s), they are out of use until the next load\n", ctx->blob->id,
++			    ctx->num_moves - ctx->cur, spdk_strerror(-bserrno));
++		ctx->blob->bs->replay_at_load = true;
++	}
++	/* Released while still listed, a cluster could be allocated to this blob again, written, and
++	 * be unreadable after a load. */
++	for (i = ctx->cur; bserrno == 0 && i < ctx->num_moves; i++) {
++		if (i != ctx->cur || !ctx->held) {
++			spdk_blob_release_cluster_lba(ctx->blob, ctx->moves[i].new_lba);
++		}
++	}
++	spdk_thread_send_msg(ctx->orig_thread, blob_relocate_done, ctx);
++}
++
++/* The moves from the current one on did not happen. */
++static void
++blob_remap_fail(struct blob_relocate_ctx *ctx, int bserrno)
++{
++	struct spdk_blob *blob = ctx->blob;
++	struct spdk_blob_lost_cluster *lost;
++	uint32_t i;
++
++	ctx->rc = bserrno;
++	spdk_spin_lock(&blob->bs->used_lock);
++	for (i = ctx->cur; i < ctx->num_moves; i++) {
++		lost = blob_lost_find(blob, ctx->moves[i].cluster_num, ctx->moves[i].new_lba);
++		/* The media may have the cluster there after all: then it must be listed. */
++		if (lost != NULL && (i != ctx->cur || !ctx->held)) {
++			blob_lost_remove(blob, lost);
++		}
++	}
++	spdk_spin_unlock(&blob->bs->used_lock);
++	blob->state = SPDK_BLOB_STATE_DIRTY;
++	blob_sync_md(blob, blob_remap_unlisted, ctx);
++}
++
++static void
++blob_remap_next(struct blob_relocate_ctx *ctx)
++{
++	struct spdk_blob_remap *move = &ctx->moves[ctx->cur];
++
++	if (ctx->cur == ctx->num_moves) {
++		spdk_thread_send_msg(ctx->orig_thread, blob_relocate_done, ctx);
++		return;
++	}
++	ctx->cluster_num = move->cluster_num;
++	ctx->old_lba = move->old_lba;
++	ctx->new_lba = move->new_lba;
++	blob_relocate_commit_start(ctx);
++}
++
++static void
++blob_remap_committed(struct blob_relocate_ctx *ctx)
++{
++	struct spdk_blob *blob = ctx->blob;
++	struct spdk_blob_lost_cluster *lost, *next, first = { .cluster_num = ctx->cluster_num };
++
++	if (ctx->rc != 0) {
++		blob_remap_fail(ctx, ctx->rc);
++		return;
++	}
++
++	/* Lost before, at another place: that entry is void, and leaves with the next persist. */
++	spdk_spin_lock(&blob->bs->used_lock);
++	for (lost = RB_NFIND(spdk_blob_lost_tree, &blob->lost_clusters, &first);
++	     lost != NULL && lost->cluster_num == ctx->cluster_num; lost = next) {
++		next = RB_NEXT(spdk_blob_lost_tree, &blob->lost_clusters, lost);
++		if (!blob_lost_is_mapped(blob, lost)) {
++			blob_lost_remove(blob, lost);
++			blob->state = SPDK_BLOB_STATE_DIRTY;
++		}
++	}
++	spdk_spin_unlock(&blob->bs->used_lock);
++
++	ctx->cur++;
++	blob_remap_next(ctx);
++}
++
++static void
++blob_remap_listed(void *cb_arg, int bserrno)
++{
++	struct blob_relocate_ctx *ctx = cb_arg;
++
++	if (bserrno != 0) {
++		blob_remap_fail(ctx, bserrno);
++		return;
++	}
++	blob_remap_next(ctx);
++}
++
++static void
++blob_remap_msg(void *arg)
++{
++	struct blob_relocate_ctx *ctx = arg;
++	struct spdk_blob *blob = ctx->blob;
++	uint32_t i;
++	int rc = 0;
++
++	for (i = 0; i < ctx->num_moves && rc == 0; i++) {
++		rc = blob_lost_add(blob, ctx->moves[i].cluster_num,
++				   bs_lba_to_cluster(blob->bs, ctx->moves[i].new_lba));
++	}
++	if (rc != 0) {
++		blob_remap_fail(ctx, rc);
++		return;
++	}
++	blob->state = SPDK_BLOB_STATE_DIRTY;
++	blob_sync_md(blob, blob_remap_listed, ctx);
++}
++
++int
++spdk_blob_remap_lost_clusters(struct spdk_blob *blob, const struct spdk_blob_remap *moves,
++			      uint32_t num_moves, spdk_blob_remap_complete cb_fn, void *cb_arg)
++{
++	struct blob_relocate_ctx *ctx;
++	uint32_t i;
++
++	if (spdk_blob_is_snapshot(blob)) {	/* as for a relocation */
++		return -EBUSY;
++	}
++	if (blob->data_ro || blob->md_ro) {
++		return -EPERM;
++	}
++	if (num_moves == 0) {
++		return -EINVAL;
++	}
++	for (i = 0; i < num_moves; i++) {
++		if (moves[i].old_lba == 0 || moves[i].new_lba == 0) {
++			return -EINVAL;
++		}
++		if (moves[i].cluster_num >= blob->active.num_clusters) {
++			return -ENOENT;
++		}
++	}
++
++	ctx = blob_relocate_ctx_alloc(blob, cb_arg);
++	if (ctx == NULL) {
++		return -ENOMEM;
++	}
++	ctx->moves = calloc(num_moves, sizeof(*moves));
++	if (ctx->moves == NULL) {
++		spdk_free(ctx->page);
+ 		free(ctx);
+ 		return -ENOMEM;
+ 	}
+-
+-	/*
+-	 * Evariops 0091: through the queue that serializes the cluster operations of an extent page,
+-	 * as an allocation or a release goes. A remap holds no host I/O: a write allocating another
+-	 * cluster of the same extent page writes that page too, and of two writes in flight to one
+-	 * block, the older may land last. The newer mapping was then lost at the next load.
+-	 */
+-	ctx->op.blob = blob;
+-	ctx->op.cluster_num = (uint32_t)cluster_num;
+-	ctx->op.msg_fn = blob_relocate_commit_msg;
+-	spdk_thread_send_msg(blob->bs->md_thread, _blob_cluster_op, &ctx->op);
++	memcpy(ctx->moves, moves, num_moves * sizeof(*moves));
++	ctx->num_moves = num_moves;
++	ctx->remap_cb_fn = cb_fn;
++	spdk_thread_send_msg(blob->bs->md_thread, blob_remap_msg, ctx);
+ 	return 0;
+ }
+ 
+@@ -9842,8 +10537,10 @@ blob_free_cluster_msg(void *arg)
+ 
+ 	ctx->cluster = bs_lba_to_cluster(ctx->blob->bs, ctx->blob->active.clusters[ctx->cluster_num]);
+ 
+-	/* There were concurrent unmaps to the same cluster, only release the cluster on the first one */
+-	if (ctx->cluster == 0) {
++	/* There were concurrent unmaps to the same cluster, only release the cluster on the first one.
++	 * Evariops 0092: and a lost cluster stays: released, then allocated again here, it would
++	 * still be listed as lost. */
++	if (ctx->cluster == 0 || spdk_blob_is_cluster_lost(ctx->blob, ctx->cluster_num)) {
+ 		blob_op_cluster_msg_cb(ctx, 0);
+ 		return;
+ 	}
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index 0338a24..eb9f6db 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -101,6 +101,22 @@ struct spdk_blob_list {
+ 	TAILQ_ENTRY(spdk_blob_list) link;
+ };
+ 
++/*
++ * Evariops 0092: a cluster that was given a new place without its data, which is lost: at that
++ * place is whatever the last owner left. A block of it reads -EIO until it is written, so that
++ * who has a redundant copy uses it, and nobody reads another volume's data. The metadata lists
++ * these clusters (blocks written since are not listed, a load makes them unreadable again) until
++ * each block was written and is durable.
++ */
++struct spdk_blob_lost_cluster {
++	uint32_t	cluster_num;	/* in the blob */
++	uint32_t	cluster;	/* on the device; void while the blob maps another */
++	uint32_t	num_written;	/* io units */
++	bool		leaving;	/* not in the metadata being persisted */
++	uint64_t	*written;	/* a bit per io unit, once partly written */
++	RB_ENTRY(spdk_blob_lost_cluster) link;
++};
++
+ struct spdk_blob {
+ 	struct spdk_blob_store *bs;
+ 
+@@ -150,6 +166,12 @@ struct spdk_blob {
+ 
+ 	TAILQ_HEAD(, spdk_blob_cluster_op_ctx) cluster_op_queue;
+ 
++	/* Evariops 0092: changed on the md thread, under used_lock as what the entries hold. The
++	 * count is what the I/O path reads, without the lock: an entry is there, with its metadata
++	 * durable, long before the cluster map points at its cluster. */
++	RB_HEAD(spdk_blob_lost_tree, spdk_blob_lost_cluster) lost_clusters;
++	uint32_t	num_lost_clusters;
++
+ 	/* Number of data clusters retrieved from extent table,
+ 	 * that many have to be read from extent pages. */
+ 	uint64_t	remaining_clusters_in_et;
+@@ -195,6 +217,11 @@ struct spdk_blob_store {
+ 
+ 	bool				clean;
+ 
++	/* Evariops 0092: in use, and no blob's, until the next load. */
++	struct spdk_bit_array		*quarantined_clusters;
++	/* Evariops 0092: only the extents on the device tell which clusters are in use. */
++	bool				replay_at_load;
++
+ 	spdk_bs_esnap_dev_create	esnap_bs_dev_create;
+ 	void				*esnap_ctx;
+ 
+@@ -245,6 +272,8 @@ enum spdk_blob_op_type {
+ #define BLOB_SNAPSHOT "SNAP"
+ #define SNAPSHOT_IN_PROGRESS "SNAPTMP"
+ #define SNAPSHOT_PENDING_REMOVAL "SNAPRM"
++/* Evariops 0092: pairs of uint32_t, a cluster's index in the blob and its place on the device */
++#define BLOB_LOST_CLUSTERS "LOST"
+ #define BLOB_EXTERNAL_SNAPSHOT_ID "EXTSNAP"
+ 
+ struct spdk_blob_bs_dev {
+diff --git a/lib/blob/spdk_blob.map b/lib/blob/spdk_blob.map
+index 6d64ad1..e1fb669 100644
+--- a/lib/blob/spdk_blob.map
++++ b/lib/blob/spdk_blob.map
+@@ -30,6 +30,9 @@
+ 	spdk_blob_relocate_begin;
+ 	spdk_blob_relocate_end;
+ 	spdk_blob_relocate_commit;
++	spdk_blob_remap_lost_clusters;
++	spdk_blob_get_num_lost_clusters;
++	spdk_blob_is_cluster_lost;
+ 	spdk_blob_release_cluster_lba;
+ 	spdk_bs_count_allocated_clusters_in_lba_range;
+ 	spdk_blob_freeze_io;
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index 1b3ae57..ac32d94 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -869,6 +869,9 @@ vbdev_lvol_dump_info_json(void *ctx, struct spdk_json_write_ctx *w)
+ 	spdk_json_write_named_uint64(w, "num_allocated_clusters",
+ 				     spdk_blob_get_num_allocated_clusters(blob));
+ 
++	/* Evariops 0092: remapped, and not rebuilt yet: their blocks not written since fail reads. */
++	spdk_json_write_named_uint32(w, "num_lost_clusters", spdk_blob_get_num_lost_clusters(blob));
++
+ 	spdk_json_write_named_bool(w, "snapshot", spdk_blob_is_snapshot(blob));
+ 
+ 	spdk_json_write_named_bool(w, "clone", spdk_blob_is_clone(blob));
+diff --git a/module/bdev/lvol/vbdev_lvol_tier_rpc.c b/module/bdev/lvol/vbdev_lvol_tier_rpc.c
+index ce470fc..8142b21 100644
+--- a/module/bdev/lvol/vbdev_lvol_tier_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_tier_rpc.c
+@@ -98,6 +98,8 @@ rpc_bdev_lvol_get_cluster_placement(struct spdk_jsonrpc_request *request,
+ 	spdk_json_write_named_string(w, "name", req.name);
+ 	spdk_json_write_named_uint64(w, "cluster_size_bytes", cluster_size);
+ 	spdk_json_write_named_uint64(w, "num_clusters", num_clusters);
++	/* Evariops 0092: what a remap left to rebuild. */
++	spdk_json_write_named_uint32(w, "num_lost_clusters", spdk_blob_get_num_lost_clusters(blob));
+ 	spdk_json_write_named_array_begin(w, "clusters");
+ 
+ 	for (c = req.start_cluster; c < num_clusters; c++) {
+@@ -114,6 +116,9 @@ rpc_bdev_lvol_get_cluster_placement(struct spdk_jsonrpc_request *request,
+ 		spdk_json_write_object_begin(w);
+ 		spdk_json_write_named_uint64(w, "index", c);
+ 		spdk_json_write_named_uint64(w, "lba", lba);
++		if (spdk_blob_is_cluster_lost(blob, c)) {
++			spdk_json_write_named_bool(w, "lost", true);
++		}
+ 		spdk_json_write_object_end(w);
+ 		emitted++;
+ 	}
+@@ -272,7 +277,7 @@ relocate_copied(void *cb_arg, int status)
+ 	}
+ 	/* The data is on new. Swap the map, persist, release old: for relocate the old
+ 	 * cluster sits on a healthy band, so it returns to the thin pool. */
+-	rc = spdk_blob_relocate_commit(c->blob, c->cluster_num, c->old_lba, c->new_lba, true,
++	rc = spdk_blob_relocate_commit(c->blob, c->cluster_num, c->old_lba, c->new_lba,
+ 				       relocate_committed, c);
+ 	if (rc != 0) {
+ 		relocate_finish(c, rc);
+@@ -297,6 +302,11 @@ relocate_frozen(void *cb_arg, int status)
+ 		relocate_finish(c, -ENOENT);
+ 		return;
+ 	}
++	/* Evariops 0092: there is nothing to copy at the place of a lost cluster. */
++	if (spdk_blob_is_cluster_lost(c->blob, c->cluster_num)) {
++		relocate_finish(c, -ENODATA);
++		return;
++	}
+ 	/* The copy reads/writes the base bdevs DIRECTLY, below the blob, so the freeze
+ 	 * does not hold it. The single-cluster path always verifies; the opt-out is
+ 	 * only exposed on the batch RPC. */
+@@ -630,7 +640,7 @@ batch_copied(void *cb_arg, int status)
+ 		return;
+ 	}
+ 	rc = spdk_blob_relocate_commit(c->blob, c->items[c->cur].cluster_num, c->cur_old_lba,
+-				       c->cur_new_lba, true, batch_committed, c);	/* relocate: old returns to the pool */
++				       c->cur_new_lba, batch_committed, c);
+ 	if (rc != 0) {
+ 		batch_finish(c, rc);
+ 	}
+@@ -653,6 +663,10 @@ batch_step(struct batch_ctx *c)
+ 		batch_finish(c, -ENOENT);	/* cluster not allocated */
+ 		return;
+ 	}
++	if (spdk_blob_is_cluster_lost(c->blob, it->cluster_num)) {
++		batch_finish(c, -ENODATA);	/* nothing to copy there */
++		return;
++	}
+ 	rc = spdk_blob_claim_cluster_in_range_from(c->blob, it->dst_lba_start, it->dst_lba_count,
+ 			claim_cursor_for(&c->cc, it->dst_lba_start, it->dst_lba_count),
+ 			&c->cur_new_lba);
+@@ -870,8 +884,8 @@ remap_one_precheck(struct vbdev_tier *tier, struct spdk_blob *blob,
+ 	int rc;
+ 
+ 	/* Remap re-homes a cluster whose band died onto a healthy band WITHOUT copying:
+-	 * the data is already lost, the nexus serves reads from redundancy meanwhile,
+-	 * and bdev_raid_rebuild_ranges refills the new cluster afterwards. The old
++	 * the data is already lost, and its reads fail until bdev_raid_rebuild_ranges
++	 * refills the new cluster, so that the redundancy above serves them. The old
+ 	 * (dead) cluster is quarantined, never returned to the pool. */
+ 	o = spdk_blob_get_cluster_lba(blob, it->cluster_num);
+ 	if (o == 0) {
+@@ -879,7 +893,7 @@ remap_one_precheck(struct vbdev_tier *tier, struct spdk_blob *blob,
+ 	}
+ 	/* Swapping to an unwritten cluster is only legitimate when the data is ALREADY
+ 	 * lost, so the source band must be DEGRADED. Remapping a healthy cluster would
+-	 * serve uninitialized garbage to every future read. */
++	 * throw its data away. */
+ 	src_band = vbdev_tier_band_of_lba(tier, o, &band_off);
+ 	if (src_band == NULL || src_band->state != TIER_BAND_DEGRADED) {
+ 		return -EINVAL;			/* source band not DEGRADED */
+@@ -900,70 +914,76 @@ remap_one_precheck(struct vbdev_tier *tier, struct spdk_blob *blob,
+ 	return 0;
+ }
+ 
++/* Evariops 0092: the single and the batch forms run one remap of the blobstore: it lists the
++ * clusters as lost, once for all, then moves them. The source band is dead: nothing is in flight
++ * to drain, neither form takes a quiesce or a freeze. */
+ struct remap_ctx {
+ 	struct spdk_jsonrpc_request	*request;
+ 	struct spdk_blob		*blob;
+-	uint64_t			cluster_num;
+-	uint64_t			old_lba;
+-	uint64_t			new_lba;
+-	bool				claimed;
+-	bool				ref_held;	/* our own blob open-ref */
++	bool				batch;		/* which answer */
++	struct spdk_blob_remap		*moves;
++	uint32_t			num_moves;	/* claims held on their new_lba */
++	uint32_t			requested;
++	uint32_t			done;
++	int				precheck_rc;	/* what stopped the list of moves short */
+ 	int				rc;
+ };
+ 
+ static void
+-remap_reply(struct remap_ctx *c, int rc)
++remap_reply(struct remap_ctx *c)
+ {
+ 	struct spdk_json_write_ctx *w;
+ 
+-	if (rc == 0) {
++	/* Partial success is still a success at the RPC layer: the caller reads
++	 * `remapped` and retries the remainder. A hard rc only when NOTHING moved. */
++	if (c->rc != 0 && c->done == 0) {
++		spdk_jsonrpc_send_error_response_fmt(c->request, c->rc, "remap failed: %s",
++						     spdk_strerror(-c->rc));
++	} else {
+ 		w = spdk_jsonrpc_begin_result(c->request);
+ 		spdk_json_write_object_begin(w);
+-		spdk_json_write_named_uint64(w, "from_lba", c->old_lba);
+-		spdk_json_write_named_uint64(w, "to_lba", c->new_lba);
++		if (c->batch) {
++			spdk_json_write_named_uint32(w, "remapped", c->done);
++			spdk_json_write_named_uint32(w, "requested", c->requested);
++			spdk_json_write_named_int32(w, "error", c->rc);
++		} else {
++			spdk_json_write_named_uint64(w, "from_lba", c->moves[0].old_lba);
++			spdk_json_write_named_uint64(w, "to_lba", c->moves[0].new_lba);
++		}
+ 		spdk_json_write_object_end(w);
+ 		spdk_jsonrpc_end_result(c->request, w);
+-	} else {
+-		spdk_jsonrpc_send_error_response_fmt(c->request, rc, "remap failed: %s",
+-						     spdk_strerror(rc < 0 ? -rc : rc));
+ 	}
++	free(c->moves);
+ 	free(c);
+ }
+ 
+ static void
+ remap_ref_closed(void *cb_arg, int bserrno)
+ {
+-	struct remap_ctx *c = cb_arg;
+-
+-	(void)bserrno;
+-	remap_reply(c, c->rc);
++	(void)bserrno;	/* the remap outcome is c->rc */
++	remap_reply(cb_arg);
+ }
+ 
+ static void
+-remap_finish(struct remap_ctx *c, int rc)
++remap_done(void *cb_arg, uint32_t num_remapped, int bserrno)
+ {
+-	c->rc = rc;
+-	if (c->claimed) {
+-		spdk_blob_release_cluster_lba(c->blob, c->new_lba);
+-		c->claimed = false;
+-	}
++	struct remap_ctx *c = cb_arg;
++
++	c->done = num_remapped;
++	c->rc = bserrno != 0 ? bserrno : c->precheck_rc;
+ 	spdk_blob_relocate_end(c->blob);
+-	if (c->ref_held) {
+-		c->ref_held = false;
+-		spdk_blob_close(c->blob, remap_ref_closed, c);
+-		return;
+-	}
+-	remap_reply(c, rc);
++	spdk_blob_close(c->blob, remap_ref_closed, c);
+ }
+ 
++/* The claims are ours as long as the remap was not dispatched. */
+ static void
+-remap_committed(void *cb_arg, int bserrno)
++remap_release_claims(struct remap_ctx *c)
+ {
+-	struct remap_ctx *c = cb_arg;
++	uint32_t i;
+ 
+-	/* Evariops 0091: the commit settled the claim, whatever its outcome. */
+-	c->claimed = false;
+-	remap_finish(c, bserrno);
++	for (i = 0; i < c->num_moves; i++) {
++		spdk_blob_release_cluster_lba(c->blob, c->moves[i].new_lba);
++	}
+ }
+ 
+ static void
+@@ -973,18 +993,73 @@ remap_blob_opened(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 	int rc;
+ 
+ 	if (bserrno != 0) {
+-		remap_finish(c, bserrno);
++		remap_release_claims(c);
++		spdk_blob_relocate_end(c->blob);
++		c->rc = bserrno;
++		remap_reply(c);
+ 		return;
+ 	}
+ 	assert(blob == c->blob);
+-	c->ref_held = true;
+-	/* The old copy sits on a DEGRADED band: quarantine it (release_old=false),
+-	 * never return it to the thin pool. */
+-	rc = spdk_blob_relocate_commit(c->blob, c->cluster_num, c->old_lba, c->new_lba, false,
+-				       remap_committed, c);
++	rc = spdk_blob_remap_lost_clusters(c->blob, c->moves, c->num_moves, remap_done, c);
+ 	if (rc != 0) {
+-		remap_finish(c, rc);
++		remap_release_claims(c);
++		remap_done(c, 0, rc);
++	}
++}
++
++/* Runs the guards of each item in order, up to the first that fails, claims, and remaps what
++ * passed. Answers the request in every case. */
++static void
++remap_start(struct spdk_jsonrpc_request *request, struct vbdev_tier *tier, struct spdk_lvol *lvol,
++	    const struct batch_item *items, uint32_t num_items, bool batch)
++{
++	struct spdk_blob *blob = lvol->blob;
++	const struct batch_item *it;
++	struct claim_cursor cc = {};
++	struct spdk_blob_remap *move;
++	struct remap_ctx *c;
++	int rc;
++
++	/* Taken before the per-item guards (which claim a dst cluster) and released on every
++	 * error path. */
++	rc = spdk_blob_relocate_begin(blob);
++	if (rc != 0) {
++		spdk_jsonrpc_send_error_response(request, rc, BLOB_BUSY_MSG);
++		return;
++	}
++	c = calloc(1, sizeof(*c));
++	if (c != NULL) {
++		c->moves = calloc(num_items, sizeof(*c->moves));
++	}
++	if (c == NULL || c->moves == NULL) {
++		free(c);
++		spdk_blob_relocate_end(blob);
++		spdk_jsonrpc_send_error_response(request, -ENOMEM, "oom");
++		return;
+ 	}
++	c->request = request;
++	c->blob = blob;
++	c->batch = batch;
++	c->requested = num_items;
++	for (; c->num_moves < num_items; c->num_moves++) {
++		it = &items[c->num_moves];
++		move = &c->moves[c->num_moves];
++		move->cluster_num = it->cluster_num;
++		c->precheck_rc = remap_one_precheck(tier, blob, it,
++						    claim_cursor_for(&cc, it->dst_lba_start, it->dst_lba_count),
++						    &move->old_lba, &move->new_lba);
++		if (c->precheck_rc != 0) {
++			break;
++		}
++	}
++	if (c->num_moves == 0) {
++		spdk_blob_relocate_end(blob);
++		c->rc = c->precheck_rc;
++		remap_reply(c);
++		return;
++	}
++	/* Pin the blob for the whole async chain. */
++	spdk_bs_open_blob(lvol->lvol_store->blobstore, spdk_blob_get_id(blob), remap_blob_opened, c);
+ }
+ 
+ static void
+@@ -996,9 +1071,6 @@ rpc_bdev_lvol_remap_cluster(struct spdk_jsonrpc_request *request, const struct s
+ 	struct spdk_blob *blob;
+ 	struct vbdev_tier *tier;
+ 	struct batch_item item;
+-	struct remap_ctx *c;
+-	uint64_t old_lba, new_lba;
+-	int rc;
+ 
+ 	if (spdk_json_decode_object(params, rpc_lvol_relocate_decoders,
+ 				    SPDK_COUNTOF(rpc_lvol_relocate_decoders), &req)) {
+@@ -1036,41 +1108,10 @@ rpc_bdev_lvol_remap_cluster(struct spdk_jsonrpc_request *request, const struct s
+ 		spdk_jsonrpc_send_error_response(request, -EBUSY, "cannot remap a snapshot blob's cluster (F2)");
+ 		goto cleanup;
+ 	}
+-	/* Taken before the per-item pre-checks (which claim a dst cluster) and released on
+-	 * every error path. */
+-	rc = spdk_blob_relocate_begin(blob);
+-	if (rc != 0) {
+-		spdk_jsonrpc_send_error_response(request, rc, BLOB_BUSY_MSG);
+-		goto cleanup;
+-	}
+-	/* Shared per-item guards (cluster allocated, source DEGRADED, claim dst,
+-	 * dst ACTIVE): on success a claim is held on new_lba; on failure none is. */
+ 	item = (struct batch_item){ .cluster_num = req.cluster_num,
+ 				    .dst_lba_start = req.dst_lba_start,
+ 				    .dst_lba_count = req.dst_lba_count };
+-	rc = remap_one_precheck(tier, blob, &item, NULL, &old_lba, &new_lba);
+-	if (rc != 0) {
+-		spdk_blob_relocate_end(blob);
+-		spdk_jsonrpc_send_error_response_fmt(request, rc, "remap failed: %s",
+-						     spdk_strerror(rc < 0 ? -rc : rc));
+-		goto cleanup;
+-	}
+-	c = calloc(1, sizeof(*c));
+-	if (c == NULL) {
+-		spdk_blob_release_cluster_lba(blob, new_lba);
+-		spdk_blob_relocate_end(blob);
+-		spdk_jsonrpc_send_error_response(request, -ENOMEM, "oom");
+-		goto cleanup;
+-	}
+-	c->request = request;
+-	c->blob = blob;
+-	c->cluster_num = req.cluster_num;
+-	c->old_lba = old_lba;
+-	c->new_lba = new_lba;
+-	c->claimed = true;
+-	/* Pin the blob across the async commit. */
+-	spdk_bs_open_blob(lvol->lvol_store->blobstore, spdk_blob_get_id(blob),
+-			  remap_blob_opened, c);
++	remap_start(request, tier, lvol, &item, 1, false);
+ cleanup:
+ 	free(req.name);
+ 	free(req.tier_name);
+@@ -1078,138 +1119,8 @@ cleanup:
+ SPDK_RPC_REGISTER("bdev_lvol_remap_cluster", rpc_bdev_lvol_remap_cluster, SPDK_RPC_RUNTIME)
+ 
+ /* ===================== batch remap_clusters (re-home N LOST clusters) ======
+- * The no-copy analogue of bdev_lvol_relocate_clusters. The source band is dead,
+- * so nothing is in flight to drain: this batch takes NO quiesce and NO freeze.
+- * Items run sequentially with the same guards as the single form; the first
+- * error stops the batch and replies {remapped, requested, error}. */
+-
+-struct remap_batch_ctx {
+-	struct spdk_jsonrpc_request	*request;
+-	struct spdk_blob		*blob;
+-	struct vbdev_tier		*tier;
+-	struct batch_item		*items;
+-	uint32_t			num_items;
+-	uint32_t			cur;		/* index being processed */
+-	uint32_t			done;		/* committed count */
+-	uint64_t			cur_old_lba;
+-	uint64_t			cur_new_lba;
+-	bool				cur_claimed;
+-	bool				ref_held;	/* our own blob open-ref */
+-	struct claim_cursor		cc;		/* resume hint */
+-	int				rc;		/* first fatal error */
+-};
+-
+-static void remap_batch_step(struct remap_batch_ctx *c);
+-
+-static void
+-remap_batch_reply(struct remap_batch_ctx *c, int rc)
+-{
+-	struct spdk_json_write_ctx *w;
+-
+-	/* Partial success is still a success at the RPC layer: the caller reads
+-	 * `remapped` and retries the remainder. A hard rc only when NOTHING moved. */
+-	if (rc == 0 || c->done > 0) {
+-		w = spdk_jsonrpc_begin_result(c->request);
+-		spdk_json_write_object_begin(w);
+-		spdk_json_write_named_uint32(w, "remapped", c->done);
+-		spdk_json_write_named_uint32(w, "requested", c->num_items);
+-		spdk_json_write_named_int32(w, "error", rc);
+-		spdk_json_write_object_end(w);
+-		spdk_jsonrpc_end_result(c->request, w);
+-	} else {
+-		spdk_jsonrpc_send_error_response_fmt(c->request, rc, "remap batch failed: %s",
+-						     spdk_strerror(rc < 0 ? -rc : rc));
+-	}
+-	free(c->items);
+-	free(c);
+-}
+-
+-static void
+-remap_batch_ref_closed(void *cb_arg, int bserrno)
+-{
+-	struct remap_batch_ctx *c = cb_arg;
+-
+-	(void)bserrno;
+-	remap_batch_reply(c, c->rc);
+-}
+-
+-/* Terminal: release any un-committed claim, drop the blob ref, reply. There is NO
+- * unfreeze (the batch never freezes — the source band is dead). */
+-static void
+-remap_batch_finish(struct remap_batch_ctx *c, int rc)
+-{
+-	c->rc = rc;
+-	if (c->cur_claimed) {
+-		spdk_blob_release_cluster_lba(c->blob, c->cur_new_lba);
+-		c->cur_claimed = false;
+-	}
+-	spdk_blob_relocate_end(c->blob);
+-	if (c->ref_held) {
+-		c->ref_held = false;
+-		spdk_blob_close(c->blob, remap_batch_ref_closed, c);
+-		return;
+-	}
+-	remap_batch_reply(c, rc);
+-}
+-
+-static void
+-remap_batch_committed(void *cb_arg, int bserrno)
+-{
+-	struct remap_batch_ctx *c = cb_arg;
+-
+-	/* Evariops 0091: the commit settled the claim, whatever its outcome. */
+-	c->cur_claimed = false;
+-	if (bserrno != 0) {
+-		remap_batch_finish(c, bserrno);
+-		return;
+-	}
+-	c->done++;
+-	c->cur++;
+-	remap_batch_step(c);	/* next cluster */
+-}
+-
+-/* Process one cluster: shared pre-check (claim) + async commit. */
+-static void
+-remap_batch_step(struct remap_batch_ctx *c)
+-{
+-	struct batch_item *it;
+-	int rc;
+-
+-	if (c->cur >= c->num_items) {
+-		remap_batch_finish(c, 0);	/* all done */
+-		return;
+-	}
+-	it = &c->items[c->cur];
+-	rc = remap_one_precheck(c->tier, c->blob, it,
+-				claim_cursor_for(&c->cc, it->dst_lba_start, it->dst_lba_count),
+-				&c->cur_old_lba, &c->cur_new_lba);
+-	if (rc != 0) {
+-		remap_batch_finish(c, rc);	/* stop at first per-item error */
+-		return;
+-	}
+-	c->cur_claimed = true;
+-	/* The old cluster is on a DEGRADED band: quarantine it (release_old=false),
+-	 * never return it to the thin pool. */
+-	rc = spdk_blob_relocate_commit(c->blob, it->cluster_num, c->cur_old_lba, c->cur_new_lba,
+-				       false, remap_batch_committed, c);
+-	if (rc != 0) {
+-		remap_batch_finish(c, rc);
+-	}
+-}
+-
+-static void
+-remap_batch_blob_opened(void *cb_arg, struct spdk_blob *blob, int bserrno)
+-{
+-	struct remap_batch_ctx *c = cb_arg;
+-
+-	if (bserrno != 0) {
+-		remap_batch_finish(c, bserrno);
+-		return;
+-	}
+-	assert(blob == c->blob);
+-	c->ref_held = true;
+-	remap_batch_step(c);
+-}
++ * Same guards as the single form, item by item; the first error stops the batch, which
++ * replies {remapped, requested, error}. */
+ 
+ struct rpc_lvol_remap_batch {
+ 	char			*name;
+@@ -1250,8 +1161,6 @@ rpc_bdev_lvol_remap_clusters(struct spdk_jsonrpc_request *request,
+ 	struct spdk_lvol *lvol;
+ 	struct spdk_blob *blob;
+ 	struct vbdev_tier *tier;
+-	struct remap_batch_ctx *c;
+-	int rc;
+ 
+ 	if (spdk_json_decode_object(params, rpc_lvol_remap_batch_decoders,
+ 				    SPDK_COUNTOF(rpc_lvol_remap_batch_decoders), &req)) {
+@@ -1293,27 +1202,7 @@ rpc_bdev_lvol_remap_clusters(struct spdk_jsonrpc_request *request,
+ 						 "cannot remap a snapshot blob's clusters (F2)");
+ 		goto cleanup;
+ 	}
+-	rc = spdk_blob_relocate_begin(blob);
+-	if (rc != 0) {
+-		spdk_jsonrpc_send_error_response(request, rc, BLOB_BUSY_MSG);
+-		goto cleanup;
+-	}
+-	c = calloc(1, sizeof(*c));
+-	if (c == NULL) {
+-		spdk_blob_relocate_end(blob);
+-		spdk_jsonrpc_send_error_response(request, -ENOMEM, "oom");
+-		goto cleanup;
+-	}
+-	c->request = request;
+-	c->blob = blob;
+-	c->tier = tier;
+-	c->items = req.items;		/* ownership transferred to the ctx */
+-	req.items = NULL;
+-	c->num_items = (uint32_t)req.num_items;
+-
+-	/* Pin the blob for the whole async chain (no freeze — the source is dead). */
+-	spdk_bs_open_blob(lvol->lvol_store->blobstore, spdk_blob_get_id(blob),
+-			  remap_batch_blob_opened, c);
++	remap_start(request, tier, lvol, req.items, (uint32_t)req.num_items, true);
+ cleanup:
+ 	free(req.name);
+ 	free(req.tier_name);
+diff --git a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+index 143dee4..848249a 100644
+--- a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+@@ -64,6 +64,7 @@ DEFINE_STUB(spdk_lvs_esnap_missing_add, int,
+ DEFINE_STUB(spdk_blob_get_esnap_bs_dev, struct spdk_bs_dev *, (const struct spdk_blob *blob), NULL);
+ DEFINE_STUB(spdk_lvol_is_degraded, bool, (const struct spdk_lvol *lvol), false);
+ DEFINE_STUB(spdk_blob_get_num_allocated_clusters, uint64_t, (struct spdk_blob *blob), 0);
++DEFINE_STUB(spdk_blob_get_num_lost_clusters, uint32_t, (struct spdk_blob *blob), 0);
+ /* Evariops 0041: an lvolstore on a bdev_tier composite registers a per-band usage provider.
+  * No composite here: the lookup finds none, so no provider is registered or counted. */
+ DEFINE_STUB(vbdev_tier_get_by_name, struct vbdev_tier *, (const char *name), NULL);
+diff --git a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+index 309f11c..e6ec75a 100644
+--- a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+@@ -740,6 +740,106 @@ moves_and_blob_operations_exclude_each_other(void)
+ 	ut_io_free(io);
+ }
+ 
++/*
++ * A remap moves clusters without their data: at their new place is what another volume left. It
++ * must not be read, by the host nor through a copy, until written: a read fails, for the layer
++ * above to use its other copies. In the two forms.
++ */
++static void
++remapped_cluster_is_unreadable_until_written(void)
++{
++	struct spdk_jsonrpc_request req;
++	spdk_blob_id snapshot_id;
++	uint64_t secret_lba = UT_BAND1_CLUSTER * UT_CLUSTER_BLOCKS;
++	uint32_t i, first, last;
++	bool batch;
++
++	for (i = 0; i < 2; i++) {
++		batch = i == 1;
++		first = i * 2 * UT_CLUSTER_BLOCKS;
++		last = first + UT_CLUSTER_BLOCKS - 1;
++		g_bands[0].state = TIER_BAND_ACTIVE;
++		CU_ASSERT(ut_host_write(first, UT_CLUSTER_BLOCKS, 'A') == 0);
++		memset(&g_dev_buffer[(secret_lba + i * UT_CLUSTER_BLOCKS) * DEV_BUFFER_BLOCKLEN], 'S',
++		       (32ULL - i) * UT_CLUSTER_BLOCKS * DEV_BUFFER_BLOCKLEN);
++
++		g_bands[0].state = TIER_BAND_DEGRADED;
++		ut_rpc(&req, batch ? rpc_bdev_lvol_remap_clusters : rpc_bdev_lvol_remap_cluster,
++		       batch ? UT_BATCH_FMT : UT_RELOCATE_FMT, i * 2, UT_BAND1_WINDOW);
++		CU_ASSERT(req.done && req.error == 0);
++		CU_ASSERT(strstr(req.result, batch ? "\"remapped\":1,\"requested\":1,\"error\":0" :
++				 "\"to_lba\":") != NULL);
++		CU_ASSERT(spdk_blob_get_cluster_lba(g_blob, i * 2) >= secret_lba);
++
++		CU_ASSERT(ut_host_verify(first, UT_CLUSTER_BLOCKS, 'A') == -EIO);
++		CU_ASSERT(ut_host_verify(last, 1, 'A') == -EIO);
++		/* Nothing carries it elsewhere either. */
++		spdk_bs_create_snapshot(g_bs, g_blobid, NULL, ut_blob_id_complete, &snapshot_id);
++		poll_threads();
++		CU_ASSERT(g_bserrno == -ENODATA);
++		g_bands[0].state = TIER_BAND_ACTIVE;
++		ut_rpc(&req, rpc_bdev_lvol_relocate_cluster, UT_RELOCATE_FMT, i * 2, 0,
++		       UT_BAND1_CLUSTER * UT_CLUSTER_BLOCKS);
++		CU_ASSERT(req.done && req.error == -ENODATA);
++		ut_rpc(&req, rpc_bdev_lvol_relocate_clusters, UT_BATCH_FMT, i * 2, 0,
++		       UT_BAND1_CLUSTER * UT_CLUSTER_BLOCKS);
++		CU_ASSERT(req.done && req.error == -ENODATA);
++		ut_rpc(&req, rpc_bdev_lvol_get_cluster_placement, "{\"name\":\"lvs/v\"}");
++		CU_ASSERT(req.done && req.error == 0);
++		CU_ASSERT(strstr(req.result, "\"num_lost_clusters\":1,") != NULL);
++		CU_ASSERT(strstr(req.result, "\"lost\":true}") != NULL);
++
++		/* What is written is readable, and that alone. */
++		CU_ASSERT(ut_host_write(first + 3, 4, 'B') == 0);
++		CU_ASSERT(ut_host_verify(first + 3, 4, 'B') == 0);
++		CU_ASSERT(ut_host_verify(first + 2, 2, 'B') == -EIO);
++		CU_ASSERT(ut_host_verify(first + 6, 2, 'B') == -EIO);
++
++		/* Once it all is, the cluster is one like the others. */
++		CU_ASSERT(ut_host_write(first, UT_CLUSTER_BLOCKS / 2, 'C') == 0);
++		CU_ASSERT(ut_host_write(first + UT_CLUSTER_BLOCKS / 2, UT_CLUSTER_BLOCKS / 2, 'C') == 0);
++		CU_ASSERT(ut_host_verify(first, UT_CLUSTER_BLOCKS, 'C') == 0);
++		ut_rpc(&req, rpc_bdev_lvol_get_cluster_placement, "{\"name\":\"lvs/v\"}");
++		CU_ASSERT(req.done && req.error == 0);
++		CU_ASSERT(strstr(req.result, "\"num_lost_clusters\":0,") != NULL);
++		CU_ASSERT(strstr(req.result, "\"lost\"") == NULL);
++	}
++
++	spdk_bs_create_snapshot(g_bs, g_blobid, NULL, ut_blob_id_complete, &snapshot_id);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(ut_host_verify(0, UT_CLUSTER_BLOCKS, 'C') == 0);
++}
++
++/* The batch stops at the first item its guards refuse, and remaps those before it. */
++static void
++remap_batch_stops_at_the_first_refused_item(void)
++{
++	struct spdk_jsonrpc_request req;
++	uint64_t free_clusters;
++
++	CU_ASSERT(ut_host_write(0, UT_CLUSTER_BLOCKS, 'A') == 0);
++	CU_ASSERT(ut_host_write(2 * UT_CLUSTER_BLOCKS, UT_CLUSTER_BLOCKS, 'A') == 0);
++	free_clusters = spdk_bs_free_cluster_count(g_bs);
++	g_bands[0].state = TIER_BAND_DEGRADED;
++
++	/* Cluster 1 is not allocated. */
++	ut_rpc(&req, rpc_bdev_lvol_remap_clusters, "{\"name\":\"lvs/v\",\"tier_name\":\"tier\","
++	       "\"clusters\":[{\"cluster_num\":0,\"dst_lba_start\":%u,\"dst_lba_count\":%u},"
++	       "{\"cluster_num\":1,\"dst_lba_start\":%u,\"dst_lba_count\":%u},"
++	       "{\"cluster_num\":2,\"dst_lba_start\":%u,\"dst_lba_count\":%u}]}",
++	       UT_BAND1_WINDOW, UT_BAND1_WINDOW, UT_BAND1_WINDOW);
++	CU_ASSERT(req.done && req.error == 0);
++	CU_ASSERT(strstr(req.result, "\"remapped\":1,\"requested\":3,\"error\":-2") != NULL);
++	CU_ASSERT(spdk_blob_get_cluster_lba(g_blob, 0) >= UT_BAND1_CLUSTER * UT_CLUSTER_BLOCKS);
++	CU_ASSERT(spdk_blob_get_cluster_lba(g_blob, 2) < UT_BAND1_CLUSTER * UT_CLUSTER_BLOCKS);
++	CU_ASSERT(spdk_bs_free_cluster_count(g_bs) == free_clusters - 1);
++
++	ut_rpc(&req, rpc_bdev_lvol_remap_clusters, UT_BATCH_FMT, 1, UT_BAND1_WINDOW);
++	CU_ASSERT(req.done && req.error == -ENOENT);
++	CU_ASSERT(spdk_bs_free_cluster_count(g_bs) == free_clusters - 1);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -753,6 +853,8 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, relocate_copies_the_cluster_a_held_write_moved);
+ 	CU_ADD_TEST(suite, remap_failed_commit_keeps_the_claim);
+ 	CU_ADD_TEST(suite, moves_and_blob_operations_exclude_each_other);
++	CU_ADD_TEST(suite, remapped_cluster_is_unreadable_until_written);
++	CU_ADD_TEST(suite, remap_batch_stops_at_the_first_refused_item);
+ 
+ 	allocate_threads(2);
+ 	set_thread(0);
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index e107c65..957d8a3 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -5994,6 +5994,15 @@ ut_release_held_writes(void)
+ 	return released;
+ }
+ 
++static uint32_t g_num_remapped;
++
++static void
++ut_remap_complete(void *cb_arg, uint32_t num_remapped, int bserrno)
++{
++	g_num_remapped = num_remapped;
++	blob_op_complete(cb_arg, bserrno);
++}
++
+ /*
+  * Evariops 0091: a remap (which holds no host I/O) and a write that allocates another cluster of
+  * the same extent page. Whatever order the device lands the writes of that page in, a load after
+@@ -6010,6 +6019,7 @@ blob_relocate_commit_extpage_ordered(void)
+ 	uint64_t new_lba = 0, alloc_lba;
+ 	spdk_blob_id blobid;
+ 	uint8_t payload[BLOCKLEN];
++	struct spdk_blob_remap move;
+ 	int commit_rc = 1, i, rc;
+ 
+ 	if (!g_use_extent_table) {
+@@ -6036,8 +6046,10 @@ blob_relocate_commit_extpage_ordered(void)
+ 	rc = spdk_blob_claim_cluster_in_range(blob, bs_cluster_to_lba(bs, bs->total_clusters / 2),
+ 					      bs_cluster_to_lba(bs, 1), &new_lba);
+ 	CU_ASSERT(rc == 0);
+-	rc = spdk_blob_relocate_commit(blob, 0, spdk_blob_get_cluster_lba(blob, 0), new_lba, false,
+-				       blob_op_complete, &commit_rc);
++	move.cluster_num = 0;
++	move.old_lba = spdk_blob_get_cluster_lba(blob, 0);
++	move.new_lba = new_lba;
++	rc = spdk_blob_remap_lost_clusters(blob, &move, 1, ut_remap_complete, &commit_rc);
+ 	CU_ASSERT(rc == 0);
+ 	g_bserrno_io0 = 1;
+ 	spdk_blob_io_write(blob, channel, payload, io_units_per_cluster, 1, blob_op_complete_io0, NULL);
+@@ -6090,7 +6102,7 @@ blob_relocate_commit_compares_and_swaps(void)
+ 					      &new_lba);
+ 	CU_ASSERT(rc == 0);
+ 	/* The cluster of index 1 is not where cluster 0 is. */
+-	rc = spdk_blob_relocate_commit(blob, 0, spdk_blob_get_cluster_lba(blob, 1), new_lba, true,
++	rc = spdk_blob_relocate_commit(blob, 0, spdk_blob_get_cluster_lba(blob, 1), new_lba,
+ 				       blob_op_complete, NULL);
+ 	CU_ASSERT(rc == 0);
+ 	poll_threads();
+@@ -6101,15 +6113,14 @@ blob_relocate_commit_compares_and_swaps(void)
+ 	rc = spdk_blob_claim_cluster_in_range(blob, 0, bs_cluster_to_lba(bs, bs->total_clusters),
+ 					      &new_lba);
+ 	CU_ASSERT(rc == 0);
+-	rc = spdk_blob_relocate_commit(blob, 0, old_lba, new_lba, true, blob_op_complete, NULL);
++	rc = spdk_blob_relocate_commit(blob, 0, old_lba, new_lba, blob_op_complete, NULL);
+ 	CU_ASSERT(rc == 0);
+ 	poll_threads();
+ 	CU_ASSERT(g_bserrno == 0);
+ 	CU_ASSERT(spdk_blob_get_cluster_lba(blob, 0) == new_lba);
+ 	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
+ 
+-	CU_ASSERT(spdk_blob_relocate_commit(blob, 0, 0, new_lba, true, blob_op_complete,
+-					    NULL) == -EINVAL);
++	CU_ASSERT(spdk_blob_relocate_commit(blob, 0, 0, new_lba, blob_op_complete, NULL) == -EINVAL);
+ 
+ 	ut_blob_close_and_delete(bs, blob);
+ }
+@@ -6171,7 +6182,7 @@ blob_relocate_frees_old_cluster_once_extent_is_durable(void)
+ 	memcpy(&g_dev_buffer[new_lba * DEV_BUFFER_BLOCKLEN], expected, cluster_bytes);
+ 	spdk_blob_io_flush(blob, channel, blob_op_complete, NULL);
+ 	poll_threads();
+-	rc = spdk_blob_relocate_commit(blob, 0, old_lba, new_lba, true, blob_op_complete, NULL);
++	rc = spdk_blob_relocate_commit(blob, 0, old_lba, new_lba, blob_op_complete, NULL);
+ 	CU_ASSERT(rc == 0);
+ 	poll_threads();
+ 	CU_ASSERT(g_bserrno == 0);
+@@ -6266,7 +6277,7 @@ blob_relocate_commit_failure_restores_the_extent(void)
+ 					      &new_lba);
+ 	CU_ASSERT(rc == 0);
+ 	g_ut_failing_writes = 1;
+-	rc = spdk_blob_relocate_commit(blob, 0, old_lba, new_lba, true, blob_op_complete, NULL);
++	rc = spdk_blob_relocate_commit(blob, 0, old_lba, new_lba, blob_op_complete, NULL);
+ 	CU_ASSERT(rc == 0);
+ 	poll_threads();
+ 	CU_ASSERT(g_ut_failing_writes == 0);
+@@ -6289,7 +6300,7 @@ blob_relocate_commit_failure_restores_the_extent(void)
+ 					      &new_lba);
+ 	CU_ASSERT(rc == 0);
+ 	g_ut_failing_writes = 2;
+-	rc = spdk_blob_relocate_commit(blob, 0, old_lba, new_lba, true, blob_op_complete, NULL);
++	rc = spdk_blob_relocate_commit(blob, 0, old_lba, new_lba, blob_op_complete, NULL);
+ 	CU_ASSERT(rc == 0);
+ 	poll_threads();
+ 	CU_ASSERT(g_ut_failing_writes == 0);
+@@ -6471,6 +6482,615 @@ blob_delete_is_durable_before_its_clusters_are_reused(void)
+ 	g_blob = NULL;
+ }
+ 
++/* ===== Evariops 0092: lost clusters ===== */
++
++/* Claims the new place and moves the cluster there without its data. Returns the new LBA. */
++static uint64_t
++ut_remap_start(struct spdk_blob *blob, uint64_t cluster_num)
++{
++	struct spdk_blob_store *bs = blob->bs;
++	struct spdk_blob_remap move = { .cluster_num = cluster_num };
++	int rc;
++
++	move.old_lba = spdk_blob_get_cluster_lba(blob, cluster_num);
++	rc = spdk_blob_claim_cluster_in_range(blob, bs_cluster_to_lba(bs, bs->total_clusters / 2),
++					      bs_cluster_to_lba(bs, bs->total_clusters / 2),
++					      &move.new_lba);
++	CU_ASSERT(rc == 0);
++	g_bserrno = 1;
++	rc = spdk_blob_remap_lost_clusters(blob, &move, 1, ut_remap_complete, NULL);
++	CU_ASSERT(rc == 0);
++	return move.new_lba;
++}
++
++static uint64_t
++ut_remap(struct spdk_blob *blob, uint64_t cluster_num)
++{
++	uint64_t new_lba = ut_remap_start(blob, cluster_num);
++
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(g_num_remapped == 1);
++	CU_ASSERT(spdk_blob_get_cluster_lba(blob, cluster_num) == new_lba);
++	return new_lba;
++}
++
++static int
++ut_io(struct spdk_blob *blob, enum spdk_blob_op_type op, uint64_t offset, uint64_t length,
++      char pattern)
++{
++	struct spdk_io_channel *channel = spdk_bs_alloc_io_channel(blob->bs);
++	size_t bytes = length * blob->bs->io_unit_size, i;
++	uint8_t *payload = malloc(bytes);
++	struct iovec iov[2] = {
++		{ .iov_base = payload, .iov_len = blob->bs->io_unit_size },
++		{ .iov_base = payload + blob->bs->io_unit_size, .iov_len = bytes - blob->bs->io_unit_size },
++	};
++	int iovcnt = length > 1 ? 2 : 1, rc;
++
++	SPDK_CU_ASSERT_FATAL(payload != NULL && channel != NULL);
++	memset(payload, op == SPDK_BLOB_READ || op == SPDK_BLOB_READV ? ~pattern : pattern, bytes);
++	g_bserrno = 1;
++	switch (op) {
++	case SPDK_BLOB_READV:
++		spdk_blob_io_readv(blob, channel, iov, iovcnt, offset, length, blob_op_complete, NULL);
++		break;
++	case SPDK_BLOB_WRITEV:
++		spdk_blob_io_writev(blob, channel, iov, iovcnt, offset, length, blob_op_complete, NULL);
++		break;
++	default:
++		blob_request_submit_op(blob, channel, payload, offset, length, blob_op_complete, NULL, op);
++		break;
++	}
++	poll_threads();
++	rc = g_bserrno;
++	for (i = 0; rc == 0 && (op == SPDK_BLOB_READ || op == SPDK_BLOB_READV) && i < bytes; i++) {
++		rc = payload[i] != (uint8_t)pattern;
++	}
++	spdk_bs_free_io_channel(channel);
++	poll_threads();
++	free(payload);
++	return rc;
++}
++
++static struct spdk_blob *
++ut_lost_blob_create(struct spdk_blob_store *bs, uint64_t num_clusters)
++{
++	struct spdk_blob_opts opts;
++
++	/* What other volumes left everywhere. */
++	memset(&g_dev_buffer[bs_cluster_to_lba(bs, bs->total_clusters / 2) * DEV_BUFFER_BLOCKLEN], 'S',
++	       bs->total_clusters / 2 * bs->cluster_sz);
++	ut_spdk_blob_opts_init(&opts);
++	opts.thin_provision = true;
++	opts.num_clusters = num_clusters;
++	return ut_blob_create_and_open(bs, &opts);
++}
++
++static struct spdk_blob *
++ut_blob_reopen(struct spdk_blob_store *bs, spdk_blob_id blobid)
++{
++	g_blob = NULL;
++	spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
++	return g_blob;
++}
++
++/* Each kind of read and write, alone and across clusters of which one is lost. */
++static void
++blob_lost_cluster_io(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	uint64_t units = bs->io_units_per_cluster;
++	struct spdk_blob *blob = ut_lost_blob_create(bs, 4);
++	enum spdk_blob_op_type reads[] = { SPDK_BLOB_READ, SPDK_BLOB_READV }, read;
++	enum spdk_blob_op_type writes[] = { SPDK_BLOB_WRITE, SPDK_BLOB_WRITEV, SPDK_BLOB_WRITE_ZEROES };
++	uint32_t i;
++	char pattern;
++
++	for (i = 0; i < SPDK_COUNTOF(writes); i++) {
++		pattern = writes[i] == SPDK_BLOB_WRITE_ZEROES ? 0 : 'n';
++		read = reads[i % 2];
++		CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, 3 * units, 'o') == 0);
++		ut_remap(blob, 1);
++		CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == 1);
++		CU_ASSERT(!spdk_blob_is_cluster_lost(blob, 0));
++		CU_ASSERT(spdk_blob_is_cluster_lost(blob, 1));
++		CU_ASSERT(!spdk_blob_is_cluster_lost(blob, 3));
++
++		CU_ASSERT(ut_io(blob, read, 0, units, 'o') == 0);
++		CU_ASSERT(ut_io(blob, read, units, units, 'o') == -EIO);
++		CU_ASSERT(ut_io(blob, read, 0, 2 * units, 'o') == -EIO);
++		CU_ASSERT(ut_io(blob, read, units + 7, 1, 'o') == -EIO);
++
++		/* The first half, from the cluster before. */
++		CU_ASSERT(ut_io(blob, writes[i], units / 2, units, pattern) == 0);
++		CU_ASSERT(ut_io(blob, read, units / 2, units, pattern) == 0);
++		CU_ASSERT(ut_io(blob, read, units / 2, units + 1, pattern) == -EIO);
++		CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == 1);
++
++		/* A trim brings nothing, and leaves the cluster in its place. */
++		CU_ASSERT(ut_io(blob, SPDK_BLOB_UNMAP, units, units, 0) == 0);
++		CU_ASSERT(spdk_blob_is_cluster_lost(blob, 1));
++		CU_ASSERT(ut_io(blob, read, units + units / 2, 1, 0) == -EIO);
++
++		/* The rest, over a part of the first half and on to the next cluster. */
++		CU_ASSERT(ut_io(blob, writes[i], units + units / 4, units, pattern) == 0);
++		CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == 0);
++		CU_ASSERT(ut_io(blob, read, units + units / 4, units, pattern) == 0);
++		CU_ASSERT(ut_io(blob, writes[i], units, units, pattern) == 0);
++		CU_ASSERT(ut_io(blob, read, units, units, pattern) == 0);
++	}
++
++	/* In one write, from another thread than the metadata's. */
++	ut_remap(blob, 1);
++	set_thread(1);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, units, units, 'w') == -EIO);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, units, units, 'w') == 0);
++	set_thread(0);
++	CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == 0);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, units, units, 'w') == 0);
++	/* And a trim gives it back again, as any other. */
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_UNMAP, units, units, 0) == 0);
++	CU_ASSERT(spdk_blob_get_cluster_lba(blob, 1) == 0);
++
++	ut_blob_close_and_delete(bs, blob);
++}
++
++/* The loss outlives a restart, clean or not, until the last block is written; no longer. */
++static void
++blob_lost_cluster_reload(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	uint64_t units = bs->io_units_per_cluster;
++	struct spdk_blob *blob = ut_lost_blob_create(bs, 4);
++	spdk_blob_id blobid = spdk_blob_get_id(blob);
++	bool dirty;
++
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, 4 * units, 'o') == 0);
++	ut_remap(blob, 1);
++	ut_remap(blob, 3);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, units, units - 1, 'n') == 0);
++
++	for (dirty = false;; dirty = true) {
++		if (dirty) {
++			ut_bs_dirty_load(&bs, NULL);
++		} else {
++			spdk_blob_close(blob, blob_op_complete, NULL);
++			poll_threads();
++			ut_bs_reload(&bs, NULL);
++		}
++		blob = ut_blob_reopen(bs, blobid);
++		CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == 2);
++		/* Which blocks were written is not remembered. */
++		CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, units, 1, 'n') == -EIO);
++		CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 3 * units, 1, 'o') == -EIO);
++		CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 2 * units, units, 'o') == 0);
++		if (dirty) {
++			break;
++		}
++	}
++
++	/* Acknowledged whole, it stays so. */
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, units, units, 'n') == 0);
++	ut_bs_dirty_load(&bs, NULL);
++	blob = ut_blob_reopen(bs, blobid);
++	CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == 1);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, units, units, 'n') == 0);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 3 * units, 1, 'o') == -EIO);
++
++	/* Moved again: lost at the new place, forgotten at the first one. */
++	ut_remap(blob, 3);
++	CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == 1);
++	CU_ASSERT(blob->num_lost_clusters == 1);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 3 * units, units, 'n') == 0);
++	ut_bs_dirty_load(&bs, NULL);
++	blob = ut_blob_reopen(bs, blobid);
++	CU_ASSERT(blob->num_lost_clusters == 0);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 3 * units, units, 'n') == 0);
++
++	ut_blob_close_and_delete(bs, blob);
++	g_blob = NULL;
++}
++
++/*
++ * The device stops at each of the operations of a remap in turn, then comes back after a crash.
++ * The cluster is where it was, with its data, or at its new place and unreadable: never at the
++ * new place and readable. No cluster is out of use after the load.
++ */
++static void
++blob_remap_power_failure(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	uint64_t units = bs->io_units_per_cluster;
++	struct spdk_blob *blob = ut_lost_blob_create(bs, 2);
++	spdk_blob_id blobid = spdk_blob_get_id(blob);
++	struct spdk_power_failure_thresholds thresholds = {};
++	uint64_t old_lba, new_lba, free_clusters;
++	uint32_t moved = 0, kept = 0;
++	int remap_rc = 1;
++
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, units, 'o') == 0);
++	old_lba = spdk_blob_get_cluster_lba(blob, 0);
++	free_clusters = spdk_bs_free_cluster_count(bs);
++
++	for (thresholds.general_threshold = 1; remap_rc != 0; thresholds.general_threshold++) {
++		dev_reset_power_failure_counters();
++		dev_set_power_failure_thresholds(thresholds);
++		new_lba = ut_remap_start(blob, 0);
++		poll_threads();
++		remap_rc = g_bserrno;
++		CU_ASSERT(g_num_remapped == (remap_rc == 0));
++		CU_ASSERT(spdk_blob_get_cluster_lba(blob, 0) == (remap_rc == 0 ? new_lba : old_lba));
++		dev_reset_power_failure_event();
++
++		ut_bs_dirty_load(&bs, NULL);
++		blob = ut_blob_reopen(bs, blobid);
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++		if (spdk_blob_get_cluster_lba(blob, 0) == new_lba) {
++			CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == 1);
++			CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 0, 1, 'S') == -EIO);
++			moved++;
++			/* Back to the start: written, and moved to where it was. */
++			CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, units, 'o') == 0);
++			CU_ASSERT(blob->num_lost_clusters == 0);
++			old_lba = new_lba;
++		} else {
++			CU_ASSERT(spdk_blob_get_cluster_lba(blob, 0) == old_lba);
++			CU_ASSERT(blob->num_lost_clusters == 0);
++			CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 0, units, 'o') == 0);
++			kept++;
++		}
++		SPDK_CU_ASSERT_FATAL(thresholds.general_threshold < 100);
++	}
++	CU_ASSERT(moved > 0);
++	CU_ASSERT(kept > 0);
++
++	ut_blob_close_and_delete(bs, blob);
++	g_blob = NULL;
++}
++
++/*
++ * Evariops 0092: a remap keeps the clusters of the dead band from the allocator until the next
++ * load, clean or not: a clean one took them for used by some blob, at every load from then on.
++ */
++static void
++blob_quarantine_ends_with_the_next_load(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	uint64_t units = bs->io_units_per_cluster;
++	struct spdk_blob *blob = ut_lost_blob_create(bs, 2);
++	spdk_blob_id blobid = spdk_blob_get_id(blob);
++	uint64_t free_clusters, old_lba, new_lba = 0;
++	int i;
++
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, 2 * units, 'o') == 0);
++	free_clusters = spdk_bs_free_cluster_count(bs);
++	for (i = 0; i < 2; i++) {
++		ut_remap(blob, 0);
++		ut_remap(blob, 0);
++		ut_remap(blob, 1);
++		CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, 2 * units, 'n') == 0);
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 3);
++		if (i == 0) {
++			spdk_blob_close(blob, blob_op_complete, NULL);
++			poll_threads();
++			ut_bs_reload(&bs, NULL);
++		} else {
++			ut_bs_dirty_load(&bs, NULL);
++		}
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++		blob = ut_blob_reopen(bs, blobid);
++		CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 0, 2 * units, 'n') == 0);
++	}
++
++	/* The outcome of a commit is not known: the load looks at the extents to tell which of the
++	 * two clusters is in use, even though the unload was clean. */
++	old_lba = spdk_blob_get_cluster_lba(blob, 0);
++	g_ut_held_lba = bs_md_page_to_lba(bs, g_use_extent_table ? *bs_cluster_to_extent_page(blob, 0) :
++					  bs_blobid_to_page(blobid));
++	CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, 0, bs_cluster_to_lba(bs, bs->total_clusters),
++			&new_lba) == 0);
++	bs->dev->write = ut_dev_write_failing;
++	g_ut_failing_writes = 2;
++	CU_ASSERT(spdk_blob_relocate_commit(blob, 0, old_lba, new_lba, blob_op_complete, NULL) == 0);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -EIO);
++	CU_ASSERT(g_ut_failing_writes == 0);
++	bs->dev->write = dev_write;
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 1);
++	/* Nothing is written that would settle it. */
++	blob->state = SPDK_BLOB_STATE_CLEAN;
++	spdk_blob_close(blob, blob_op_complete, NULL);
++	poll_threads();
++	ut_bs_reload(&bs, NULL);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++	blob = ut_blob_reopen(bs, blobid);
++	/* Whichever it is, the allocator does not have it. */
++	CU_ASSERT(spdk_bit_pool_is_allocated(bs->used_clusters,
++					     bs_lba_to_cluster(bs, spdk_blob_get_cluster_lba(blob, 0))));
++
++	ut_blob_close_and_delete(bs, blob);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters + 2);
++	g_blob = NULL;
++}
++
++/* The list is on the media before the extent is: of what the device had not flushed when power
++ * was cut, it may keep the extent alone. */
++static uint8_t *g_ut_cut_image;
++
++static void
++ut_dev_write_cut(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, void *payload,
++		 uint64_t lba, uint32_t lba_count, struct spdk_bs_dev_cb_args *cb_args)
++{
++	if (lba == g_ut_held_lba) {
++		memcpy(g_ut_cut_image, g_ut_durable, DEV_BUFFER_SIZE);
++		memcpy(&g_ut_cut_image[lba * dev->blocklen], payload, (size_t)lba_count * dev->blocklen);
++	}
++	dev_write(dev, channel, payload, lba, lba_count, cb_args);
++}
++
++static void
++blob_remap_lists_before_it_moves(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	uint64_t units = bs->io_units_per_cluster, new_lba;
++	struct spdk_blob *blob;
++	spdk_blob_id blobid;
++
++	if (!g_use_extent_table) {
++		/* The list and the extents are in one page chain. */
++		return;
++	}
++
++	blob = ut_lost_blob_create(bs, 2);
++	blobid = spdk_blob_get_id(blob);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, units, 'o') == 0);
++
++	g_ut_durable = malloc(DEV_BUFFER_SIZE);
++	g_ut_cut_image = malloc(DEV_BUFFER_SIZE);
++	SPDK_CU_ASSERT_FATAL(g_ut_durable != NULL && g_ut_cut_image != NULL);
++	memcpy(g_ut_durable, g_dev_buffer, DEV_BUFFER_SIZE);
++	g_ut_held_lba = bs_md_page_to_lba(bs, *bs_cluster_to_extent_page(blob, 0));
++	bs->dev->flush = ut_dev_flush_durable;
++	bs->dev->write = ut_dev_write_cut;
++	new_lba = ut_remap(blob, 0);
++
++	memcpy(g_dev_buffer, g_ut_cut_image, DEV_BUFFER_SIZE);
++	ut_bs_dirty_load(&bs, NULL);
++	blob = ut_blob_reopen(bs, blobid);
++	CU_ASSERT(spdk_blob_get_cluster_lba(blob, 0) == new_lba);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 0, 1, 'S') == -EIO);
++
++	free(g_ut_durable);
++	g_ut_durable = NULL;
++	free(g_ut_cut_image);
++	g_ut_cut_image = NULL;
++	ut_blob_close_and_delete(bs, blob);
++	g_blob = NULL;
++}
++
++/* More clusters than a metadata page lists, in one remap; half of them written back. */
++static void
++blob_remap_many_clusters(void)
++{
++	struct spdk_blob_store *bs;
++	struct spdk_bs_opts bs_opts;
++	struct spdk_blob *blob;
++	struct spdk_blob_opts opts;
++	struct spdk_blob_remap *moves;
++	spdk_blob_id blobid;
++	const uint32_t num = 1200;
++	uint64_t units;
++	uint32_t i;
++
++	if (g_phys_blocklen != 4096) {
++		/* The metadata would take more than the device. */
++		return;
++	}
++
++	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
++	bs_opts.cluster_sz = 16384;
++	spdk_bs_init(init_dev(), &bs_opts, bs_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
++	bs = g_bs;
++	units = bs->io_units_per_cluster;
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.num_clusters = num;
++	blob = ut_blob_create_and_open(bs, &opts);
++	blobid = spdk_blob_get_id(blob);
++	moves = calloc(num, sizeof(*moves));
++	SPDK_CU_ASSERT_FATAL(moves != NULL);
++	for (i = 0; i < num; i++) {
++		moves[i].cluster_num = i;
++		moves[i].old_lba = spdk_blob_get_cluster_lba(blob, i);
++		CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, 0, bs_cluster_to_lba(bs, bs->total_clusters),
++				&moves[i].new_lba) == 0);
++	}
++	CU_ASSERT(spdk_blob_remap_lost_clusters(blob, moves, num, ut_remap_complete, NULL) == 0);
++	free(moves);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(g_num_remapped == num);
++	CU_ASSERT(blob->active.num_pages > 2);
++	CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == num);
++
++	ut_bs_dirty_load(&bs, NULL);
++	blob = ut_blob_reopen(bs, blobid);
++	CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == num);
++	for (i = 0; i < num; i += 2) {
++		CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, i * units, units, 'n') == 0);
++	}
++	ut_bs_dirty_load(&bs, NULL);
++	blob = ut_blob_reopen(bs, blobid);
++	CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == num / 2);
++	for (i = 0; i < num; i++) {
++		CU_ASSERT(spdk_blob_is_cluster_lost(blob, i) == (i % 2 == 1));
++	}
++
++	ut_blob_close_and_delete(bs, blob);
++	spdk_bs_unload(bs, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	g_bs = NULL;
++	g_blob = NULL;
++}
++
++/* A shrink forgets the clusters it drops, once it is durable; a grow brings new ones. */
++static void
++blob_lost_cluster_resize(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	uint64_t units = bs->io_units_per_cluster;
++	struct spdk_blob *blob = ut_lost_blob_create(bs, 4);
++	spdk_blob_id blobid = spdk_blob_get_id(blob);
++	uint64_t free_clusters;
++
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, 4 * units, 'o') == 0);
++	ut_remap(blob, 1);
++	ut_remap(blob, 3);
++	free_clusters = spdk_bs_free_cluster_count(bs);
++
++	/* Back to its size before the metadata was synced: it has its clusters still. */
++	spdk_blob_resize(blob, 2, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == 1);
++	spdk_blob_resize(blob, 4, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(spdk_blob_get_num_lost_clusters(blob) == 2);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 3 * units, 1, 'S') == -EIO);
++
++	spdk_blob_resize(blob, 2, blob_op_complete, NULL);
++	poll_threads();
++	spdk_blob_sync_md(blob, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(blob->num_lost_clusters == 1);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters + 2);
++	spdk_blob_resize(blob, 4, blob_op_complete, NULL);
++	poll_threads();
++	spdk_blob_sync_md(blob, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 3 * units, units, 0) == 0);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 3 * units, 1, 'n') == 0);
++
++	ut_bs_dirty_load(&bs, NULL);
++	blob = ut_blob_reopen(bs, blobid);
++	CU_ASSERT(blob->num_lost_clusters == 1);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 3 * units, 1, 'n') == 0);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, units, 1, 'S') == -EIO);
++
++	ut_blob_close_and_delete(bs, blob);
++	g_blob = NULL;
++}
++
++/* What would share a lost cluster, or carry it elsewhere, is refused; so is the remap of clusters
++ * that others share, or of a blob nobody may write. */
++static void
++blob_lost_cluster_refusals(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	uint64_t units = bs->io_units_per_cluster;
++	struct spdk_blob *blob = ut_lost_blob_create(bs, 2), *snapshot;
++	spdk_blob_id blobid = spdk_blob_get_id(blob), snapshotid;
++	struct spdk_blob_remap move = { .cluster_num = 0 };
++	struct spdk_io_channel *channel = spdk_bs_alloc_io_channel(bs);
++
++	SPDK_CU_ASSERT_FATAL(channel != NULL);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, 2 * units, 'o') == 0);
++	spdk_bs_create_snapshot(bs, blobid, NULL, blob_op_with_id_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	snapshotid = g_blobid;
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, units, 'n') == 0);
++	ut_remap(blob, 0);
++
++	spdk_bs_create_snapshot(bs, blobid, NULL, blob_op_with_id_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -ENODATA);
++	spdk_bs_inflate_blob(bs, channel, blobid, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -ENODATA);
++	spdk_bs_blob_decouple_parent(bs, channel, blobid, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -ENODATA);
++	CU_ASSERT(spdk_blob_relocate_commit(blob, 0, spdk_blob_get_cluster_lba(blob, 0), 1,
++					    blob_op_complete, NULL) == -ENODATA);
++	/* A cluster it reads from its parent is not concerned. */
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, units, units, 'o') == 0);
++	CU_ASSERT(!blob->locked_operation_in_progress);
++
++	snapshot = ut_blob_reopen(bs, snapshotid);
++	move.old_lba = move.new_lba = spdk_blob_get_cluster_lba(snapshot, 0);
++	CU_ASSERT(spdk_blob_remap_lost_clusters(snapshot, &move, 1, ut_remap_complete, NULL) == -EBUSY);
++	spdk_blob_close(snapshot, blob_op_complete, NULL);
++	poll_threads();
++	move.cluster_num = 2;
++	CU_ASSERT(spdk_blob_remap_lost_clusters(blob, &move, 1, ut_remap_complete, NULL) == -ENOENT);
++	move.cluster_num = 0;
++	CU_ASSERT(spdk_blob_remap_lost_clusters(blob, &move, 0, ut_remap_complete, NULL) == -EINVAL);
++
++	/* Whole again, it goes where the others go. */
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, units, 'n') == 0);
++	spdk_bs_inflate_blob(bs, channel, blobid, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_blob_set_read_only(blob);
++	spdk_blob_sync_md(blob, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(spdk_blob_remap_lost_clusters(blob, &move, 1, ut_remap_complete, NULL) == -EPERM);
++
++	spdk_bs_free_io_channel(channel);
++	poll_threads();
++	ut_blob_close_and_delete(bs, blob);
++	spdk_bs_delete_blob(bs, snapshotid, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	g_blob = NULL;
++}
++
++/* The write that completes a cluster is acknowledged once the metadata has it whole. If that
++ * cannot be written, the write fails, and the cluster is listed until a later sync. */
++static void
++blob_lost_cluster_settle_failure(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	uint64_t units = bs->io_units_per_cluster;
++	struct spdk_blob *blob = ut_lost_blob_create(bs, 2);
++	spdk_blob_id blobid = spdk_blob_get_id(blob);
++
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, units, 'o') == 0);
++	ut_remap(blob, 0);
++	g_ut_held_lba = bs_md_page_to_lba(bs, bs_blobid_to_page(blobid));
++	bs->dev->write = ut_dev_write_failing;
++	g_ut_failing_writes = 1;
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, 0, units, 'n') == -EIO);
++	CU_ASSERT(g_ut_failing_writes == 0);
++	bs->dev->write = dev_write;
++	CU_ASSERT(spdk_blob_is_cluster_lost(blob, 0));
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 0, units, 'n') == 0);
++
++	spdk_blob_sync_md(blob, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(!spdk_blob_is_cluster_lost(blob, 0));
++	ut_bs_dirty_load(&bs, NULL);
++	blob = ut_blob_reopen(bs, blobid);
++	CU_ASSERT(blob->num_lost_clusters == 0);
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, 0, units, 'n') == 0);
++
++	ut_blob_close_and_delete(bs, blob);
++	g_blob = NULL;
++}
++
+ static void
+ blob_thin_prov_alloc_extpage_concurrently(void)
+ {
+@@ -11601,6 +12221,7 @@ main(int argc, char **argv)
+ 				 suite_bs_cleanup);
+ 
+ 		CU_ADD_TEST(suite, blob_init);
++		CU_ADD_TEST(suite, blob_remap_many_clusters);
+ 		CU_ADD_TEST(suite_bs, blob_open);
+ 		CU_ADD_TEST(suite_bs, blob_create);
+ 		CU_ADD_TEST(suite_bs, blob_create_loop);
+@@ -11671,6 +12292,14 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_relocate_frees_old_cluster_once_extent_is_durable);
+ 		CU_ADD_TEST(suite_bs, blob_relocate_commit_failure_restores_the_extent);
+ 		CU_ADD_TEST(suite_bs, blob_delete_is_durable_before_its_clusters_are_reused);
++		CU_ADD_TEST(suite_bs, blob_lost_cluster_io);
++		CU_ADD_TEST(suite_bs, blob_lost_cluster_reload);
++		CU_ADD_TEST(suite_bs, blob_remap_power_failure);
++		CU_ADD_TEST(suite_bs, blob_remap_lists_before_it_moves);
++		CU_ADD_TEST(suite_bs, blob_quarantine_ends_with_the_next_load);
++		CU_ADD_TEST(suite_bs, blob_lost_cluster_resize);
++		CU_ADD_TEST(suite_bs, blob_lost_cluster_refusals);
++		CU_ADD_TEST(suite_bs, blob_lost_cluster_settle_failure);
+ 		CU_ADD_TEST(suite_bs, blob_thin_prov_unmap_update_extpage_ordered);
+ 		CU_ADD_TEST(suite, bs_load_iter_test);
+ 		CU_ADD_TEST(suite_bs, blob_snapshot_rw);

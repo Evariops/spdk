@@ -45,16 +45,20 @@ SPDK_BDEV_MODULE_REGISTER(tier, &tier_if)
 /* All composites on this node. */
 static TAILQ_HEAD(, vbdev_tier) g_tier_nodes = TAILQ_HEAD_INITIALIZER(g_tier_nodes);
 
-/* Per-IO context. For a mirrored md write we fan out to 2 bands and complete the
- * original only when the LAST leg is done — never while a submitted leg is in
- * flight, since the leg callback holds cb_arg == orig_io. */
+/* Per-IO context. An operation is cut into legs, one per mirror of the metadata it covers
+ * and one per band of the data, submitted in order from a cursor so that one short of
+ * bdev_ios stops there and goes on later. The original completes with the LAST leg, never
+ * while one is in flight: the leg callback holds cb_arg == orig_io. */
 struct tier_bdev_io {
 	struct spdk_io_channel	*ch;
-	int			remaining;	/* outstanding legs (1 for concat, 2 for md mirror write) */
-	uint8_t			good_legs;	/* legs completed successfully (md mirror fan-out) */
+	int			remaining;	/* legs in flight, plus one while the cursor moves */
+	uint64_t		pos;		/* next composite block without a leg */
+	uint8_t			md_leg;		/* next mirror for the metadata at pos: 0, 1 */
+	uint8_t			md_good;	/* mirrors that took the metadata part */
 	bool			md_retry_done;	/* at most one mirror-failover retry per md read */
-	bool			submit_failed;	/* a leg SUBMISSION failed (no degrade; orig fails) */
-	enum spdk_bdev_io_status status;	/* worst-of across legs */
+	uint32_t		md_read_band;	/* the mirror an md read went to */
+	bool			failed;		/* a part with no other copy failed */
+	struct spdk_bdev_io_wait_entry	io_wait;
 };
 
 static void vbdev_tier_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io);
@@ -132,10 +136,6 @@ vbdev_tier_clear_usage_provider(struct vbdev_tier *t)
  * I/O completion
  * -------------------------------------------------------------------------- */
 
-static int tier_submit_leg(struct vbdev_tier *t, struct tier_io_channel *tch,
-			   struct spdk_bdev_io *bdev_io, struct tier_band *band,
-			   uint64_t base_phys);
-
 /* Map a base bdev back to its band (leg completions only carry the base bdev_io). */
 static struct tier_band *
 tier_band_by_base_bdev(struct vbdev_tier *t, struct spdk_bdev *base)
@@ -197,11 +197,6 @@ tier_leg_channel_release(struct vbdev_tier *t, struct tier_io_channel *tch,
  * funneled through spdk_thread_send_msg. The message re-resolves the composite
  * through g_tier_nodes, never through captured pointers, so a composite torn
  * down while the message was in flight is simply skipped. */
-struct tier_degrade_msg {
-	struct vbdev_tier	*t;
-	uint32_t		band_id;
-};
-
 static bool
 tier_node_is_live(const struct vbdev_tier *t)
 {
@@ -218,49 +213,42 @@ tier_node_is_live(const struct vbdev_tier *t)
 static void
 tier_degrade_persist_msg(void *arg)
 {
-	struct tier_degrade_msg *m = arg;
-	struct vbdev_tier *t = m->t;
+	struct vbdev_tier *t = arg;
 
-	if (tier_node_is_live(t) && t->registered) {
+	if (tier_node_is_live(t) && t->sb_ready) {
 		tier_sb_write_all(t, tier_sb_persist_cb, NULL);
 	}
-	free(m);
 }
 
-/* A WRITE/UNMAP/WRITE_ZEROES/FLUSH to a mirrored-md leg that does NOT land while
- * the sibling leg DID leaves the two metadata copies divergent and both ACTIVE:
- * resync_md only targets DEGRADED legs, so it would never repair them, and a
- * reboot could prefer the stale copy. Degrade the failing leg and persist.
- * Idempotent. May run on any reactor: of two reactors whose writes fail together, the one
- * whose compare-and-swap degrades the leg logs and persists, once. The persist is funneled
- * to t->thread. */
+/* Take the metadata mirror `leg` for the one that is down; false if the other one is, or
+ * this one already. Before its state changes: an operation that finds the state DEGRADED
+ * must find md_down set. */
+static bool
+tier_md_take_down(struct vbdev_tier *t, const struct tier_band *leg)
+{
+	uint32_t none = UINT32_MAX;
+
+	return __atomic_compare_exchange_n(&t->md_down, &none, leg->band_id, false,
+					   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* A write, unmap, write-zeroes or flush that did not land on one mirror of the metadata,
+ * while the other may hold it: degrade the mirror, or reads could prefer it. One mirror
+ * at a time, whichever of the reactors failing on them comes first: with both degraded
+ * nothing would serve the metadata, nor be left to resync from. The last one stays, and
+ * the operations it fails are failed to the host. */
 static void
 tier_degrade_md_leg(struct vbdev_tier *t, struct tier_band *leg)
 {
-	if (leg == NULL || !tier_band_degrade(leg)) {
+	if (tier_md_other_leg(t, leg) == NULL || !tier_md_take_down(t, leg)) {
 		return;
 	}
+	tier_band_degrade(leg);
 	SPDK_ERRLOG("tier '%s': md write failed on band %u — degrading leg\n",
 		    t->bdev.name, leg->band_id);
-	if (!t->registered) {
-		return;
-	}
-	if (spdk_get_thread() == t->thread) {
-		tier_sb_write_all(t, tier_sb_persist_cb, NULL);
-		return;
-	}
-	struct tier_degrade_msg *m = calloc(1, sizeof(*m));
-	if (m == NULL) {
-		/* The RAM state is DEGRADED (reads/fan-outs already avoid the leg);
-		 * the next SB persist from any path records it durably. */
-		SPDK_ERRLOG("tier '%s': cannot queue DEGRADED persist for band %u (out "
-			    "of memory) — will persist with the next SB write\n",
-			    t->bdev.name, leg->band_id);
-		return;
-	}
-	m->t = t;
-	m->band_id = leg->band_id;
-	spdk_thread_send_msg(t->thread, tier_degrade_persist_msg, m);
+	/* The operation that failed here records it before it is acknowledged; one that
+	 * fails altogether leaves it to this. */
+	spdk_thread_send_msg(t->thread, tier_degrade_persist_msg, t);
 }
 
 /* True iff `band` is an md-mirror leg and the base-physical offset `base_phys`
@@ -276,69 +264,106 @@ tier_leg_is_md(const struct vbdev_tier *t, const struct tier_band *band, uint64_
 }
 
 static void
+tier_md_ack(void *arg)
+{
+	spdk_bdev_io_complete(arg, SPDK_BDEV_IO_STATUS_SUCCESS);
+}
+
+static void
+tier_md_nack(void *arg)
+{
+	spdk_bdev_io_complete(arg, SPDK_BDEV_IO_STATUS_FAILED);
+}
+
+static void
+tier_md_down_recorded(void *cb_arg, int rc)
+{
+	struct spdk_bdev_io *orig_io = cb_arg;
+
+	spdk_thread_send_msg(spdk_bdev_io_get_thread(orig_io), rc == 0 ? tier_md_ack : tier_md_nack,
+			     orig_io);
+}
+
+/* On the composite's thread. The original I/O keeps the composite alive. */
+static void
+tier_md_record_down(void *arg)
+{
+	struct spdk_bdev_io *orig_io = arg;
+	struct vbdev_tier *t = SPDK_CONTAINEROF(orig_io->bdev, struct vbdev_tier, bdev);
+	int rc = 0;
+
+	if (!__atomic_load_n(&t->md_down_durable, __ATOMIC_ACQUIRE)) {
+		rc = tier_sb_write_all(t, tier_md_down_recorded, orig_io);
+		if (rc == 0) {
+			return;
+		}
+	}
+	tier_md_down_recorded(orig_io, rc);
+}
+
+/* Drop one reference of remaining; the last completes the original. */
+static void
+tier_io_put(struct spdk_bdev_io *orig_io)
+{
+	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)orig_io->driver_ctx;
+	struct vbdev_tier *t = SPDK_CONTAINEROF(orig_io->bdev, struct vbdev_tier, bdev);
+	bool ok;
+
+	if (--io_ctx->remaining > 0) {
+		return;
+	}
+	/* The metadata part succeeds when a mirror took it, raid1 semantics: the other was
+	 * degraded. Every other part must have succeeded. */
+	ok = !io_ctx->failed;
+	if (orig_io->type != SPDK_BDEV_IO_TYPE_READ &&
+	    orig_io->u.bdev.offset_blocks < t->md_num_blocks && io_ctx->md_good == 0) {
+		ok = false;
+	}
+	/* The metadata is on one mirror only. Acknowledge it once a durable superblock says
+	 * which, writing one if none does yet: there may have been no other disk to write it
+	 * to so far. If it cannot be written, the operation is failed. */
+	if (ok && io_ctx->md_good == 1 &&
+	    __atomic_load_n(&t->md_down, __ATOMIC_ACQUIRE) != UINT32_MAX &&
+	    !__atomic_load_n(&t->md_down_durable, __ATOMIC_ACQUIRE)) {
+		spdk_thread_send_msg(t->thread, tier_md_record_down, orig_io);
+		return;
+	}
+	spdk_bdev_io_complete(orig_io, ok ? SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_FAILED);
+}
+
+static void tier_read(void *arg);
+
+static void
 _tier_leg_complete(struct spdk_bdev_io *leg_io, bool success, void *cb_arg)
 {
 	struct spdk_bdev_io *orig_io = cb_arg;
 	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)orig_io->driver_ctx;
 	struct vbdev_tier *t = SPDK_CONTAINEROF(orig_io->bdev, struct vbdev_tier, bdev);
-	struct tier_io_channel *leg_tch = spdk_io_channel_get_ctx(io_ctx->ch);
 	struct spdk_bdev *leg_bdev = leg_io->bdev;	/* for accounting after free_io */
-	bool md_range = vbdev_tier_is_md_range(t, orig_io->u.bdev.offset_blocks,
-					       orig_io->u.bdev.num_blocks);
+	struct tier_band *band = tier_band_by_base_bdev(t, leg_bdev);
+	/* Classify THIS leg from its own base offset, not orig_io's range. */
+	bool leg_md = tier_leg_is_md(t, band, leg_io->u.bdev.offset_blocks);
 
-	if (success) {
-		io_ctx->good_legs++;
+	if (orig_io->type == SPDK_BDEV_IO_TYPE_READ) {
+		io_ctx->failed = !success;
+	} else if (!leg_md) {
+		io_ctx->failed |= !success;
+	} else if (success) {
+		io_ctx->md_good++;
 	} else {
-		struct tier_band *fb = tier_band_by_base_bdev(t, leg_io->bdev);
-		/* Classify THIS leg from its own base offset, not orig_io's range. */
-		bool leg_md = tier_leg_is_md(t, fb, leg_io->u.bdev.offset_blocks);
-
-		if (leg_md && orig_io->type == SPDK_BDEV_IO_TYPE_READ && !io_ctx->md_retry_done) {
-			/* Async media error on one md leg — the mirror holds a healthy
-			 * copy; fail over instead of failing the read. */
-			struct tier_band *alt = tier_md_other_leg(t, fb);
-
-			if (alt != NULL && alt != fb && tier_band_state(alt) == TIER_BAND_ACTIVE &&
-			    alt->desc != NULL) {
-				struct tier_io_channel *tch = spdk_io_channel_get_ctx(io_ctx->ch);
-
-				io_ctx->md_retry_done = true;
-				spdk_bdev_free_io(leg_io);
-				tier_leg_channel_release(t, leg_tch, leg_bdev);
-				if (tier_submit_leg(t, tch, orig_io, alt,
-						    t->sb_blocks + orig_io->u.bdev.offset_blocks) == 0) {
-					return;	/* retry in flight; completion re-enters here */
-				}
-				/* The retry submission failed and leg_io is ALREADY freed.
-				 * Complete the (single-leg) md read as failed here and return —
-				 * falling through would free leg_io a second time. */
-				io_ctx->status = SPDK_BDEV_IO_STATUS_FAILED;
-				if (--io_ctx->remaining == 0) {
-					spdk_bdev_io_complete(orig_io, io_ctx->status);
-				}
-				return;
-			}
-		}
-		if (leg_md && orig_io->type != SPDK_BDEV_IO_TYPE_READ) {
-			/* A failed md-mirror WRITE/mgmt leg diverges — degrade + persist. */
-			tier_degrade_md_leg(t, fb);
-		}
-		io_ctx->status = SPDK_BDEV_IO_STATUS_FAILED;
+		tier_degrade_md_leg(t, band);
 	}
 	spdk_bdev_free_io(leg_io);
-	tier_leg_channel_release(t, leg_tch, leg_bdev);
+	tier_leg_channel_release(t, spdk_io_channel_get_ctx(io_ctx->ch), leg_bdev);
 
-	if (--io_ctx->remaining == 0) {
-		/* An md-mirror WRITE/mgmt op succeeds when at least one leg persisted it
-		 * (the failed leg was degraded above — raid1 semantics). A leg whose
-		 * SUBMISSION failed got no data and no degrade, so the orig must fail. */
-		if (md_range && orig_io->type != SPDK_BDEV_IO_TYPE_READ &&
-		    io_ctx->good_legs > 0 && !io_ctx->submit_failed) {
-			spdk_bdev_io_complete(orig_io, SPDK_BDEV_IO_STATUS_SUCCESS);
-			return;
-		}
-		spdk_bdev_io_complete(orig_io, io_ctx->status);
+	if (!success && leg_md && orig_io->type == SPDK_BDEV_IO_TYPE_READ && !io_ctx->md_retry_done) {
+		/* The other mirror holds the metadata too: fail over instead of failing the
+		 * read. */
+		io_ctx->md_retry_done = true;
+		tier_read(orig_io);
+		return;
 	}
+	tier_io_put(orig_io);
 }
 
 static void
@@ -356,13 +381,14 @@ tier_init_ext_io_opts(struct spdk_bdev_io *bdev_io, struct spdk_bdev_ext_io_opts
  * I/O submission — translate composite LBA -> band(s)
  * -------------------------------------------------------------------------- */
 
-/* Submit one leg of the original I/O (any supported type) to a band at the given
- * base-physical offset. */
+/* Submit num_blocks of the original I/O (any supported type) to a band at the given
+ * base-physical offset. A read or a write is one leg of its whole range. */
 static int
-tier_submit_leg(struct vbdev_tier *t, struct tier_io_channel *tch, struct spdk_bdev_io *bdev_io,
-		struct tier_band *band, uint64_t base_phys)
+tier_submit_leg(struct tier_io_channel *tch, struct spdk_bdev_io *bdev_io,
+		struct tier_band *band, uint64_t base_phys, uint64_t num_blocks)
 {
 	struct spdk_io_channel *base_ch = tch->base_ch[band->band_id];
+	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)bdev_io->driver_ctx;
 	struct spdk_bdev_ext_io_opts io_opts;
 	int rc;
 
@@ -375,174 +401,124 @@ tier_submit_leg(struct vbdev_tier *t, struct tier_io_channel *tch, struct spdk_b
 	case SPDK_BDEV_IO_TYPE_READ:
 		tier_init_ext_io_opts(bdev_io, &io_opts);
 		rc = spdk_bdev_readv_blocks_ext(band->desc, base_ch, bdev_io->u.bdev.iovs,
-						bdev_io->u.bdev.iovcnt, base_phys,
-						bdev_io->u.bdev.num_blocks, _tier_leg_complete,
-						bdev_io, &io_opts);
+						bdev_io->u.bdev.iovcnt, base_phys, num_blocks,
+						_tier_leg_complete, bdev_io, &io_opts);
 		break;
 	case SPDK_BDEV_IO_TYPE_WRITE:
 		tier_init_ext_io_opts(bdev_io, &io_opts);
 		rc = spdk_bdev_writev_blocks_ext(band->desc, base_ch, bdev_io->u.bdev.iovs,
-						 bdev_io->u.bdev.iovcnt, base_phys,
-						 bdev_io->u.bdev.num_blocks, _tier_leg_complete,
-						 bdev_io, &io_opts);
+						 bdev_io->u.bdev.iovcnt, base_phys, num_blocks,
+						 _tier_leg_complete, bdev_io, &io_opts);
 		break;
 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
-		rc = spdk_bdev_write_zeroes_blocks(band->desc, base_ch, base_phys,
-						   bdev_io->u.bdev.num_blocks,
+		rc = spdk_bdev_write_zeroes_blocks(band->desc, base_ch, base_phys, num_blocks,
 						   _tier_leg_complete, bdev_io);
 		break;
 	case SPDK_BDEV_IO_TYPE_UNMAP:
-		rc = spdk_bdev_unmap_blocks(band->desc, base_ch, base_phys,
-					    bdev_io->u.bdev.num_blocks,
+		rc = spdk_bdev_unmap_blocks(band->desc, base_ch, base_phys, num_blocks,
 					    _tier_leg_complete, bdev_io);
 		break;
 	case SPDK_BDEV_IO_TYPE_FLUSH:
-		rc = spdk_bdev_flush_blocks(band->desc, base_ch, base_phys,
-					    bdev_io->u.bdev.num_blocks,
+		rc = spdk_bdev_flush_blocks(band->desc, base_ch, base_phys, num_blocks,
 					    _tier_leg_complete, bdev_io);
 		break;
 	default:
 		return -EINVAL;
 	}
 	if (rc == 0) {
+		io_ctx->remaining++;
 		/* Gate this reactor's channel put on the leg's completion. */
 		tch->inflight[band->band_id]++;
 	}
 	return rc;
 }
 
-/* Fan an md-region WRITE / WRITE_ZEROES / UNMAP / FLUSH out to every ACTIVE md
- * leg. Once one leg is submitted, the orig_io completes ONLY from
- * _tier_leg_complete — a later submission failure just drops that leg's count.
- * Returns 0 if at least one leg is in flight, -errno if none was submitted. */
+/* A leg found no bdev_io: run fn(orig_io) when there is one. Nothing failed, and above all
+ * no mirror is to be degraded for it. */
 static int
-tier_route_md_fanout(struct vbdev_tier *t, struct tier_io_channel *tch,
-		     struct spdk_bdev_io *bdev_io)
+tier_wait_for_bdev_io(struct tier_io_channel *tch, struct spdk_bdev_io *orig_io,
+		      struct tier_band *band, spdk_bdev_io_wait_cb fn)
 {
-	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)bdev_io->driver_ctx;
-	struct tier_band *legs[2];
-	struct tier_band *failed[2];
-	struct tier_band *a = vbdev_tier_band_by_id(t, t->md_mirror_a);
-	struct tier_band *b = vbdev_tier_band_by_id(t, t->md_mirror_b);
-	int nlegs = 0, submitted = 0, nfailed = 0, i, rc = -EIO;
+	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)orig_io->driver_ctx;
 
-	if (a != NULL && tier_band_state(a) == TIER_BAND_ACTIVE) {
-		legs[nlegs++] = a;
-	}
-	if (b != NULL && tier_band_state(b) == TIER_BAND_ACTIVE) {
-		legs[nlegs++] = b;
-	}
-	if (nlegs == 0) {
-		return -EIO;
-	}
-	io_ctx->remaining = nlegs;
-	for (i = 0; i < nlegs; i++) {
-		rc = tier_submit_leg(t, tch, bdev_io, legs[i],
-				     t->sb_blocks + bdev_io->u.bdev.offset_blocks);
-		if (rc != 0) {
-			io_ctx->status = SPDK_BDEV_IO_STATUS_FAILED;
-			io_ctx->submit_failed = true;
-			io_ctx->remaining--;
-			failed[nfailed++] = legs[i];
-		} else {
-			submitted++;
-		}
-	}
-	if (submitted == 0) {
-		return rc;	/* nothing in flight; caller completes/requeues, no leg wrote */
-	}
-	/* A sibling leg is in flight and WILL write the new md data, so any md leg that
-	 * failed to submit now diverges from it — degrade it. Otherwise both legs stay
-	 * ACTIVE, resync_md (DEGRADED-only) never repairs the silent divergence, and a
-	 * reboot could prefer the stale copy. */
-	for (i = 0; i < nfailed; i++) {
-		tier_degrade_md_leg(t, failed[i]);
-	}
-	return 0;
+	io_ctx->io_wait.bdev = spdk_bdev_desc_get_bdev(band->desc);
+	io_ctx->io_wait.cb_fn = fn;
+	io_ctx->io_wait.cb_arg = orig_io;
+	io_ctx->io_wait.dep_unblock = false;	/* driver_ctx is not zeroed */
+	return spdk_bdev_queue_io_wait(io_ctx->io_wait.bdev, tch->base_ch[band->band_id],
+				       &io_ctx->io_wait);
 }
 
-/* Route a read or write to the band(s) owning [offset, offset+num). Handles the
- * mirrored md region (write -> 2 legs, read -> primary leg) and the concat data
- * region (1 leg). Returns 0 on success (legs submitted), -errno otherwise. */
-static int
-tier_route_rw(struct vbdev_tier *t, struct tier_io_channel *tch, struct spdk_bdev_io *bdev_io,
-	      bool is_write)
+/* The band that serves a read, and where: for the metadata an ACTIVE mirror, the other one
+ * on a retry; the owner of the address for the data. NULL if none does. */
+static struct tier_band *
+tier_read_band(struct vbdev_tier *t, struct spdk_bdev_io *orig_io, uint64_t *base_phys)
 {
-	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)bdev_io->driver_ctx;
-	uint64_t offset = bdev_io->u.bdev.offset_blocks;
-	uint64_t num = bdev_io->u.bdev.num_blocks;
-	struct tier_band *band, *band_b;
+	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)orig_io->driver_ctx;
+	uint64_t offset = orig_io->u.bdev.offset_blocks;
+	uint64_t num = orig_io->u.bdev.num_blocks;
+	uint32_t ids[2] = { t->md_mirror_a, t->md_mirror_b };
+	struct tier_band *band;
 	uint64_t band_off;
-	int rc;
+	int i;
 
-	io_ctx->status = SPDK_BDEV_IO_STATUS_SUCCESS;
-
-	/* Metadata region: RAID1-mirrored across two bands when the composite has ≥2 disks;
-	 * single-copy on the one band when the node has a single disk (band_b == NULL). The md
-	 * maps to base-physical [sb_blocks, sb_blocks+md) on each md band. */
 	if (vbdev_tier_is_md_range(t, offset, num)) {
-		if (!is_write) {
-			band = vbdev_tier_band_by_id(t, t->md_mirror_a);
-			band_b = vbdev_tier_band_by_id(t, t->md_mirror_b);	/* may be NULL: single-band composite */
-			if (band == NULL) {
-				return -EIO;
+		*base_phys = t->sb_blocks + offset;
+		for (i = 0; i < 2; i++) {
+			band = vbdev_tier_band_by_id(t, ids[i]);
+			if (band == NULL || tier_band_state(band) != TIER_BAND_ACTIVE ||
+			    (io_ctx->md_retry_done && ids[i] == io_ctx->md_read_band)) {
+				continue;
 			}
-			/* Prefer an ACTIVE leg; with a mirror, fall back to the secondary.
-			 * (An ASYNC media error on the chosen leg is retried on the mirror
-			 * by _tier_leg_complete.) */
-			struct tier_band *src = band;
-			if (tier_band_state(band) != TIER_BAND_ACTIVE && band_b != NULL &&
-			    tier_band_state(band_b) == TIER_BAND_ACTIVE) {
-				src = band_b;
-			}
-			io_ctx->remaining = 1;
-			rc = tier_submit_leg(t, tch, bdev_io, src, t->sb_blocks + offset);
-			if (rc != 0 && src == band && band_b != NULL &&
-			    tier_band_state(band_b) == TIER_BAND_ACTIVE) {
-				rc = tier_submit_leg(t, tch, bdev_io, band_b, t->sb_blocks + offset);
-			}
-			return rc;
+			io_ctx->md_read_band = ids[i];
+			return band;
 		}
-		/* Write: fan out to every ACTIVE md leg. */
-		return tier_route_md_fanout(t, tch, bdev_io);
+		return NULL;
 	}
 
-	/* Data region: single band. Reject a straddle of band boundary (defensive;
-	 * blobstore cluster I/O is band-aligned). */
 	band = vbdev_tier_band_of_lba(t, offset, &band_off);
 	if (band == NULL) {
-		return -EIO;
+		return NULL;
 	}
 	if (offset + num > band->lba_start + band->num_blocks) {
 		SPDK_ERRLOG("tier: I/O straddles band boundary (off=%" PRIu64 " num=%" PRIu64 ")\n",
 			    offset, num);
-		return -EINVAL;
+		return NULL;
 	}
-	io_ctx->remaining = 1;
-	return tier_submit_leg(t, tch, bdev_io, band, band->phys_offset + band_off);
+	*base_phys = band->phys_offset + band_off;
+	return band;
 }
 
-/* Submit a FLUSH/UNMAP/WRITE_ZEROES to one band over an explicit sub-range. */
-static int
-tier_submit_mgmt_range(struct tier_band *band, struct spdk_io_channel *base_ch,
-		       enum spdk_bdev_io_type type, uint64_t base_phys, uint64_t num,
-		       spdk_bdev_io_completion_cb cb, void *cb_arg)
+/* Submit a read, or submit it again after a wait or to the other mirror. Its reference is
+ * the caller's until the leg is submitted. */
+static void
+tier_read(void *arg)
 {
-	switch (type) {
-	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
-		return spdk_bdev_write_zeroes_blocks(band->desc, base_ch, base_phys, num, cb, cb_arg);
-	case SPDK_BDEV_IO_TYPE_UNMAP:
-		return spdk_bdev_unmap_blocks(band->desc, base_ch, base_phys, num, cb, cb_arg);
-	case SPDK_BDEV_IO_TYPE_FLUSH:
-		return spdk_bdev_flush_blocks(band->desc, base_ch, base_phys, num, cb, cb_arg);
-	default:
-		return -EINVAL;
+	struct spdk_bdev_io *orig_io = arg;
+	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)orig_io->driver_ctx;
+	struct vbdev_tier *t = SPDK_CONTAINEROF(orig_io->bdev, struct vbdev_tier, bdev);
+	struct tier_io_channel *tch = spdk_io_channel_get_ctx(io_ctx->ch);
+	struct tier_band *band;
+	uint64_t base_phys = 0;
+	int rc = -EIO;
+
+	band = tier_read_band(t, orig_io, &base_phys);
+	if (band != NULL) {
+		rc = tier_submit_leg(tch, orig_io, band, base_phys, orig_io->u.bdev.num_blocks);
+		if (rc == -ENOMEM) {
+			rc = tier_wait_for_bdev_io(tch, orig_io, band, tier_read);
+			if (rc == 0) {
+				return;
+			}
+		}
 	}
+	io_ctx->failed = rc != 0;
+	tier_io_put(orig_io);
 }
 
 /* A RETIRED band keeps its composite LBA range as an unreclaimable HOLE
  * (vbdev_tier_band_of_lba skips RETIRED). For a FLUSH/UNMAP/WRITE_ZEROES a hole is
- * a durable NO-OP, so the mgmt router skips it instead of failing the whole op.
+ * a durable NO-OP, so the fan-out skips it instead of failing the whole op.
  * Returns the end LBA of the retired band covering `lba` so the caller can advance
  * past the hole, or 0 if `lba` is not inside one (a genuine gap is still an error). */
 static uint64_t
@@ -559,149 +535,123 @@ tier_retired_hole_end(struct vbdev_tier *t, uint64_t lba)
 	return 0;
 }
 
-/* Route a FLUSH/UNMAP/WRITE_ZEROES over ANY composite range, splitting it into one
- * leg per covered region: the mirrored md portion fans out to both md legs (a
- * single-leg unmap would desync the metadata copies), and each data band the range
- * crosses gets its own leg. This is what makes a whole-device FLUSH work, since it
- * spans md + every band. Returns 0 if any leg is in flight (or the op no-opped over
- * a hole and was completed here), -errno otherwise. */
-static int
-tier_route_mgmt(struct vbdev_tier *t, struct tier_io_channel *tch, struct spdk_bdev_io *bdev_io)
+/* Move the cursor of an operation to its next leg. The metadata goes to both mirrors, then
+ * each data band the range crosses gets its own leg: this is what makes a whole-device
+ * flush work, and a single-mirror unmap would desync the metadata. Returns false when no
+ * leg is left; the parts that cannot be submitted are accounted for here. */
+static bool
+tier_next_leg(struct vbdev_tier *t, struct spdk_bdev_io *orig_io, struct tier_band **out_band,
+	      uint64_t *out_phys, uint64_t *out_num)
 {
-	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)bdev_io->driver_ctx;
-	uint64_t offset = bdev_io->u.bdev.offset_blocks;
-	uint64_t end = offset + bdev_io->u.bdev.num_blocks;
-	struct tier_mgmt_seg {
-		struct tier_band	*band;
-		uint64_t		base_phys;
-		uint64_t		num;
-		bool			is_md;	/* md-region leg (degrade sibling on divergence) */
-	} segs[2 + TIER_MAX_BANDS];
-	struct tier_band *md_failed[2];
-	int nseg = 0, submitted = 0, md_submitted = 0, md_nfailed = 0, i, rc = -EIO;
-	uint64_t pos;
+	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)orig_io->driver_ctx;
+	uint64_t end = orig_io->u.bdev.offset_blocks + orig_io->u.bdev.num_blocks;
+	uint64_t band_off, hole_end;
+	struct tier_band *band;
 
-	/* md-covered portion [offset, min(end, md)) — mirrored across the active md legs. */
-	if (offset < t->md_num_blocks) {
-		uint64_t md_num = spdk_min(end, t->md_num_blocks) - offset;
-		struct tier_band *legs[2];
-		int n = 0, k;
-
-		legs[0] = vbdev_tier_band_by_id(t, t->md_mirror_a);
-		legs[1] = vbdev_tier_band_by_id(t, t->md_mirror_b);
-		for (k = 0; k < 2; k++) {
-			if (legs[k] != NULL && tier_band_state(legs[k]) == TIER_BAND_ACTIVE) {
-				segs[nseg].band = legs[k];
-				segs[nseg].base_phys = t->sb_blocks + offset;
-				segs[nseg].num = md_num;
-				segs[nseg].is_md = true;
-				nseg++;
-				n++;
-			}
+	while (io_ctx->pos < t->md_num_blocks && io_ctx->pos < end) {
+		if (io_ctx->md_leg == 2) {
+			io_ctx->pos = spdk_min(end, t->md_num_blocks);
+			break;
 		}
-		if (n == 0) {
-			return -EIO;	/* md region has no active leg */
+		band = vbdev_tier_band_by_id(t, io_ctx->md_leg == 0 ? t->md_mirror_a : t->md_mirror_b);
+		if (band != NULL && tier_band_state(band) == TIER_BAND_ACTIVE) {
+			*out_band = band;
+			*out_phys = t->sb_blocks + io_ctx->pos;
+			*out_num = spdk_min(end, t->md_num_blocks) - io_ctx->pos;
+			return true;
 		}
+		io_ctx->md_leg++;	/* absent or degraded: the other mirror carries it */
 	}
 
-	/* data portion [max(offset, md), end) — one leg per owning band segment. A
-	 * RETIRED band's range is a hole: skip it (mgmt no-op) instead of failing, so a
-	 * whole-device FLUSH/UNMAP/WRITE_ZEROES survives a retired band. */
-	pos = spdk_max(offset, t->md_num_blocks);
-	while (pos < end) {
-		uint64_t band_off, seg_num;
-		struct tier_band *band = vbdev_tier_band_of_lba(t, pos, &band_off);
-
+	while (io_ctx->pos < end) {
+		band = vbdev_tier_band_of_lba(t, io_ctx->pos, &band_off);
 		if (band == NULL) {
-			uint64_t hole_end = tier_retired_hole_end(t, pos);
-
-			if (hole_end > pos) {
-				pos = spdk_min(hole_end, end);	/* skip the retired hole */
-				continue;
+			/* A retired band's range is a hole, nothing to do there. A gap that
+			 * belongs to no band is an error. */
+			hole_end = tier_retired_hole_end(t, io_ctx->pos);
+			if (hole_end <= io_ctx->pos || orig_io->type == SPDK_BDEV_IO_TYPE_WRITE) {
+				io_ctx->failed = true;
+				return false;
 			}
-			return -EIO;	/* a genuinely unmapped gap is still an error */
+			io_ctx->pos = spdk_min(hole_end, end);
+			continue;
 		}
-		if (nseg >= (int)SPDK_COUNTOF(segs)) {
-			return -EIO;	/* too many segments */
-		}
-		seg_num = spdk_min(end - pos, band->num_blocks - band_off);
-		segs[nseg].band = band;
-		segs[nseg].base_phys = band->phys_offset + band_off;
-		segs[nseg].num = seg_num;
-		segs[nseg].is_md = false;
-		nseg++;
-		pos += seg_num;
-	}
-
-	if (nseg == 0) {
-		/* The whole range fell inside retired hole(s) — a mgmt op over a hole is a
-		 * durable no-op. Complete SUCCESS here (returning 0; the single caller does
-		 * nothing more on rc == 0). */
-		spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_SUCCESS);
-		return 0;
-	}
-	int flush_skipped = 0;
-
-	io_ctx->remaining = nseg;
-	for (i = 0; i < nseg; i++) {
-		struct tier_band *band = segs[i].band;
-		struct spdk_io_channel *base_ch = band->band_id < TIER_MAX_BANDS ?
-						  tch->base_ch[band->band_id] : NULL;
-
-		if (tier_band_state(band) != TIER_BAND_ACTIVE || band->desc == NULL || base_ch == NULL) {
-			/* A FLUSH over a DEGRADED *data* band is a no-op, not a failure:
-			 * the range is already unreachable (reads and writes return -EIO)
-			 * and no flush can make an unreachable range durable. Failing the
-			 * segment would break every whole-device flush barrier, which
-			 * defeats the per-band isolation design. Mutations
-			 * (UNMAP/WRITE_ZEROES) and md legs keep failing honestly. */
-			if (bdev_io->type == SPDK_BDEV_IO_TYPE_FLUSH && !segs[i].is_md) {
-				SPDK_WARNLOG("tier '%s': flush skips degraded band %u "
-					     "(range already unreachable)\n",
-					     t->bdev.name, band->band_id);
-				flush_skipped++;
-				io_ctx->remaining--;
-				continue;
+		*out_num = spdk_min(end - io_ctx->pos, band->num_blocks - band_off);
+		if (tier_band_state(band) != TIER_BAND_ACTIVE) {
+			/* A FLUSH over a DEGRADED *data* band is a no-op, not a failure: the
+			 * range is already unreachable (reads and writes return -EIO), and
+			 * failing it would fail the flush of every volume of the composite,
+			 * which defeats the per-band isolation design. It says nothing of
+			 * what the disk had cached: a band reported DEGRADED must not come
+			 * back ACTIVE with its old content. */
+			if (orig_io->type != SPDK_BDEV_IO_TYPE_FLUSH) {
+				io_ctx->failed = true;
 			}
-			rc = -EIO;	/* per-band isolation: this leg fails, op fails */
+			io_ctx->pos += *out_num;
+			continue;
+		}
+		*out_band = band;
+		*out_phys = band->phys_offset + band_off;
+		return true;
+	}
+	return false;
+}
+
+/* Submit the legs of a write, unmap, write-zeroes or flush from its cursor on. Holds the
+ * original's first reference until the last is submitted. */
+static void
+tier_fan_out(void *arg)
+{
+	struct spdk_bdev_io *orig_io = arg;
+	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)orig_io->driver_ctx;
+	struct vbdev_tier *t = SPDK_CONTAINEROF(orig_io->bdev, struct vbdev_tier, bdev);
+	struct tier_io_channel *tch = spdk_io_channel_get_ctx(io_ctx->ch);
+	struct tier_band *band;
+	uint64_t base_phys, num;
+	bool md;
+	int rc;
+
+	while (tier_next_leg(t, orig_io, &band, &base_phys, &num)) {
+		md = io_ctx->pos < t->md_num_blocks;
+		rc = tier_submit_leg(tch, orig_io, band, base_phys, num);
+		if (rc == -ENOMEM) {
+			rc = tier_wait_for_bdev_io(tch, orig_io, band, tier_fan_out);
+			if (rc == 0) {
+				return;
+			}
+		}
+		if (md) {
+			if (rc != 0) {
+				tier_degrade_md_leg(t, band);
+			}
+			io_ctx->md_leg++;
 		} else {
-			rc = tier_submit_mgmt_range(band, base_ch, bdev_io->type,
-						    segs[i].base_phys, segs[i].num,
-						    _tier_leg_complete, bdev_io);
-		}
-		if (rc != 0) {
-			io_ctx->status = SPDK_BDEV_IO_STATUS_FAILED;
-			io_ctx->submit_failed = true;
-			io_ctx->remaining--;
-			if (segs[i].is_md && md_nfailed < (int)SPDK_COUNTOF(md_failed)) {
-				md_failed[md_nfailed++] = band;
-			}
-		} else {
-			/* Gate this reactor's channel put on the leg's completion. */
-			tch->inflight[band->band_id]++;
-			submitted++;
-			if (segs[i].is_md) {
-				md_submitted++;
-			}
+			io_ctx->failed |= rc != 0;
+			io_ctx->pos += num;
 		}
 	}
-	if (submitted == 0) {
-		if (flush_skipped > 0 && !io_ctx->submit_failed) {
-			/* Every segment was a degraded-band flush no-op. */
-			spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_SUCCESS);
-			return 0;
-		}
-		return rc;	/* nothing in flight; caller completes the orig_io */
+	tier_io_put(orig_io);
+}
+
+/* A write is not cut: its range is the metadata's or one band's (blobstore cluster I/O is
+ * band-aligned). */
+static bool
+tier_write_fits(struct vbdev_tier *t, const struct spdk_bdev_io *orig_io)
+{
+	uint64_t offset = orig_io->u.bdev.offset_blocks;
+	uint64_t num = orig_io->u.bdev.num_blocks;
+	struct tier_band *band;
+
+	if (vbdev_tier_is_md_range(t, offset, num)) {
+		return true;
 	}
-	/* If at least one md leg took the md-region write, any md leg whose md-region
-	 * seg failed to submit now diverges — degrade it. If NO md leg took it, the two
-	 * legs are still identical, so leave them ACTIVE. */
-	if (md_submitted > 0) {
-		for (i = 0; i < md_nfailed; i++) {
-			tier_degrade_md_leg(t, md_failed[i]);
-		}
+	band = vbdev_tier_band_of_lba(t, offset, NULL);
+	if (band != NULL && offset + num > band->lba_start + band->num_blocks) {
+		SPDK_ERRLOG("tier: I/O straddles band boundary (off=%" PRIu64 " num=%" PRIu64 ")\n",
+			    offset, num);
+		return false;
 	}
-	return 0;
+	return band != NULL;
 }
 
 /* RESET fan-out: reset every distinct active base disk and complete the composite
@@ -717,12 +667,13 @@ _tier_reset_leg_complete(struct spdk_bdev_io *leg_io, bool success, void *cb_arg
 	struct spdk_bdev *leg_bdev = leg_io->bdev;
 
 	if (!success) {
-		io_ctx->status = SPDK_BDEV_IO_STATUS_FAILED;
+		io_ctx->failed = true;
 	}
 	spdk_bdev_free_io(leg_io);
 	tier_leg_channel_release(t, spdk_io_channel_get_ctx(io_ctx->ch), leg_bdev);
 	if (--io_ctx->remaining == 0) {
-		spdk_bdev_io_complete(orig_io, io_ctx->status);
+		spdk_bdev_io_complete(orig_io, io_ctx->failed ? SPDK_BDEV_IO_STATUS_FAILED :
+				      SPDK_BDEV_IO_STATUS_SUCCESS);
 	}
 }
 
@@ -753,7 +704,7 @@ tier_route_reset(struct vbdev_tier *t, struct tier_io_channel *tch, struct spdk_
 		base_ch = tch->base_ch[b->band_id];
 		rc = spdk_bdev_reset(b->desc, base_ch, _tier_reset_leg_complete, bdev_io);
 		if (rc != 0) {
-			io_ctx->status = SPDK_BDEV_IO_STATUS_FAILED;
+			io_ctx->failed = true;
 			io_ctx->remaining--;
 		} else {
 			/* Gate this reactor's channel put on the leg's completion. */
@@ -770,22 +721,11 @@ tier_route_reset(struct vbdev_tier *t, struct tier_io_channel *tch, struct spdk_
 static void
 tier_read_get_buf_cb(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io, bool success)
 {
-	struct vbdev_tier *t = SPDK_CONTAINEROF(bdev_io->bdev, struct vbdev_tier, bdev);
-	struct tier_io_channel *tch = spdk_io_channel_get_ctx(ch);
-	int rc;
-
 	if (!success) {
 		spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_FAILED);
 		return;
 	}
-
-	rc = tier_route_rw(t, tch, bdev_io, false);
-	if (rc != 0) {
-		/* -ENOMEM completes NOMEM so the bdev core requeues and retries the whole
-		 * submit; this covers md reads too, whose range is not owned by any band. */
-		spdk_bdev_io_complete(bdev_io, rc == -ENOMEM ? SPDK_BDEV_IO_STATUS_NOMEM :
-				      SPDK_BDEV_IO_STATUS_FAILED);
-	}
+	tier_read(bdev_io);
 }
 
 static void
@@ -797,10 +737,12 @@ vbdev_tier_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_
 	int rc = 0;
 
 	io_ctx->ch = ch;
-	io_ctx->status = SPDK_BDEV_IO_STATUS_SUCCESS;
-	io_ctx->good_legs = 0;
+	io_ctx->remaining = 1;
+	io_ctx->pos = bdev_io->u.bdev.offset_blocks;
+	io_ctx->md_leg = 0;
+	io_ctx->md_good = 0;
 	io_ctx->md_retry_done = false;
-	io_ctx->submit_failed = false;
+	io_ctx->failed = false;
 
 	switch (bdev_io->type) {
 	case SPDK_BDEV_IO_TYPE_READ:
@@ -808,17 +750,16 @@ vbdev_tier_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_
 				     bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen);
 		return;
 	case SPDK_BDEV_IO_TYPE_WRITE:
-		rc = tier_route_rw(t, tch, bdev_io, true);
-		break;
+		if (!tier_write_fits(t, bdev_io)) {
+			spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_FAILED);
+			return;
+		}
+	/* fall through */
 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
 	case SPDK_BDEV_IO_TYPE_UNMAP:
 	case SPDK_BDEV_IO_TYPE_FLUSH:
-		/* A mgmt op is a mutation/barrier — route it to EVERY covered leg (both md
-		 * legs for the mirrored portion, one per data band). This is the only
-		 * correct handling for a range spanning the md/data boundary or multiple
-		 * bands, including the whole-device flush an NVMe Flush issues. */
-		rc = tier_route_mgmt(t, tch, bdev_io);
-		break;
+		tier_fan_out(bdev_io);
+		return;
 	case SPDK_BDEV_IO_TYPE_RESET:
 		rc = tier_route_reset(t, tch, bdev_io);
 		break;
@@ -881,8 +822,12 @@ tier_ch_create_cb(void *io_device, void *ctx_buf)
 
 	memset(tch, 0, sizeof(*tch));
 	TAILQ_FOREACH(b, &t->bands, link) {
-		if (tier_band_state(b) != TIER_BAND_RETIRED && b->desc != NULL &&
-		    b->band_id < TIER_MAX_BANDS) {
+		/* A band that serves, or is about to. Any other may be on its way out: past this
+		 * reactor, its drain would not see the channel, and would close the desc under
+		 * it. */
+		if ((tier_band_state(b) == TIER_BAND_ACTIVE ||
+		     b->band_id == __atomic_load_n(&t->md_joining, __ATOMIC_ACQUIRE)) &&
+		    b->desc != NULL && b->band_id < TIER_MAX_BANDS) {
 			tch->base_ch[b->band_id] = spdk_bdev_get_io_channel(b->desc);
 			if (tch->base_ch[b->band_id] == NULL) {
 				/* An ACTIVE band with a NULL base channel would return -EIO for
@@ -1058,6 +1003,8 @@ static void
 _tier_device_unregister_cb(void *io_device)
 {
 	struct vbdev_tier *t = io_device;
+	void (*cb)(void *cb_arg, int rc) = t->delete_cb;
+	void *cb_arg = t->delete_cb_arg;
 	struct tier_band *b;
 
 	while ((b = TAILQ_FIRST(&t->bands))) {
@@ -1070,6 +1017,9 @@ _tier_device_unregister_cb(void *io_device)
 	}
 	free(t->bdev.name);
 	free(t);
+	if (cb != NULL) {
+		cb(cb_arg, 0);
+	}
 }
 
 static int
@@ -1246,11 +1196,20 @@ tier_base_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void 
 	}
 	SPDK_WARNLOG("tier: base bdev '%s' removed, degrading band %u\n",
 		     bdev->name, band->band_id);
-	tier_band_set_state(band, TIER_BAND_DEGRADED);
+	band->removed = true;
+	/* Not for a new channel any more, were it about to be resynced. */
+	if (t->md_joining == band->band_id) {
+		__atomic_store_n(&t->md_joining, UINT32_MAX, __ATOMIC_RELEASE);
+	}
+	if (band->band_id == t->md_mirror_a || band->band_id == t->md_mirror_b) {
+		tier_md_take_down(t, band);
+	}
+	/* A RETIRED band stays so: its retirement may still have to let go of the disk. */
+	tier_band_degrade(band);
 	/* Persist DEGRADED to the surviving bands (the fan-out excludes this one) —
 	 * otherwise a reboot reassembles the band ACTIVE and md reads can prefer its
 	 * STALE metadata copy, which is silent corruption. */
-	if (t->registered) {
+	if (t->sb_ready) {
 		tier_sb_write_all(t, tier_sb_persist_cb, NULL);
 	}
 	/* Close the desc (after the channel drain) or the removed base bdev's
@@ -1289,6 +1248,8 @@ vbdev_tier_create(const char *name, uint64_t md_num_blocks, uint64_t cluster_blo
 	t->md_num_blocks = tier_align_up(t, md_num_blocks);
 	t->md_mirror_a = UINT32_MAX;
 	t->md_mirror_b = UINT32_MAX;
+	t->md_down = UINT32_MAX;
+	t->md_joining = UINT32_MAX;
 	t->blocklen = 0;
 	t->total_num_blocks = 0;
 	/* Mint the composite INSTANCE uuid — stored in every SB copy. A re-created
@@ -1335,7 +1296,7 @@ vbdev_tier_add_band(struct vbdev_tier *t, const char *base_bdev_name, enum tier_
 	 * added afterwards would not be addressable yet would be persisted to the SB,
 	 * so a reboot would reassemble a geometry the running composite never served.
 	 * The CSI contract adds all bands before register; enforce it. */
-	if (t->registered) {
+	if (t->registered || t->registering) {
 		SPDK_ERRLOG("tier '%s': add_band after register is not allowed\n", t->bdev.name);
 		return -EBUSY;
 	}
@@ -1582,7 +1543,7 @@ vbdev_tier_assemble_band(struct vbdev_tier *t, const char *base_bdev_name, uint3
 	 * are fixed there). This RPC is SPDK_RPC_RUNTIME, so without the guard it could
 	 * splice into t->bands while reactors walk it lock-free, leaving a torn `next`
 	 * pointer. Assembly is always create -> assemble -> register; enforce it. */
-	if (t->registered) {
+	if (t->registered || t->registering) {
 		SPDK_ERRLOG("tier '%s': assemble_band after register is not allowed\n", t->bdev.name);
 		return -EBUSY;
 	}
@@ -1741,6 +1702,9 @@ vbdev_tier_assemble_band(struct vbdev_tier *t, const char *base_bdev_name, uint3
 	 * data tail starts after it. Plain bands start at sb_blocks. (Matches vbdev_tier_add_band.) */
 	band->phys_offset = phys_offset;
 	if (is_md) {
+		if (state != TIER_BAND_ACTIVE) {
+			t->md_down = band_id;
+		}
 		if (t->md_mirror_a == UINT32_MAX) {
 			t->md_mirror_a = band_id;
 		} else if (t->md_mirror_b == UINT32_MAX) {
@@ -1811,6 +1775,9 @@ vbdev_tier_retire_band(struct vbdev_tier *t, uint32_t band_id,
 	if (band == NULL) {
 		return -ENODEV;
 	}
+	if (t->registering) {
+		return -EBUSY;
+	}
 	/* An md-mirror band holds one of the two metadata copies; retiring it would
 	 * destroy the blobstore-metadata redundancy with no rebuild path. */
 	if (band_id == t->md_mirror_a || band_id == t->md_mirror_b) {
@@ -1835,7 +1802,7 @@ vbdev_tier_retire_band(struct vbdev_tier *t, uint32_t band_id,
 	/* Persist to the SURVIVING bands BEFORE closing the retired one's desc, so the
 	 * seq bump durably records the retirement, then drain+close, then complete: the
 	 * caller acks only a durable retirement. */
-	if (t->registered) {
+	if (t->sb_ready) {
 		if (tier_sb_write_all(t, tier_retire_persisted, ctx) != 0) {
 			free(ctx);
 			return -ENOMEM;
@@ -1846,17 +1813,9 @@ vbdev_tier_retire_band(struct vbdev_tier *t, uint32_t band_id,
 	return 0;
 }
 
-int
-vbdev_tier_delete(struct vbdev_tier *t)
+static void
+tier_run_teardown(struct vbdev_tier *t)
 {
-	/* An in-flight async op — SB fan-out, relocate copy, md resync, register-time
-	 * seq rehydrate — holds this composite's base-band descriptors and pointers into
-	 * `t`, so unregistering now would free them under the op. Defer the teardown; a
-	 * queued follow-up fan-out counts too, since it will hold descriptors. */
-	if (t->sb_write_inflight || t->sb_write_queued || t->async_inflight > 0) {
-		t->delete_pending = true;
-		return 0;
-	}
 	if (t->registered) {
 		/* registered: unregister triggers destruct (frees bands + node) */
 		spdk_bdev_unregister(&t->bdev, NULL, NULL);
@@ -1865,6 +1824,26 @@ vbdev_tier_delete(struct vbdev_tier *t)
 		TAILQ_REMOVE(&g_tier_nodes, t, link);
 		_tier_device_unregister_cb(t);
 	}
+}
+
+int
+vbdev_tier_delete(struct vbdev_tier *t, void (*cb)(void *cb_arg, int rc), void *cb_arg)
+{
+	if (t->deleting) {
+		return -EALREADY;
+	}
+	t->deleting = true;
+	t->delete_cb = cb;
+	t->delete_cb_arg = cb_arg;
+	/* An in-flight async op — SB fan-out, relocate copy, md resync, register-time
+	 * seq rehydrate — holds this composite's base-band descriptors and pointers into
+	 * `t`, so unregistering now would free them under the op. Defer the teardown; a
+	 * queued follow-up fan-out counts too, since it will hold descriptors. */
+	if (t->sb_write_inflight || t->sb_write_queued || t->async_inflight > 0) {
+		t->delete_pending = true;
+		return 0;
+	}
+	tier_run_teardown(t);
 	return 0;
 }
 
@@ -1877,7 +1856,7 @@ tier_run_deferred_delete(struct vbdev_tier *t)
 	if (t->delete_pending && t->async_inflight == 0 &&
 	    !t->sb_write_inflight && !t->sb_write_queued) {
 		t->delete_pending = false;
-		vbdev_tier_delete(t);
+		tier_run_teardown(t);
 		return true;
 	}
 	return false;
@@ -1948,120 +1927,356 @@ tier_sb_persist_cb(void *cb_arg, int rc)
 	}
 }
 
-/* register() re-reads every band's superblock and restarts above the highest seq
- * found. The CSI replays create/assemble/register with t->seq = 0, so without this
- * the first persist writes seq 1, which a pre-restart SB at a high seq out-votes
- * FOREVER (highest seq wins) — the composite then reassembles to the STALE geometry,
- * silently undoing every retire and relocate persisted at the high seq. Best-effort:
- * if no read can be launched, persist at the current seq. */
-struct tier_register_seed_ctx {
+/* A registration: read the superblock of every disk, take them into account, write the
+ * first one of this life, then show the bdev.
+ *
+ * The CSI replays create/assemble/register with t->seq = 0, so the sequence restarts above
+ * the highest one found: seq 1 would be out-voted FOREVER by a pre-restart superblock, and
+ * the composite reassembled to the STALE geometry, silently undoing every retire and
+ * relocate persisted since. */
+struct tier_register_ctx {
 	struct vbdev_tier	*t;
+	void			(*cb)(void *cb_arg, int rc);
+	void			*cb_arg;
 	int			remaining;
-	uint64_t		max_seq;
+	int			rc;
+	bool			seq_unknown;	/* a disk could not be read */
+	/* The superblock found on the disk of each band, by band slot. */
+	struct tier_superblock	*sb[TIER_MAX_BANDS];
 };
 
+struct tier_register_read {
+	struct tier_register_ctx *ctx;
+	struct tier_band	*band;
+};
+
+/* The one terminal. */
 static void
-tier_register_seed_finish(struct tier_register_seed_ctx *ctx)
+tier_register_finish(struct tier_register_ctx *ctx, int rc)
 {
 	struct vbdev_tier *t = ctx->t;
+	int i;
 
-	if (ctx->max_seq > t->seq) {
-		t->seq = ctx->max_seq;	/* the persist below reserves seq max+1 (monotone) */
+	t->registering = false;
+	for (i = 0; i < TIER_MAX_BANDS; i++) {
+		free(ctx->sb[i]);
 	}
+	ctx->cb(ctx->cb_arg, rc);
 	free(ctx);
-	/* Launch the persist BEFORE releasing the rehydrate ref: tier_sb_write_all sets
-	 * sb_write_inflight synchronously, so a delete deferred behind the rehydrate is
-	 * then held by the fan-out instead of freeing `t` out from under us here. */
-	if (tier_sb_write_all(t, tier_sb_persist_cb, NULL) != 0) {
-		SPDK_ERRLOG("tier '%s': initial superblock persist could not be launched\n",
-			    t->bdev.name);
-	}
-	tier_async_op_end(t);
+	tier_async_op_end(t);	/* may free t */
 }
 
-static void
-tier_register_seed_read_cb(void *cb_arg, const struct tier_superblock *sb, int rc)
+/* Every band/region boundary MUST be cluster-aligned, else a blobstore cluster can
+ * straddle a boundary and its I/O fails -EIO. Refuse to register otherwise: turn a
+ * latent corruption into an explicit provisioning error. */
+static int
+tier_check_alignment(struct vbdev_tier *t)
 {
-	struct tier_register_seed_ctx *ctx = cb_arg;
+	struct tier_band *vb;
 
-	if (rc == 0 && sb != NULL && sb->seq > ctx->max_seq) {
-		ctx->max_seq = sb->seq;
+	if (t->cluster_blocks <= 1) {
+		return 0;
 	}
-	if (--ctx->remaining == 0) {
-		tier_register_seed_finish(ctx);
-	}
-}
-
-static void
-tier_register_seed_seq_and_persist(struct vbdev_tier *t)
-{
-	struct tier_register_seed_ctx *ctx;
-	struct tier_band *b;
-
-	ctx = calloc(1, sizeof(*ctx));
-	if (ctx == NULL) {
-		/* Fallback: persist at the current seq (may lose cross-restart monotonicity). */
-		if (tier_sb_write_all(t, tier_sb_persist_cb, NULL) != 0) {
-			SPDK_ERRLOG("tier '%s': initial superblock persist could not be launched\n",
-				    t->bdev.name);
-		}
-		return;
-	}
-	ctx->t = t;
-	ctx->remaining = 1;	/* hold a ref while launching the per-band reads */
-	tier_async_op_begin(t);	/* defer any delete until the rehydrate + persist drains */
-	TAILQ_FOREACH(b, &t->bands, link) {
-		if (b->desc == NULL) {
-			continue;	/* DEGRADED/absent leg — nothing to read */
-		}
-		ctx->remaining++;
-		if (tier_sb_read_desc(b->desc, t->blocklen, tier_register_seed_read_cb, ctx) != 0) {
-			ctx->remaining--;	/* this read did not launch */
-		}
-	}
-	if (--ctx->remaining == 0) {
-		tier_register_seed_finish(ctx);
-	}
-}
-
-/* Register the composite bdev once its bands are configured (called by RPC). */
-int
-vbdev_tier_register(struct vbdev_tier *t)
-{
-	int rc;
-
-	/* A re-register would fail spdk_bdev_register with -EEXIST, and the error path
-	 * would then spdk_io_device_unregister() the io_device of the LIVE bdev.
-	 * Refuse up front. */
-	if (t->registered) {
-		return -EEXIST;
-	}
-	if (t->num_bands == 0 || t->blocklen == 0) {
+	if (t->md_num_blocks % t->cluster_blocks != 0) {
+		SPDK_ERRLOG("tier '%s': md_num_blocks %" PRIu64 " not aligned to cluster %" PRIu64 "\n",
+			    t->bdev.name, t->md_num_blocks, t->cluster_blocks);
 		return -EINVAL;
 	}
-
-	/* Every band/region boundary MUST be cluster-aligned, else a blobstore cluster can
-	 * straddle a boundary and its I/O fails -EIO. Refuse to register otherwise: turn a
-	 * latent corruption into an explicit provisioning error. */
-	if (t->cluster_blocks > 1) {
-		struct tier_band *vb;
-		if (t->md_num_blocks % t->cluster_blocks != 0) {
-			SPDK_ERRLOG("tier '%s': md_num_blocks %" PRIu64 " not aligned to cluster %" PRIu64 "\n",
-				    t->bdev.name, t->md_num_blocks, t->cluster_blocks);
+	TAILQ_FOREACH(vb, &t->bands, link) {
+		if (tier_band_state(vb) == TIER_BAND_RETIRED) {
+			continue;
+		}
+		if (vb->lba_start % t->cluster_blocks != 0 || vb->num_blocks % t->cluster_blocks != 0) {
+			SPDK_ERRLOG("tier '%s': band %u geometry (lba_start=%" PRIu64 " num_blocks=%"
+				    PRIu64 ") not cluster-aligned (%" PRIu64 ")\n", t->bdev.name,
+				    vb->band_id, vb->lba_start, vb->num_blocks, t->cluster_blocks);
 			return -EINVAL;
 		}
-		TAILQ_FOREACH(vb, &t->bands, link) {
-			if (tier_band_state(vb) == TIER_BAND_RETIRED) {
+	}
+	return 0;
+}
+
+static bool
+tier_band_is_md(const struct vbdev_tier *t, uint32_t band_id)
+{
+	return band_id == t->md_mirror_a || band_id == t->md_mirror_b;
+}
+
+/* The newest superblock of the generation the assembled bands belong to, NULL if no disk
+ * has one. The generation is that of the metadata: a disk reused from another composite
+ * may carry any superblock, and a higher sequence. */
+static const struct tier_superblock *
+tier_register_reference(struct tier_register_ctx *ctx)
+{
+	struct vbdev_tier *t = ctx->t;
+	const struct tier_superblock *sb, *best = NULL;
+	const uint8_t *gen = NULL;
+	struct tier_band *b;
+	bool active, md;
+	int rank, best_rank = 0;
+	uint32_t i;
+
+	TAILQ_FOREACH(b, &t->bands, link) {
+		sb = ctx->sb[b->band_id];
+		if (sb == NULL) {
+			continue;
+		}
+		active = tier_band_state(b) == TIER_BAND_ACTIVE;
+		md = tier_band_is_md(t, b->band_id);
+		rank = active ? (md ? 4 : 3) : (md ? 2 : 1);
+		if (rank > best_rank || (rank == best_rank && sb->seq > best->seq)) {
+			best_rank = rank;
+			best = sb;
+		}
+	}
+	if (best == NULL) {
+		return NULL;
+	}
+	gen = best->generation_uuid;
+	for (i = 0; i < TIER_MAX_BANDS; i++) {
+		sb = ctx->sb[i];
+		if (sb != NULL && memcmp(sb->generation_uuid, gen, TIER_SB_GEN_UUID_LEN) == 0 &&
+		    sb->seq > best->seq) {
+			best = sb;
+		}
+	}
+	return best;
+}
+
+/* What the assembly says must be what the superblock says, for every band both know: a
+ * disk in another slot, a band at another place or a metadata region of another size is
+ * data read at the wrong address. */
+static int
+tier_register_check(struct tier_register_ctx *ctx, const struct tier_superblock *ref)
+{
+	struct vbdev_tier *t = ctx->t;
+	const struct tier_superblock *own;
+	const struct tier_sb_band *e;
+	struct tier_band *b;
+	uint32_t i;
+	bool md;
+
+	if (ref->num_bands > TIER_MAX_BANDS || ref->md_num_blocks != t->md_num_blocks ||
+	    ref->blocklen != t->blocklen) {
+		SPDK_ERRLOG("tier '%s': %" PRIu64 " metadata blocks of %u bytes, the superblock has %"
+			    PRIu64 " of %u\n", t->bdev.name, t->md_num_blocks, t->blocklen,
+			    ref->md_num_blocks, ref->blocklen);
+		return -EPROTO;
+	}
+	TAILQ_FOREACH(b, &t->bands, link) {
+		own = ctx->sb[b->band_id];
+		if (own != NULL && own->this_band_id != b->band_id &&
+		    memcmp(own->generation_uuid, ref->generation_uuid, TIER_SB_GEN_UUID_LEN) == 0) {
+			SPDK_ERRLOG("tier '%s': disk '%s' is band %u, assembled as band %u\n",
+				    t->bdev.name, b->base_bdev_name, own->this_band_id, b->band_id);
+			return -EPROTO;
+		}
+	}
+	for (i = 0; i < ref->num_bands; i++) {
+		e = &ref->bands[i];
+		md = e->band_id == ref->md_mirror_a || e->band_id == ref->md_mirror_b;
+		b = vbdev_tier_band_by_id(t, e->band_id);
+		if (b != NULL) {
+			if (b->lba_start == e->lba_start && b->num_blocks == e->num_blocks &&
+			    tier_band_is_md(t, b->band_id) == md &&
+			    (e->state != TIER_BAND_RETIRED ||
+			     tier_band_state(b) == TIER_BAND_RETIRED)) {
 				continue;
 			}
-			if (vb->lba_start % t->cluster_blocks != 0 || vb->num_blocks % t->cluster_blocks != 0) {
-				SPDK_ERRLOG("tier '%s': band %u geometry (lba_start=%" PRIu64 " num_blocks=%"
-					    PRIu64 ") not cluster-aligned (%" PRIu64 ")\n", t->bdev.name,
-					    vb->band_id, vb->lba_start, vb->num_blocks, t->cluster_blocks);
-				return -EINVAL;
+			SPDK_ERRLOG("tier '%s': band %u assembled at [%" PRIu64 ", +%" PRIu64
+				    ") state %d md %d, the superblock has [%" PRIu64 ", +%" PRIu64
+				    ") state %u md %d\n", t->bdev.name, b->band_id, b->lba_start,
+				    b->num_blocks, tier_band_state(b), tier_band_is_md(t, b->band_id),
+				    e->lba_start, e->num_blocks, e->state, md);
+			return -EPROTO;
+		}
+		if (e->band_id >= TIER_MAX_BANDS || e->state > TIER_BAND_RETIRED ||
+		    e->num_blocks == 0 || e->lba_start > UINT64_MAX - e->num_blocks) {
+			SPDK_ERRLOG("tier '%s': the superblock's band %u is malformed\n",
+				    t->bdev.name, e->band_id);
+			return -EPROTO;
+		}
+		TAILQ_FOREACH(b, &t->bands, link) {
+			if (tier_ranges_overlap(b->lba_start, b->num_blocks, e->lba_start,
+						e->num_blocks)) {
+				SPDK_ERRLOG("tier '%s': band %u is assembled over the range of absent "
+					    "band %u\n", t->bdev.name, b->band_id, e->band_id);
+				return -EPROTO;
 			}
 		}
 	}
+	/* The mirrors are the superblock's. A composite of one may grow the other. */
+	if (ref->md_mirror_a != UINT32_MAX && ref->md_mirror_b != UINT32_MAX) {
+		TAILQ_FOREACH(b, &t->bands, link) {
+			if (tier_band_is_md(t, b->band_id) && b->band_id != ref->md_mirror_a &&
+			    b->band_id != ref->md_mirror_b) {
+				SPDK_ERRLOG("tier '%s': band %u assembled as a metadata mirror, which "
+					    "are bands %u and %u\n", t->bdev.name, b->band_id,
+					    ref->md_mirror_a, ref->md_mirror_b);
+				return -EPROTO;
+			}
+		}
+	}
+	return 0;
+}
+
+/* The bands of the superblock whose disks are absent: in their slots, DEGRADED. Left out,
+ * the first superblock written would forget them, and with it the range of a retired
+ * disk, the mirror that is to come back, or the size of the composite. */
+static int
+tier_register_add_absent(struct vbdev_tier *t, const struct tier_superblock *ref)
+{
+	const struct tier_sb_band *e;
+	struct tier_band *b;
+	uint32_t i;
+	bool md;
+
+	for (i = 0; i < ref->num_bands; i++) {
+		e = &ref->bands[i];
+		if (vbdev_tier_band_by_id(t, e->band_id) != NULL) {
+			continue;
+		}
+		b = calloc(1, sizeof(*b));
+		if (b == NULL) {
+			return -ENOMEM;	/* those added so far are found by the next attempt */
+		}
+		md = e->band_id == ref->md_mirror_a || e->band_id == ref->md_mirror_b;
+		b->t = t;
+		b->band_id = e->band_id;
+		b->tier = e->tier;
+		b->state = e->state == TIER_BAND_RETIRED ? TIER_BAND_RETIRED : TIER_BAND_DEGRADED;
+		snprintf(b->wwn, sizeof(b->wwn), "%.*s", (int)sizeof(e->wwn), e->wwn);
+		snprintf(b->serial, sizeof(b->serial), "%.*s", (int)sizeof(e->serial), e->serial);
+		memcpy(b->part_uuid, e->part_uuid, sizeof(b->part_uuid));
+		b->part_start_lba = e->part_start_lba;
+		b->part_size_blocks = e->part_size_blocks;
+		b->lba_start = e->lba_start;
+		b->num_blocks = e->num_blocks;
+		b->phys_offset = t->sb_blocks + (md ? t->md_num_blocks : 0);
+		TAILQ_INSERT_TAIL(&t->bands, b, link);
+		t->num_bands++;
+		t->next_band_id = spdk_max(t->next_band_id, b->band_id + 1);
+		t->total_num_blocks = spdk_max(t->total_num_blocks, b->lba_start + b->num_blocks);
+		SPDK_WARNLOG("tier '%s': band %u (wwn '%s') has no disk, state=%d\n", t->bdev.name,
+			     b->band_id, b->wwn, b->state);
+	}
+	return 0;
+}
+
+/* Which of the two mirrors is good. The caller's word is not enough to serve metadata from
+ * a disk: a mirror is good if its superblock is of this generation, and no other says it
+ * missed writes. */
+static void
+tier_register_check_mirrors(struct tier_register_ctx *ctx, const struct tier_superblock *ref)
+{
+	struct vbdev_tier *t = ctx->t;
+	uint32_t ids[2] = { ref->md_mirror_a, ref->md_mirror_b };
+	struct tier_band *leg[2], *b;
+	bool recorded_down[2] = { false, false }, blank[2], down[2];
+	uint64_t seq[2] = { 0, 0 };
+	uint32_t i, k, md_down = UINT32_MAX;
+
+	/* The mirror a composite of one grows: assembled, unknown to the superblock. */
+	TAILQ_FOREACH(b, &t->bands, link) {
+		if (tier_band_is_md(t, b->band_id) && b->band_id != ids[0] && b->band_id != ids[1]) {
+			ids[ids[0] == UINT32_MAX ? 0 : 1] = b->band_id;
+		}
+	}
+	if (t->md_num_blocks == 0 || ids[0] == UINT32_MAX || ids[1] == UINT32_MAX) {
+		return;
+	}
+	t->md_mirror_a = ids[0];
+	t->md_mirror_b = ids[1];
+	for (i = 0; i < ref->num_bands; i++) {
+		for (k = 0; k < 2; k++) {
+			recorded_down[k] |= ref->bands[i].band_id == ids[k] &&
+					    ref->bands[i].state != TIER_BAND_ACTIVE;
+		}
+	}
+	if (recorded_down[0] && recorded_down[1]) {
+		/* Only an older image records both. Which was the last is not in it. */
+		recorded_down[0] = recorded_down[1] = false;
+	}
+	for (k = 0; k < 2; k++) {
+		const struct tier_superblock *own = ctx->sb[ids[k]];
+
+		leg[k] = vbdev_tier_band_by_id(t, ids[k]);
+		blank[k] = leg[k]->desc != NULL &&
+			   (own == NULL || memcmp(own->generation_uuid, ref->generation_uuid,
+						  TIER_SB_GEN_UUID_LEN) != 0);
+		if (own != NULL && !blank[k]) {
+			seq[k] = own->seq;
+		}
+		down[k] = recorded_down[k] || blank[k] || tier_band_state(leg[k]) != TIER_BAND_ACTIVE;
+	}
+	if (!down[0] && !down[1] && seq[0] != seq[1]) {
+		/* Both good by the record, but one missed a superblock: take the sure one. */
+		down[seq[0] < seq[1] ? 0 : 1] = true;
+	}
+	for (k = 0; k < 2; k++) {
+		if (down[k] && tier_band_state(leg[k]) == TIER_BAND_ACTIVE) {
+			SPDK_WARNLOG("tier '%s': metadata mirror %u is %s, degraded until a "
+				     "bdev_tier_resync_md\n", t->bdev.name, ids[k],
+				     blank[k] ? "blank or of another composite" : "stale");
+			tier_band_set_state(leg[k], TIER_BAND_DEGRADED);
+		}
+	}
+	/* Of two that are down the superblock can only disown one: the one that is no good,
+	 * not the one whose disk is absent and may be. */
+	for (k = 0; k < 2 && md_down == UINT32_MAX; k++) {
+		if (down[k] && !down[1 - k]) {
+			md_down = ids[k];
+		}
+	}
+	for (k = 0; k < 2 && md_down == UINT32_MAX; k++) {
+		if (recorded_down[k] || blank[k]) {
+			md_down = ids[k];
+		}
+	}
+	for (k = 0; k < 2 && md_down == UINT32_MAX; k++) {
+		if (down[k] && leg[k]->desc != NULL) {
+			md_down = ids[k];
+		}
+	}
+	__atomic_store_n(&t->md_down_durable, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&t->md_down, md_down, __ATOMIC_RELEASE);
+}
+
+static int
+tier_register_adopt(struct tier_register_ctx *ctx)
+{
+	struct vbdev_tier *t = ctx->t;
+	const struct tier_superblock *ref;
+	int rc;
+
+	if (!t->assembled) {
+		return 0;	/* new, whatever its disks were part of */
+	}
+	ref = tier_register_reference(ctx);
+	if (ref == NULL) {
+		SPDK_WARNLOG("tier '%s': assembled over disks without a superblock\n", t->bdev.name);
+		return 0;
+	}
+	rc = tier_register_check(ctx, ref);
+	if (rc != 0) {
+		return rc;
+	}
+	/* The composite is the same one: under another generation, a disk that comes back would
+	 * be taken for a stranger. */
+	memcpy(t->gen_uuid, ref->generation_uuid, sizeof(t->gen_uuid));
+	rc = tier_register_add_absent(t, ref);
+	if (rc != 0) {
+		return rc;
+	}
+	tier_register_check_mirrors(ctx, ref);
+	return 0;
+}
+
+static int
+tier_register_bdev(struct vbdev_tier *t)
+{
+	struct tier_band *ab;
+	int rc;
 
 	t->bdev.blocklen = t->blocklen;
 	t->bdev.blockcnt = t->total_num_blocks;
@@ -2069,17 +2284,13 @@ vbdev_tier_register(struct vbdev_tier *t)
 	 * here, rather than by the band; one served with no copy brings the kernel's own pages to
 	 * the band, so the ublk disk over an lvol of this composite asks the kernel for them aligned
 	 * as the band needs (an O_DIRECT file over a 4 KiB disk). The lvol takes it from here. */
-	{
-		struct tier_band *ab;
-
-		TAILQ_FOREACH(ab, &t->bands, link) {
-			if (tier_band_state(ab) != TIER_BAND_RETIRED && ab->desc != NULL) {
-				t->bdev.required_alignment = spdk_max(t->bdev.required_alignment,
-								      spdk_bdev_desc_get_bdev(ab->desc)->required_alignment);
-				/* A band with a volatile write cache gives the composite one: the lvol
-				 * above announces it (fork 0085), and its flushes reach the band. */
-				t->bdev.write_cache |= spdk_bdev_desc_get_bdev(ab->desc)->write_cache;
-			}
+	TAILQ_FOREACH(ab, &t->bands, link) {
+		if (tier_band_state(ab) != TIER_BAND_RETIRED && ab->desc != NULL) {
+			t->bdev.required_alignment = spdk_max(t->bdev.required_alignment,
+							      spdk_bdev_desc_get_bdev(ab->desc)->required_alignment);
+			/* A band with a volatile write cache gives the composite one: the lvol
+			 * above announces it (fork 0085), and its flushes reach the band. */
+			t->bdev.write_cache |= spdk_bdev_desc_get_bdev(ab->desc)->write_cache;
 		}
 	}
 
@@ -2095,11 +2306,149 @@ vbdev_tier_register(struct vbdev_tier *t)
 	t->registered = true;
 	SPDK_NOTICELOG("tier '%s' registered: %u bands, %" PRIu64 " blocks of %u bytes (sb_blocks=%u)\n",
 		       t->bdev.name, t->num_bands, t->bdev.blockcnt, t->bdev.blocklen, t->sb_blocks);
+	return 0;
+}
 
-	/* Rehydrate t->seq from the on-disk SBs, THEN persist the superblock to every
-	 * band. This makes the generation monotone across a restart. Async and
-	 * best-effort; failures are logged. */
-	tier_register_seed_seq_and_persist(t);
+static void
+tier_register_persisted(void *cb_arg, int rc)
+{
+	struct tier_register_ctx *ctx = cb_arg;
+
+	if (rc == 0 && ctx->t->deleting) {
+		rc = -ECANCELED;
+	}
+	if (rc == 0) {
+		rc = tier_register_bdev(ctx->t);
+	}
+	tier_register_finish(ctx, rc);
+}
+
+static void
+tier_register_reads_done(struct tier_register_ctx *ctx)
+{
+	struct vbdev_tier *t = ctx->t;
+	int i, rc = ctx->rc;
+
+	if (rc == 0 && t->deleting) {
+		rc = -ECANCELED;
+	}
+	if (rc != 0) {
+		tier_register_finish(ctx, rc);
+		return;
+	}
+	for (i = 0; i < TIER_MAX_BANDS; i++) {
+		if (ctx->sb[i] != NULL) {
+			t->seq = spdk_max(t->seq, ctx->sb[i]->seq);
+		}
+	}
+	if (ctx->seq_unknown) {
+		/* Above whatever the disk that cannot be read may hold. */
+		t->seq += 1ULL << 32;
+	}
+	rc = tier_register_adopt(ctx);
+	if (rc == 0) {
+		rc = tier_check_alignment(t);
+	}
+	if (rc == 0) {
+		t->sb_ready = true;
+		rc = tier_sb_write_all(t, tier_register_persisted, ctx);
+	}
+	if (rc != 0) {
+		tier_register_finish(ctx, rc);
+	}
+}
+
+static void
+tier_register_read_cb(void *cb_arg, const struct tier_superblock *sb, int rc)
+{
+	struct tier_register_read *rd = cb_arg;
+	struct tier_register_ctx *ctx = rd->ctx;
+	struct tier_band *band = rd->band;
+
+	free(rd);
+	switch (tier_sb_read_answer(sb, rc)) {
+	case TIER_SB_READ_FOUND:
+		ctx->sb[band->band_id] = malloc(sizeof(*sb));
+		if (ctx->sb[band->band_id] == NULL) {
+			ctx->rc = -ENOMEM;
+			break;
+		}
+		memcpy(ctx->sb[band->band_id], sb, sizeof(*sb));
+		break;
+	case TIER_SB_READ_NONE:
+		break;
+	case TIER_SB_READ_FAILED:
+		if (tier_band_state(band) == TIER_BAND_ACTIVE) {
+			SPDK_ERRLOG("tier '%s': cannot read the superblock of band %u ('%s'): %s. "
+				    "Retry, or assemble it degraded\n", ctx->t->bdev.name,
+				    band->band_id, band->base_bdev_name, spdk_strerror(-rc));
+			ctx->rc = rc;
+		} else {
+			ctx->seq_unknown = true;
+		}
+		break;
+	}
+	tier_band_desc_unpin(band);
+	if (--ctx->remaining == 0) {
+		tier_register_reads_done(ctx);
+	}
+}
+
+/* Register the composite bdev once its bands are configured (called by RPC). */
+int
+vbdev_tier_register(struct vbdev_tier *t, void (*cb)(void *cb_arg, int rc), void *cb_arg)
+{
+	struct tier_register_ctx *ctx;
+	struct tier_register_read *rd;
+	struct tier_band *b;
+	int rc;
+
+	/* A re-register would fail spdk_bdev_register with -EEXIST, and the error path
+	 * would then spdk_io_device_unregister() the io_device of the LIVE bdev.
+	 * Refuse up front. */
+	if (t->registered) {
+		return -EEXIST;
+	}
+	if (t->registering || t->deleting) {
+		return -EBUSY;
+	}
+	if (t->num_bands == 0 || t->blocklen == 0) {
+		return -EINVAL;
+	}
+	ctx = calloc(1, sizeof(*ctx));
+	if (ctx == NULL) {
+		return -ENOMEM;
+	}
+	ctx->t = t;
+	ctx->cb = cb;
+	ctx->cb_arg = cb_arg;
+	ctx->remaining = 1;	/* hold a ref while launching the per-band reads */
+	t->registering = true;
+	tier_async_op_begin(t);	/* defer any delete until this is over */
+	TAILQ_FOREACH(b, &t->bands, link) {
+		if (b->desc == NULL) {
+			continue;	/* absent, or unplugged since its assembly */
+		}
+		rd = calloc(1, sizeof(*rd));
+		if (rd == NULL) {
+			ctx->rc = -ENOMEM;
+			continue;
+		}
+		rd->ctx = ctx;
+		rd->band = b;
+		ctx->remaining++;
+		tier_band_desc_pin(b);	/* against an unplug */
+		rc = tier_sb_read_desc(b->desc, t->blocklen, tier_register_read_cb, rd);
+		if (rc != 0) {
+			ctx->rc = rc;
+			ctx->remaining--;
+			tier_band_desc_unpin(b);
+			free(rd);
+		}
+	}
+	if (--ctx->remaining == 0) {
+		tier_register_reads_done(ctx);
+	}
 	return 0;
 }
 
@@ -2398,7 +2747,7 @@ static inline bool
 tier_md_resync_legs_alive(const struct tier_md_resync_ctx *c)
 {
 	return c->src->desc != NULL && tier_band_state(c->src) == TIER_BAND_ACTIVE &&
-	       c->dst->desc != NULL && tier_band_state(c->dst) != TIER_BAND_RETIRED;
+	       c->dst->desc != NULL && !c->dst->removed;
 }
 
 static void
@@ -2446,9 +2795,11 @@ tier_md_resync_persisted(void *cb_arg, int rc)
 {
 	struct tier_md_resync_ctx *c = cb_arg;
 
-	if (rc != 0) {
-		/* Not durable: revert so the CSI retries (the copy itself is redoable). */
-		tier_band_set_state(c->dst, TIER_BAND_DEGRADED);
+	/* Not durable is not undone: the record may be on a disk, where a restart finds it, and
+	 * the leg must then have had every write. It is in sync and gets them all. The CSI
+	 * retries for the record alone. */
+	if (tier_band_state(c->dst) != TIER_BAND_ACTIVE) {
+		rc = -ENODEV;	/* unplugged meanwhile */
 	}
 	tier_md_resync_finish(c, rc);
 }
@@ -2479,16 +2830,27 @@ static void
 tier_md_resync_ch_open_done(struct spdk_io_channel_iter *i, int status)
 {
 	struct tier_md_resync_ctx *c = spdk_io_channel_iter_get_ctx(i);
+	struct vbdev_tier *t = c->t;
 
+	if (status == 0 && c->dst->removed) {
+		status = -ENODEV;
+	}
 	if (status != 0) {
+		__atomic_store_n(&t->md_joining, UINT32_MAX, __ATOMIC_RELEASE);
 		tier_md_resync_finish(c, status);
 		return;
 	}
-	/* Copy durable + channels reachable: activate the leg, persist, unquiesce. */
+	/* Copy durable + channels reachable: activate the leg, persist, unquiesce. No metadata
+	 * write is under way, so nothing can degrade a mirror here but an unplug, on this
+	 * thread. */
 	tier_band_set_state(c->dst, TIER_BAND_ACTIVE);
-	if (tier_sb_write_all(c->t, tier_md_resync_persisted, c) != 0) {
-		tier_band_set_state(c->dst, TIER_BAND_DEGRADED);
-		tier_md_resync_finish(c, -ENOMEM);
+	__atomic_store_n(&t->md_joining, UINT32_MAX, __ATOMIC_RELEASE);
+	__atomic_store_n(&t->md_down_durable, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&t->md_down, tier_band_state(c->src) == TIER_BAND_ACTIVE ? UINT32_MAX :
+			 c->src->band_id, __ATOMIC_RELEASE);
+	status = tier_sb_write_all(t, tier_md_resync_persisted, c);
+	if (status != 0) {
+		tier_md_resync_persisted(c, status);
 	}
 }
 
@@ -2504,6 +2866,13 @@ tier_md_resync_flush_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_a
 		tier_md_resync_finish(c, -EIO);
 		return;
 	}
+	if (c->dst->removed) {
+		/* Its channels are drained, or about to be: opened again, they would keep the
+		 * unplugged bdev from going. */
+		tier_md_resync_finish(c, -ENODEV);
+		return;
+	}
+	__atomic_store_n(&c->t->md_joining, c->dst->band_id, __ATOMIC_RELEASE);
 	spdk_for_each_channel(c->t, tier_md_resync_ch_open_iter, c,
 			      tier_md_resync_ch_open_done);
 }
@@ -2601,8 +2970,9 @@ vbdev_tier_resync_md(struct vbdev_tier *t, uint32_t target_band_id,
 	if (target_band_id != t->md_mirror_a && target_band_id != t->md_mirror_b) {
 		return -EINVAL;	/* only md legs carry the mirrored region */
 	}
-	if (tier_band_state(dst) != TIER_BAND_DEGRADED) {
-		return -EINVAL;	/* resync only rebuilds a degraded/replacement leg */
+	if (tier_band_state(dst) == TIER_BAND_ACTIVE) {
+		/* In sync already; its superblock may not say so yet. */
+		return tier_sb_write_all(t, cb, cb_arg);
 	}
 	src = tier_md_other_leg(t, dst);
 	if (src == NULL || tier_band_state(src) != TIER_BAND_ACTIVE || src->desc == NULL) {

@@ -1,0 +1,482 @@
+diff --git a/include/spdk/blob.h b/include/spdk/blob.h
+index c764fc4..64bfb20 100644
+--- a/include/spdk/blob.h
++++ b/include/spdk/blob.h
+@@ -452,6 +452,16 @@ uint64_t spdk_bs_get_cluster_size(struct spdk_blob_store *bs);
+  */
+ uint64_t spdk_bs_get_page_size(struct spdk_blob_store *bs);
+ 
++/**
++ * Get the size in bytes of the metadata, super block and masks included. It is
++ * at the start of the device.
++ *
++ * \param bs blobstore to query.
++ *
++ * \return size of the metadata in bytes.
++ */
++uint64_t spdk_bs_get_md_size(struct spdk_blob_store *bs);
++
+ /**
+  * Get the maximum growable size of blobstore, in bytes.
+  *
+@@ -557,14 +567,16 @@ uint64_t spdk_blob_get_cluster_lba(struct spdk_blob *blob, uint64_t cluster_num)
+ /**
+  * Claim a free cluster whose physical LBA falls within [lba_start, lba_start +
+  * lba_count) - the destination of a relocation. The caller must copy the data to
+- * the returned LBA and then call spdk_blob_relocate_commit().
++ * the returned LBA and then call spdk_blob_relocate_commit(). A cluster that the window
++ * covers in part is not one of its clusters, nor is one past the end of the device.
+  *
+  * \param blob Blob that will own the cluster.
+  * \param lba_start Start of the destination LBA window.
+  * \param lba_count Length of the destination LBA window.
+  * \param new_lba Filled with the physical LBA of the claimed cluster.
+  *
+- * \return 0 on success, -ENOSPC if the window holds no free cluster.
++ * \return 0 on success, -ENOSPC if the window holds no free cluster, -EINVAL if
++ * lba_start + lba_count wraps.
+  */
+ int spdk_blob_claim_cluster_in_range(struct spdk_blob *blob, uint64_t lba_start,
+ 				     uint64_t lba_count, uint64_t *new_lba);
+@@ -584,7 +596,8 @@ int spdk_blob_claim_cluster_in_range(struct spdk_blob *blob, uint64_t lba_start,
+  * \param cursor In/out cluster-index hint, or NULL.
+  * \param new_lba Filled with the physical LBA of the claimed cluster.
+  *
+- * \return 0 on success, -ENOSPC if no free cluster remains at or after the hint.
++ * \return 0 on success, -ENOSPC if no free cluster remains at or after the hint,
++ * -EINVAL if lba_start + lba_count wraps.
+  */
+ int spdk_blob_claim_cluster_in_range_from(struct spdk_blob *blob, uint64_t lba_start,
+ 		uint64_t lba_count, uint32_t *cursor, uint64_t *new_lba);
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 2e2e04f..a9047e0 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -4484,6 +4484,7 @@ struct spdk_bs_load_ctx {
+ 	uint32_t			md_window_pages;
+ 	uint32_t			md_window_start;
+ 	uint32_t			md_window_len;
++	uint32_t			md_window_failed_end;	/* Evariops 0094 */
+ 	uint32_t			md_window_reads;
+ 	uint32_t			md_window_served;
+ 
+@@ -4941,6 +4942,9 @@ bs_load_ctx_fail(struct spdk_bs_load_ctx *ctx, int bserrno)
+ 	assert(bserrno != 0);
+ 
+ 	spdk_free(ctx->mask);
++	/* Evariops 0094: a recovery that fails has these too. */
++	spdk_free(ctx->page);
++	free(ctx->extent_page_num);
+ 	spdk_free(ctx->md_window);
+ 	spdk_free(ctx->super);
+ 	bs_sequence_finish(ctx->seq, bserrno);
+@@ -5377,6 +5381,7 @@ bs_load_replay_md_chain_cpl(struct spdk_bs_load_ctx *ctx)
+ 		}
+ 		ctx->bs->num_free_clusters -= num_md_clusters;
+ 		spdk_free(ctx->page);
++		ctx->page = NULL;
+ 		if (ctx->md_window != NULL) {
+ 			SPDK_NOTICELOG("Recovery read %" PRIu32 " metadata pages in %" PRIu32
+ 				       " windows of up to %" PRIu32 " (Evariops 0071)\n",
+@@ -5464,6 +5469,8 @@ bs_load_replay_md_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	struct spdk_blob_md_page *page;
+ 
+ 	if (bserrno != 0) {
++		SPDK_ERRLOG("Recovery cannot read metadata page %" PRIu32 " (%s)\n", ctx->cur_page,
++			    spdk_strerror(-bserrno));
+ 		bs_load_ctx_fail(ctx, bserrno);
+ 		return;
+ 	}
+@@ -5527,7 +5534,14 @@ bs_load_replay_md_window_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	struct spdk_bs_load_ctx *ctx = cb_arg;
+ 
+ 	if (bserrno != 0) {
+-		bs_load_ctx_fail(ctx, bserrno);
++		/* Evariops 0094: a device made of several may refuse a read across two of them,
++		 * where it takes each page. The next window is read as one again. */
++		SPDK_WARNLOG("Recovery cannot read metadata pages %" PRIu32 " to %" PRIu32 " at once "
++			     "(%s), it reads them one by one\n", ctx->md_window_start,
++			     ctx->md_window_start + ctx->md_window_len - 1, spdk_strerror(-bserrno));
++		ctx->md_window_failed_end = ctx->md_window_start + ctx->md_window_len;
++		ctx->md_window_len = 0;
++		bs_load_replay_cur_md_page(ctx);
+ 		return;
+ 	}
+ 	ctx->md_window_reads++;
+@@ -5556,7 +5570,7 @@ bs_load_replay_cur_md_page(struct spdk_bs_load_ctx *ctx)
+ 			bs_load_replay_window_page(ctx);
+ 			return;
+ 		}
+-		if (!ctx->in_page_chain) {
++		if (!ctx->in_page_chain && ctx->cur_page >= ctx->md_window_failed_end) {
+ 			/* The scan left the window: the next one starts at this page. */
+ 			ctx->md_window_start = ctx->cur_page;
+ 			ctx->md_window_len = spdk_min(ctx->md_window_pages,
+@@ -6826,6 +6840,12 @@ spdk_bs_get_page_size(struct spdk_blob_store *bs)
+ 	return bs->md_page_size;
+ }
+ 
++uint64_t
++spdk_bs_get_md_size(struct spdk_blob_store *bs)
++{
++	return ((uint64_t)bs->md_start + bs->md_len) * bs->md_page_size;
++}
++
+ uint64_t
+ spdk_bs_get_max_growable_size(struct spdk_blob_store *bs)
+ {
+@@ -9886,17 +9906,22 @@ blob_claim_cluster_in_range(struct spdk_blob *blob, uint64_t lba_start, uint64_t
+ 			    uint32_t *cursor, uint64_t *new_lba)
+ {
+ 	struct spdk_blob_store *bs = blob->bs;
++	uint64_t cluster_blocks = bs_cluster_to_lba(bs, 1);
+ 	uint32_t c_start, c_end, cap, start, idx;
+ 	int rc = -ENOSPC;
+ 
+ 	assert(new_lba != NULL);
+ 
+-	c_start = (uint32_t)bs_lba_to_cluster(bs, lba_start);
+-	c_end = (uint32_t)bs_lba_to_cluster(bs, lba_start + lba_count);
+-	cap = spdk_bit_pool_capacity(bs->used_clusters);
+-	if (c_end > cap) {
+-		c_end = cap;
++	/* Evariops 0094: the window comes from an RPC as it is. One that wraps is an error of the
++	 * caller; the clusters are those that lie wholly inside, and are bounded by the device
++	 * before they are narrowed to 32 bits. */
++	if (lba_count > UINT64_MAX - lba_start) {
++		return -EINVAL;
+ 	}
++	cap = spdk_bit_pool_capacity(bs->used_clusters);
++	c_start = (uint32_t)spdk_min(lba_start / cluster_blocks +
++				     (lba_start % cluster_blocks != 0), (uint64_t)cap);
++	c_end = (uint32_t)spdk_min((lba_start + lba_count) / cluster_blocks, (uint64_t)cap);
+ 
+ 	/* Use the cursor only when it points past c_start, so the window's lower bound
+ 	 * always wins. */
+diff --git a/lib/blob/spdk_blob.map b/lib/blob/spdk_blob.map
+index e1fb669..0eec276 100644
+--- a/lib/blob/spdk_blob.map
++++ b/lib/blob/spdk_blob.map
+@@ -11,6 +11,7 @@
+ 	spdk_bs_set_super;
+ 	spdk_bs_get_super;
+ 	spdk_bs_get_cluster_size;
++	spdk_bs_get_md_size;
+ 	spdk_bs_get_page_size;
+ 	spdk_bs_get_io_unit_size;
+ 	spdk_bs_free_cluster_count;
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index 2c8fffb..a2c519f 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -75,17 +75,40 @@ vbdev_lvs_tier_band_usage(void *ctx, uint64_t lba_start, uint64_t num_blocks,
+ 	return 0;
+ }
+ 
++bool
++vbdev_lvs_md_not_mirrored(struct lvol_store_bdev *lvs_bdev, uint64_t *bytes)
++{
++	struct vbdev_tier *tier = vbdev_tier_get_by_name(spdk_bdev_get_name(lvs_bdev->bdev));
++	uint64_t md_size, mirrored;
++
++	if (tier == NULL || lvs_bdev->bdev != &tier->bdev) {
++		return false;
++	}
++	md_size = spdk_bs_get_md_size(lvs_bdev->lvs->blobstore);
++	mirrored = tier->md_num_blocks * spdk_bdev_get_block_size(lvs_bdev->bdev);
++	*bytes = md_size > mirrored ? md_size - mirrored : 0;
++	return true;
++}
++
+ static void
+ vbdev_lvs_tier_usage_register(struct lvol_store_bdev *lvs_bdev)
+ {
+ 	struct vbdev_tier *tier = vbdev_tier_get_by_name(spdk_bdev_get_name(lvs_bdev->bdev));
+ 	struct spdk_blob_store *bs;
+ 	uint32_t blocklen;
+-	uint64_t lvs_cluster_blocks;
++	uint64_t lvs_cluster_blocks, md_not_mirrored;
+ 
+-	if (tier == NULL || lvs_bdev->bdev != &tier->bdev) {
++	if (!vbdev_lvs_md_not_mirrored(lvs_bdev, &md_not_mirrored)) {
+ 		return;		/* this lvolstore does not sit on a tier composite */
+ 	}
++	/* Evariops 0094: the size of the mirrored region is given at the creation of the tier,
++	 * before anything knows what the lvolstore needs. */
++	if (md_not_mirrored != 0) {
++		SPDK_ERRLOG("lvolstore '%s': %" PRIu64 " bytes of its metadata are past the mirrored "
++			    "region of tier '%s' (%" PRIu64 " blocks), the loss of one disk is the loss "
++			    "of the lvolstore\n", lvs_bdev->lvs->name, md_not_mirrored, tier->bdev.name,
++			    tier->md_num_blocks);
++	}
+ 	/* The counting helper requires band boundaries to be blobstore-cluster
+ 	 * aligned. Band boundaries are aligned to the TIER grain (cluster_blocks),
+ 	 * so the requirement is: a real grain (>= 2 — the legacy 0 grain guarantees
+diff --git a/module/bdev/lvol/vbdev_lvol.h b/module/bdev/lvol/vbdev_lvol.h
+index 288bc3d..4154501 100644
+--- a/module/bdev/lvol/vbdev_lvol.h
++++ b/module/bdev/lvol/vbdev_lvol.h
+@@ -37,6 +37,16 @@ int vbdev_lvs_create_ext(const char *base_bdev_name, const char *name, uint32_t
+ void vbdev_lvs_destruct(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg);
+ void vbdev_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg);
+ 
++/**
++ * \brief Evariops 0094: tell whether the metadata of an lvolstore is mirrored by the tier it is on.
++ *
++ * \param lvs_bdev Pointer to the lvolstore bdev.
++ * \param bytes Set to how much of the metadata lies past the mirrored region of the tier.
++ *
++ * \return true if the lvolstore is on a tier, false otherwise.
++ */
++bool vbdev_lvs_md_not_mirrored(struct lvol_store_bdev *lvs_bdev, uint64_t *bytes);
++
+ int vbdev_lvol_create(struct spdk_lvol_store *lvs, const char *name, uint64_t sz,
+ 		      bool thin_provisioned, enum lvol_clear_method clear_method,
+ 		      spdk_lvol_op_with_handle_complete cb_fn,
+diff --git a/module/bdev/lvol/vbdev_lvol_rpc.c b/module/bdev/lvol/vbdev_lvol_rpc.c
+index f557bd9..b4be93e 100644
+--- a/module/bdev/lvol/vbdev_lvol_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_rpc.c
+@@ -803,7 +803,7 @@ static void
+ rpc_dump_lvol_store_info(struct spdk_json_write_ctx *w, struct lvol_store_bdev *lvs_bdev)
+ {
+ 	struct spdk_blob_store *bs;
+-	uint64_t cluster_size;
++	uint64_t cluster_size, md_not_mirrored;
+ 
+ 	bs = lvs_bdev->lvs->blobstore;
+ 	cluster_size = spdk_bs_get_cluster_size(bs);
+@@ -818,6 +818,9 @@ rpc_dump_lvol_store_info(struct spdk_json_write_ctx *w, struct lvol_store_bdev *
+ 	spdk_json_write_named_uint64(w, "block_size", spdk_bs_get_io_unit_size(bs));
+ 	spdk_json_write_named_uint64(w, "cluster_size", cluster_size);
+ 	spdk_json_write_named_uint64(w, "max_growable_size", spdk_bs_get_max_growable_size(bs));
++	if (vbdev_lvs_md_not_mirrored(lvs_bdev, &md_not_mirrored)) {
++		spdk_json_write_named_uint64(w, "md_bytes_not_mirrored", md_not_mirrored);
++	}
+ 
+ 	spdk_json_write_object_end(w);
+ }
+diff --git a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+index 5d604f3..324eb5a 100644
+--- a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+@@ -65,6 +65,7 @@ DEFINE_STUB(spdk_blob_get_esnap_bs_dev, struct spdk_bs_dev *, (const struct spdk
+ DEFINE_STUB(spdk_lvol_is_degraded, bool, (const struct spdk_lvol *lvol), false);
+ DEFINE_STUB(spdk_blob_get_num_allocated_clusters, uint64_t, (struct spdk_blob *blob), 0);
+ DEFINE_STUB(spdk_blob_get_num_lost_clusters, uint32_t, (struct spdk_blob *blob), 0);
++DEFINE_STUB(spdk_bs_get_md_size, uint64_t, (struct spdk_blob_store *bs), 0);
+ /* Evariops 0041: an lvolstore on a bdev_tier composite registers a per-band usage provider.
+  * No composite here: the lookup finds none, so no provider is registered or counted. */
+ DEFINE_STUB(vbdev_tier_get_by_name, struct vbdev_tier *, (const char *name), NULL);
+@@ -2136,6 +2137,37 @@ ut_lvol_set_external_parent(void)
+ 	CU_ASSERT(g_lvolerrno == 0);
+ }
+ 
++/* Evariops 0094: how much of an lvolstore's metadata the tier under it does not mirror. */
++static void
++ut_lvs_md_not_mirrored(void)
++{
++	struct vbdev_tier tier = { .md_num_blocks = 256 };
++	struct spdk_bdev other = { .name = "other", .blocklen = 4096 };
++	struct spdk_lvol_store lvs = {};
++	struct lvol_store_bdev lvs_bdev = { .lvs = &lvs, .bdev = &other };
++	uint64_t bytes = 7;
++
++	tier.bdev.name = "tier";
++	tier.bdev.blocklen = 4096;
++
++	CU_ASSERT(vbdev_lvs_md_not_mirrored(&lvs_bdev, &bytes) == false);
++	/* A tier that has the name of the bdev, and is not that bdev. */
++	MOCK_SET(vbdev_tier_get_by_name, &tier);
++	CU_ASSERT(vbdev_lvs_md_not_mirrored(&lvs_bdev, &bytes) == false);
++	CU_ASSERT(bytes == 7);
++
++	lvs_bdev.bdev = &tier.bdev;
++	MOCK_SET(spdk_bs_get_md_size, 256 * 4096);
++	CU_ASSERT(vbdev_lvs_md_not_mirrored(&lvs_bdev, &bytes) == true);
++	CU_ASSERT(bytes == 0);
++	MOCK_SET(spdk_bs_get_md_size, 520 * 4096);
++	CU_ASSERT(vbdev_lvs_md_not_mirrored(&lvs_bdev, &bytes) == true);
++	CU_ASSERT(bytes == 264 * 4096);
++
++	MOCK_CLEAR(spdk_bs_get_md_size);
++	MOCK_CLEAR(vbdev_tier_get_by_name);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -2170,6 +2202,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, ut_lvol_esnap_clone_bad_args);
+ 	CU_ADD_TEST(suite, ut_lvol_shallow_copy);
+ 	CU_ADD_TEST(suite, ut_lvol_set_external_parent);
++	CU_ADD_TEST(suite, ut_lvs_md_not_mirrored);
+ 
+ 	allocate_threads(1);
+ 	set_thread(0);
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 957d8a3..91b5d67 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -2997,6 +2997,94 @@ bs_dirty_load_reads_md_by_windows(void)
+ 	free(large);
+ }
+ 
++/* Evariops 0094: a device in two parts, that serves no read across them, nor of a dead page. */
++static uint64_t g_ut_part_lba;
++static uint64_t g_ut_dead_lba;
++
++static void
++ut_dev_read_in_parts(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, void *payload,
++		     uint64_t lba, uint32_t lba_count, struct spdk_bs_dev_cb_args *cb_args)
++{
++	if ((lba < g_ut_part_lba && lba + lba_count > g_ut_part_lba) ||
++	    (lba <= g_ut_dead_lba && lba + lba_count > g_ut_dead_lba)) {
++		cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, -EIO);
++		return;
++	}
++	ut_dev_read_counted(dev, channel, payload, lba, lba_count, cb_args);
++}
++
++static void
++bs_dirty_load_reads_md_across_two_parts(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_bs_dev *dev;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	spdk_blob_id blobids[12];
++	uint32_t default_window = g_bs_recover_md_window_bytes, md_len = bs->md_len;
++	uint64_t free_clusters, reads;
++	unsigned int i;
++
++	for (i = 0; i < SPDK_COUNTOF(blobids); i++) {
++		ut_spdk_blob_opts_init(&opts);
++		opts.num_clusters = 1;
++		blob = ut_blob_create_and_open(bs, &opts);
++		blobids[i] = spdk_blob_get_id(blob);
++		spdk_blob_close(blob, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++	}
++	free_clusters = spdk_bs_free_cluster_count(bs);
++
++	/* Windows of four pages: the second one, pages 4 to 7, is the one across. */
++	SPDK_CU_ASSERT_FATAL(md_len > 16);
++	g_bs_recover_md_window_bytes = 4 * bs->md_page_size;
++	g_ut_part_lba = bs_md_page_to_lba(bs, 6);
++	g_ut_dead_lba = UINT64_MAX;
++	bs_free(bs);
++	dev = init_dev();
++	dev->read = ut_dev_read_in_parts;
++	reads = g_ut_md_window_reads;
++	g_ut_md_window_largest_read = 0;
++	g_bs = NULL;
++	spdk_bs_load(dev, NULL, bs_op_with_handle_complete, NULL);
++	poll_threads();
++	reads = g_ut_md_window_reads - reads;
++	CU_ASSERT(g_bserrno == 0);
++	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
++	bs = g_bs;
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++	for (i = 0; i < SPDK_COUNTOF(blobids); i++) {
++		spdk_bs_open_blob(bs, blobids[i], blob_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		spdk_blob_close(g_blob, blob_op_complete, NULL);
++		poll_threads();
++	}
++	/* The others are still read by four. */
++	CU_ASSERT(g_ut_md_window_largest_read == 4 * bs->md_page_size);
++	CU_ASSERT(reads < md_len);
++
++	/* A page that does not read alone either ends the load. */
++	g_ut_dead_lba = bs_md_page_to_lba(bs, 5);
++	bs_free(bs);
++	dev = init_dev();
++	dev->read = ut_dev_read_in_parts;
++	g_bs = NULL;
++	spdk_bs_load(dev, NULL, bs_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -EIO);
++	CU_ASSERT(g_bs == NULL);
++
++	g_bs_recover_md_window_bytes = default_window;
++	dev = init_dev();
++	spdk_bs_load(dev, NULL, bs_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
++	g_blob = NULL;
++}
++
+ static void
+ bs_load_after_failed_grow(void)
+ {
+@@ -6082,6 +6170,50 @@ blob_relocate_commit_extpage_ordered(void)
+ 	g_blob = NULL;
+ }
+ 
++/* Evariops 0094: the window of a claim is the caller's, any two numbers. */
++static void
++blob_claim_window_is_checked(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob *blob;
++	struct spdk_blob_opts opts;
++	uint64_t one = bs_cluster_to_lba(bs, 1), mid = bs_cluster_to_lba(bs, bs->total_clusters / 2);
++	uint64_t free_clusters, new_lba = 0;
++	uint32_t cursor = 0;
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.num_clusters = 1;
++	blob = ut_blob_create_and_open(bs, &opts);
++	free_clusters = spdk_bs_free_cluster_count(bs);
++
++	/* The end wraps. */
++	CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, mid, UINT64_MAX, &new_lba) == -EINVAL);
++	CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, UINT64_MAX, one, &new_lba) == -EINVAL);
++	/* Past the end of the device, by a number of clusters that 32 bits do not hold. */
++	CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, mid + (one << 32), one, &new_lba) == -ENOSPC);
++	CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, UINT64_MAX, 0, &new_lba) == -ENOSPC);
++	/* No whole cluster inside. */
++	CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, mid + 1, one, &new_lba) == -ENOSPC);
++	CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, mid, one - 1, &new_lba) == -ENOSPC);
++	CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, mid, 0, &new_lba) == -ENOSPC);
++	CU_ASSERT(new_lba == 0);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++
++	/* One, between two that the window cuts. */
++	CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, mid + 1, 2 * one, &new_lba) == 0);
++	CU_ASSERT(new_lba == mid + one);
++	CU_ASSERT(spdk_blob_claim_cluster_in_range(blob, mid + 1, 2 * one, &new_lba) == -ENOSPC);
++	spdk_blob_release_cluster_lba(blob, mid + one);
++	/* To the last block there may be. */
++	CU_ASSERT(spdk_blob_claim_cluster_in_range_from(blob, mid, UINT64_MAX - mid, &cursor,
++			&new_lba) == 0);
++	CU_ASSERT(new_lba == mid);
++	spdk_blob_release_cluster_lba(blob, mid);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++
++	ut_blob_close_and_delete(bs, blob);
++}
++
+ /* Evariops 0091: a commit whose cluster is not at the expected LBA any more changes nothing. */
+ static void
+ blob_relocate_commit_compares_and_swaps(void)
+@@ -12252,6 +12384,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite, bs_load);
+ 		CU_ADD_TEST(suite_bs, bs_load_pending_removal);
+ 		CU_ADD_TEST(suite_bs, bs_dirty_load_reads_md_by_windows);
++		CU_ADD_TEST(suite_bs, bs_dirty_load_reads_md_across_two_parts);
+ 		CU_ADD_TEST(suite_bs, blob_clone_grown_reads_past_its_parent_through_the_domain);
+ 		CU_ADD_TEST(suite, bs_load_custom_cluster_size);
+ 		CU_ADD_TEST(suite, bs_load_after_failed_grow);
+@@ -12288,6 +12421,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_thin_prov_update_extpage_ordered);
+ 		CU_ADD_TEST(suite_bs, blob_thin_prov_alloc_extpage_concurrently);
+ 		CU_ADD_TEST(suite_bs, blob_relocate_commit_extpage_ordered);
++		CU_ADD_TEST(suite_bs, blob_claim_window_is_checked);
+ 		CU_ADD_TEST(suite_bs, blob_relocate_commit_compares_and_swaps);
+ 		CU_ADD_TEST(suite_bs, blob_relocate_frees_old_cluster_once_extent_is_durable);
+ 		CU_ADD_TEST(suite_bs, blob_relocate_commit_failure_restores_the_extent);

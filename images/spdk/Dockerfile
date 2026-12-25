@@ -5,13 +5,13 @@
 #
 # Multi-stage build:
 #   Stage 1 (builder)    — Compiles SPDK from source on Fedora 43
-#   Stage 1b (unit-tests) — Runs the upstream unit tests of what the series
-#                           patches, on the tree built in stage 1
+#   Stage 1b (unit-tests) — Runs the unit tests of what the series patches and of
+#                           the modules, on the tree built in stage 1
 #   Stage 2 (collector)  — Collects exact runtime closure (binary + shared libs)
 #   Stage 3 (final)      — Scratch-based, no shell, no package manager
 #
 # Build:
-#   docker build -t ghcr.io/evariops/spdk:v1.0.0 .
+#   docker build -f images/spdk/Dockerfile -t ghcr.io/evariops/spdk:v26.09.0 .
 #
 # Required K8s securityContext:
 #   capabilities:
@@ -40,10 +40,9 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG SPDK_VERSION=v26.09
 # Supply chain: a git TAG is mutable — pin the exact upstream commit and
 # verify it after clone, so a moved/replaced tag fails the build instead of
-# silently shipping different sources. Must match vendor/spdk (v26.09).
-ARG SPDK_COMMIT_SHA=0bbb7fe
-ARG TARGETARCH
-ARG BUILD_TYPE=release
+# silently shipping different sources. The full hash: a short one is not a pin,
+# another commit can be made to match it.
+ARG SPDK_COMMIT_SHA=0bbb7fe4dccfb31e8d446da8822360704949d1e9
 
 WORKDIR /build
 
@@ -53,7 +52,7 @@ RUN dnf install -y --setopt=install_weak_deps=False --nodocs git && \
 
 RUN git clone --branch "${SPDK_VERSION}" --depth 1 --recurse-submodules \
         https://github.com/spdk/spdk.git && \
-    ACTUAL="$(git -C spdk rev-parse --short=7 HEAD)" && \
+    ACTUAL="$(git -C spdk rev-parse HEAD)" && \
     if [ "${ACTUAL}" != "${SPDK_COMMIT_SHA}" ]; then \
         echo "FATAL: tag ${SPDK_VERSION} resolves to ${ACTUAL}, expected ${SPDK_COMMIT_SHA} (tag moved?)" >&2; \
         exit 1; \
@@ -83,12 +82,16 @@ RUN ./scripts/pkgdep.sh -d
 ENV PATH="/var/spdk/dependencies/pip/bin:${PATH}"
 
 # Ensure io_uring and AIO dependencies are present (pkgdep.sh may not install them)
-RUN dnf install -y --setopt=install_weak_deps=False --nodocs liburing-devel libaio-devel glibc-static && \
+# and the sanitizers' runtimes for SANITIZE=yes.
+RUN dnf install -y --setopt=install_weak_deps=False --nodocs liburing-devel libaio-devel glibc-static \
+        libasan libubsan && \
     dnf clean all && rm -rf /var/cache/dnf
 
 # ── Inject CBT + tier modules and patches ──
 COPY module/bdev/cbt/ module/bdev/cbt/
 COPY module/bdev/tier/ module/bdev/tier/
+# The bench their unit suites share (compiled by the unit-tests stage only)
+COPY module/bdev/ut/ module/bdev/ut/
 COPY patches/ /build/patches/
 
 # Register CBT + tier in the bdev module build, link list, and deps & apply patches
@@ -123,12 +126,28 @@ RUN sed -i '/^DIRS-y += delay/s/$/ cbt tier/' module/bdev/Makefile && \
 #   iscsi-initiator, vhost, virtio, fsdev (FUSE), daos, rbd (Ceph),
 #   dpdk-compressdev
 #
+# STILL LINKED, though nothing here uses them: upstream's configure has no switch
+# for the iSCSI target (lib/iscsi), NBD, FTL, or the error, delay, passthru, gpt,
+# null and split bdevs. They are reachable through the RPC socket alone, whose mode
+# (0600, patch 0010) is therefore the boundary; an iSCSI target listens only once a
+# portal group is created.
+#
 # ublk is built only when asked for (--with-ublk), and the configure is checked
 # for it: without the flag the image built, silently, with no ublk at all.
+#
+# Declared here and not at the top: an ARG is part of the cache key of every RUN
+# after it, and the dependency layers above are the same for every build.
+ARG TARGETARCH
+ARG BUILD_TYPE=release
+# "yes" builds with AddressSanitizer and UndefinedBehaviorSanitizer: the tree the
+# unit tests of a PR run on. Never for an image.
+ARG SANITIZE=no
 RUN SPDK_ARCH=$([ "${TARGETARCH}" = "arm64" ] && echo "armv8-a" || echo "nehalem") && \
     DEBUG_FLAG=$([ "${BUILD_TYPE}" = "debug" ] && echo "--enable-debug" || true) && \
+    SANITIZE_FLAGS=$([ "${SANITIZE}" = "yes" ] && echo "--enable-asan --enable-ubsan" || true) && \
     ./configure \
         ${DEBUG_FLAG} \
+        ${SANITIZE_FLAGS} \
         --disable-tests \
         --disable-unit-tests \
         --disable-examples \
@@ -155,7 +174,10 @@ RUN make -j"$(nproc)"
 # usage and exits 2.
 COPY images/spdk/takeover-proof/ /build/takeover-proof/
 RUN gcc -static -O2 -Wall -Wextra -Werror -o /build/spdk-takeover-proof /build/takeover-proof/spdk-takeover-proof.c && \
-    { /build/spdk-takeover-proof 2> /dev/null; test $? -eq 2; }
+    { /build/spdk-takeover-proof 2> /dev/null; test $? -eq 2; } && \
+    # Its own test: the tool against fake targets and disks, so that it fails when it must.
+    gcc -O1 -g -Wall -Wextra -Werror -o /tmp/test_takeover_proof /build/takeover-proof/test_takeover_proof.c && \
+    /tmp/test_takeover_proof && rm /tmp/test_takeover_proof
 
 # What this image was built with, for a client that cannot run a shell in it (the
 # release image is FROM scratch): the operator's image warmer runs it on each node
@@ -190,14 +212,15 @@ RUN if [ "${BUILD_TYPE}" != "debug" ]; then \
 
 
 # ============================================================================
-# Stage 1b: Upstream unit tests of what the series patches
+# Stage 1b: Unit tests of what the series patches, and of the modules
 # ============================================================================
 # On the tree just built, not a second build: the suites are compiled against
 # the libraries above and run here. Both images derive from this stage (the
 # collector below, and the debug image's COPY). The suites run in the DEBUG
 # build (asserts on, the configuration upstream runs them in), on each arch; a
 # failing suite fails that build, and the release publish needs every build of
-# the matrix. The release build passes through at no cost.
+# the matrix. The release build passes through at no cost. A PR runs this stage
+# alone, with SANITIZE=yes, before anyone has approved an image build for it.
 # images/spdk/unit-tests.map says which suites a patched file owes; see
 # patches/README.md ("Unit tests").
 FROM builder AS unit-tests
@@ -237,6 +260,13 @@ RUN set -euo pipefail && \
         mkdir -p "${dir}"; \
         cp --dereference "${lib}" "${dir}/"; \
     done < /tmp/libs.txt && \
+    \
+    # ── The packages they come from: a scratch image has no package database, and
+    #    an SBOM made of it would name neither glibc nor OpenSSL ──
+    mkdir -p /rt/usr/local/share/spdk && \
+    xargs -r rpm -qf --qf '%{NAME}\t%{EPOCHNUM}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n' \
+        < /tmp/libs.txt | sort -u > /rt/usr/local/share/spdk/runtime-packages.tsv && \
+    grep -q '^glibc' /rt/usr/local/share/spdk/runtime-packages.tsv && \
     \
     # ── Dynamic linker (path hard-coded in ELF PT_INTERP) ──
     interp=$(readelf -l build/bin/spdk_tgt \
@@ -316,7 +346,7 @@ COPY --from=unit-tests /build/spdk/scripts/ /usr/local/share/spdk/scripts/
 LABEL org.opencontainers.image.title="SPDK Data Engine (debug)" \
       org.opencontainers.image.description="Fedora-based SPDK debug image with gdb, strace, perf, and RPC scripts" \
       org.opencontainers.image.vendor="Evariops" \
-      org.opencontainers.image.source="https://github.com/Evariops/containers" \
+      org.opencontainers.image.source="https://github.com/Evariops/spdk" \
       org.opencontainers.image.licenses="Apache-2.0" \
       io.k8s.security.capabilities.required="SYS_ADMIN,IPC_LOCK"
 
@@ -341,7 +371,7 @@ FROM scratch
 LABEL org.opencontainers.image.title="SPDK Data Engine" \
       org.opencontainers.image.description="Ultra-minimal hardened SPDK for NVMe-oF TCP (built without RDMA)" \
       org.opencontainers.image.vendor="Evariops" \
-      org.opencontainers.image.source="https://github.com/Evariops/containers" \
+      org.opencontainers.image.source="https://github.com/Evariops/spdk" \
       org.opencontainers.image.licenses="Apache-2.0" \
       io.k8s.security.capabilities.required="SYS_ADMIN,IPC_LOCK"
 
@@ -354,8 +384,9 @@ ENV PATH="/usr/local/bin" \
 
 EXPOSE 4420
 
-# Non-root. Pod spec must grant capabilities:
-#   add: [SYS_ADMIN, IPC_LOCK]   drop: [ALL]
+# Non-root: enough for NVMe-oF/TCP. ublk and VFIO need uid 0 with SYS_ADMIN and
+# IPC_LOCK: a capability added to a container that runs as uid 1000 is not effective
+# (README, "K8s securityContext").
 USER 1000:1000
 
 ENTRYPOINT ["/usr/local/bin/spdk_tgt"]

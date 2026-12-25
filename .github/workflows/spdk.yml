@@ -17,20 +17,17 @@ on:
     tags: ["spdk/v*"]
     paths:
       - "images/spdk/**"
-      - "module/bdev/cbt/**"
-      - "module/bdev/tier/**"
+      - "module/**"
       - "patches/**"
+      - "scripts/**"
+      - ".github/scripts/**"
       - ".github/workflows/spdk.yml"
   pull_request:
-    # TS3: `opened` so lint + unit tests run on EVERY PR from the first push;
-    # image builds stay gated by the authorize job (label + allowlist).
-    types: [opened, labeled, synchronize]
-    paths:
-      - "images/spdk/**"
-      - "module/bdev/cbt/**"
-      - "module/bdev/tier/**"
-      - "patches/**"
-      - ".github/workflows/spdk.yml"
+    # lint and the unit tests run on EVERY PR from the first push; image builds
+    # stay gated by the authorize job (label + allowlist).
+    types: [opened, reopened, labeled, synchronize]
+    # On every PR, whatever it touches: `ci-gate` is required, and only this workflow
+    # answers for it.
   workflow_dispatch:
 
 # ── Top-level permissions (least-privilege baseline) ─────────────
@@ -78,24 +75,71 @@ jobs:
           dockerfile: images/spdk/Dockerfile
           config: images/spdk/.hadolint.yaml
 
-      # TS2: host-compiled unit tests of the PRODUCTION tier code (mock SPDK
-      # headers — no SPDK/Docker build involved, runs in seconds). Kept in this
-      # job to avoid spinning an extra runner; a failure blocks the image build
-      # via the compute-tag dependency below.
-      - name: Tier module unit tests (T1, ASAN+UBSAN)
+      - name: Lint shell scripts
+        # SC2154: a loop variable of a single-quoted trap, read as unassigned.
+        run: shellcheck -S warning -e SC2154 images/spdk/*.sh scripts/*.sh .github/scripts/*.sh
+
+      - name: Every patch has its row in patches/README.md
+        run: scripts/patches.sh index
+
+      - name: SBOM enrichment
+        run: .github/scripts/test-enrich-sbom.sh
+
+      # Host-compiled tests of the PRODUCTION tier code (mock SPDK headers — no
+      # SPDK/Docker build involved, runs in seconds): the on-disk format.
+      - name: Tier superblock tests (ASAN+UBSAN)
         run: make -C module/bdev/tier/test
+
+  # ────────────────────────────────────────────────────────────────
+  # 1b. Unit tests — every PR, no label, no secret, nothing pushed
+  # ────────────────────────────────────────────────────────────────
+  # The suites the series owes and the modules' own, on a tree of its own with
+  # AddressSanitizer and UndefinedBehaviorSanitizer on. The debug image runs them
+  # again as it is built, on each arch, without the sanitizers.
+  unit-tests:
+    needs: [lint]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the tree and run the suites
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: images/spdk/Dockerfile
+          target: unit-tests
+          platforms: linux/amd64
+          build-args: |
+            BUILD_TYPE=debug
+            SANITIZE=yes
+          push: false
+          # The dependency layers of the debug build: nothing above the configure
+          # depends on the build arguments.
+          cache-from: type=gha,scope=spdk-debug-amd64
 
   # ────────────────────────────────────────────────────────────────
   # 2. Compute image tag (single source of truth)
   # ────────────────────────────────────────────────────────────────
   compute-tag:
-    needs: [authorize, lint]
+    needs: [authorize, lint, unit-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       minor_tag: ${{ steps.tag.outputs.minor_tag }}
+      # Whether the images of this run go to the registry: those of a release tag and
+      # of an authorized PR. The others are built and tested on their runner.
+      push: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'pull_request' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -173,8 +217,8 @@ jobs:
           target: ${{ matrix.target || null }}
           platforms: linux/${{ matrix.arch }}
           build-args: ${{ matrix.variant == 'debug' && 'BUILD_TYPE=debug' || '' }}
-          push: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'pull_request' }}
-          load: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
+          push: ${{ needs.compute-tag.outputs.push == 'true' }}
+          load: ${{ needs.compute-tag.outputs.push != 'true' }}
           tags: ${{ matrix.image }}:${{ needs.compute-tag.outputs.tag }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.version=${{ needs.compute-tag.outputs.tag }}
@@ -182,13 +226,24 @@ jobs:
           cache-from: type=gha,scope=spdk-${{ matrix.variant }}-${{ matrix.arch }}
           cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,scope=spdk-{0}-{1},mode=max', matrix.variant, matrix.arch) || '' }}
 
+      # The release image has no shell: started as it is deployed, and asked over
+      # its RPC socket for a volume to serve.
+      - name: Start the release image
+        if: matrix.variant == 'release'
+        env:
+          IMAGE: ${{ matrix.image }}:${{ needs.compute-tag.outputs.tag }}-${{ matrix.arch }}
+        run: images/spdk/release-smoke.sh "$IMAGE"
+
       # ── Vulnerability scan (gate — before manifest merge) ─────
+      # Trivy has no advisories for Fedora, and the release image carries no package
+      # database: this finds neither glibc's nor OpenSSL's vulnerabilities. What it
+      # reads is what is left: the debug image's Python packages, and secrets.
       - name: Trivy vulnerability scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
-          image-ref: ${{ (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) && steps.build.outputs.imageid || format('{0}:{1}-{2}', matrix.image, needs.compute-tag.outputs.tag, matrix.arch) }}
+          image-ref: ${{ matrix.image }}:${{ needs.compute-tag.outputs.tag }}-${{ matrix.arch }}
           format: "table"
           exit-code: "1"
           severity: "HIGH,CRITICAL"
@@ -238,14 +293,14 @@ jobs:
   # ────────────────────────────────────────────────────────────────
   # 3b. ublk functional — the ublk patches on the runner's kernel
   # ────────────────────────────────────────────────────────────────
-  # Upstream has no unit suite for lib/ublk: the debug image serves disks
+  # What lib/ublk's unit suite cannot show: the debug image serves disks
   # through the host's ublk_drv, and the script restarts, kills and starves
   # the process under a writer. A case the host's driver cannot serve
   # prints SKIP. The hosted runner's kernel (6.17) loads the driver from
   # linux-modules-extra and has every feature the series uses.
   ublk-functional:
     needs: [compute-tag, build]
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -297,14 +352,15 @@ jobs:
             --entrypoint bash "$IMAGE" /multireactor-functional.sh
 
   # ────────────────────────────────────────────────────────────────
-  # 3c. LOCAL functional — the in-memory transport pair (0076)
+  # 3c. LOCAL functional — the in-memory transport pair (0076), and raid5f
   # ────────────────────────────────────────────────────────────────
   # Initiators and an NVMe-oF target of one spdk_tgt, joined in memory:
   # data, hosts, reservations against a host of a second process, pause,
-  # namespace and ANA events, teardown. No device, no privilege.
+  # namespace and ANA events, teardown. Then a raid5f over files: writes, verify,
+  # repair, degraded service. No device, no privilege.
   local-functional:
     needs: [compute-tag, build]
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -314,7 +370,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: images/spdk/local-functional.sh
+          sparse-checkout: |
+            images/spdk/local-functional.sh
+            scripts/vec-smoke.sh
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -333,11 +391,19 @@ jobs:
             -v "$PWD/images/spdk/local-functional.sh:/local-functional.sh:ro" \
             --entrypoint bash "$IMAGE" /local-functional.sh
 
+      - name: Write, verify, repair and degrade a raid5f
+        env:
+          IMAGE: ghcr.io/evariops/spdk-debug:${{ needs.compute-tag.outputs.tag }}-amd64
+        run: |
+          docker run --rm --user 0:0 \
+            -v "$PWD/scripts/vec-smoke.sh:/vec-smoke.sh:ro" \
+            --entrypoint bash "$IMAGE" /vec-smoke.sh
+
   # ────────────────────────────────────────────────────────────────
   # 4b. Release publish — multi-arch manifest + Sign + SBOM + Attest
   # ────────────────────────────────────────────────────────────────
   publish:
-    needs: [compute-tag, build]
+    needs: [compute-tag, build, ublk-functional, local-functional]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -415,6 +481,23 @@ jobs:
         run: |
           cosign sign --yes "${IMAGE}@${DIGEST}"
 
+      # The release image is FROM scratch: a scanner finds no package in it. The
+      # collector lists the Fedora packages its libraries come from.
+      - name: Read the image's runtime packages
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+          IMAGE: ${{ matrix.image }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          : > runtime-packages.tsv
+          if [[ "${VARIANT}" == release ]]; then
+            id="$(docker create "${IMAGE}@${DIGEST}")"
+            docker cp "${id}:/usr/local/share/spdk/runtime-packages.tsv" runtime-packages.tsv
+            docker rm "${id}" > /dev/null
+            test -s runtime-packages.tsv
+          fi
+
       # ── SBOM generation (SPDX) ───────────────────────────────
       - name: Generate SBOM (SPDX)
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
@@ -456,6 +539,7 @@ jobs:
             --purl "pkg:github/spdk/spdk@v${VER}" \
             --download "https://github.com/spdk/spdk/archive/refs/tags/v${VER}.tar.gz" \
             --vcs "https://github.com/spdk/spdk" \
+            --runtime-packages runtime-packages.tsv \
             --spdx sbom.spdx.json \
             --cdx sbom.cdx.json
 
@@ -478,23 +562,49 @@ jobs:
   # 5. CI gate — statut unique exigé par la branch protection
   # ────────────────────────────────────────────────────────────────
   # `publish` et `publish-pr` ne sont pas dans `needs` : ils ne tournent
-  # que sur tag ou après autorisation, donc leur `skipped` n'apporte rien.
-  # Une PR non autorisée saute build, et seul lint reste déterminant.
+  # que sur tag ou après autorisation.
+  #
+  # `skipped` n'est pas un succès. Un job n'a le droit d'être sauté que si le
+  # déclencheur le prévoit : lint et les tests unitaires tournent toujours ;
+  # sans autorisation (PR sans label), aucune image n'est construite, et les
+  # jobs qui en dépendent sont sautés ; sur main, l'image n'est pas poussée, et
+  # les tests fonctionnels qui la tirent non plus.
   ci-gate:
     name: ci-gate
-    needs: [lint, build, ublk-functional, local-functional]
+    needs: [authorize, lint, unit-tests, build, ublk-functional, local-functional]
     if: always()
     runs-on: ubuntu-26.04
     steps:
       - name: Check upstream jobs
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          AUTHORIZE: ${{ needs.authorize.result }}
+          LINT: ${{ needs.lint.result }}
+          UNIT_TESTS: ${{ needs.unit-tests.result }}
+          BUILD: ${{ needs.build.result }}
+          UBLK_FUNCTIONAL: ${{ needs.ublk-functional.result }}
+          LOCAL_FUNCTIONAL: ${{ needs.local-functional.result }}
         run: |
           set -euo pipefail
-          echo "Resultats amont : ${RESULTS}"
-          for result in ${RESULTS}; do
-            case "${result}" in
-              success | skipped) ;;
-              *) echo "::error::job amont en echec (${result})" ; exit 1 ;;
-            esac
-          done
+          failed=0
+          require() { # <job> <résultat> [<résultat admis en plus>]
+            echo "$1: $2"
+            [[ "$2" == success || "$2" == "${3:-success}" ]] && return
+            echo "::error::$1: $2"
+            failed=1
+          }
+          require lint "${LINT}"
+          require unit-tests "${UNIT_TESTS}"
+          if [[ "${AUTHORIZE}" == skipped ]]; then
+            echo "::warning::PR sans label build-images : aucune image construite, aucun test fonctionnel."
+            require build "${BUILD}" skipped
+            require ublk-functional "${UBLK_FUNCTIONAL}" skipped
+            require local-functional "${LOCAL_FUNCTIONAL}" skipped
+          else
+            require authorize "${AUTHORIZE}"
+            require build "${BUILD}"
+            functional=success
+            if [[ "${GITHUB_REF}" == refs/heads/* ]]; then functional=skipped; fi
+            require ublk-functional "${UBLK_FUNCTIONAL}" "${functional}"
+            require local-functional "${LOCAL_FUNCTIONAL}" "${functional}"
+          fi
+          exit "${failed}"

@@ -9,26 +9,35 @@
  *   spdk-takeover-proof <clean|start|create|takeover|return> [--tgt PATH] [--dir DIR] [--core N]
  *       [--ids A,B] [--identities I,J] [--zero-copy] [--report PATH]
  *
+ * --core is the core spdk_tgt polls, the last this process may run on by default: give one that
+ * no other spdk_tgt polls.
+ *
  *   clean     a device left under the proof's ids is recovered and stopped
  *   start     spdk_tgt initialises and stops cleanly
  *   create    disk A on an lvol of a file, pattern 1 written, released to the kernel (quiesce)
  *   takeover  A recovered under its identity, pattern 1 checked, pattern 2 written; disk B
- *             created (with zero copy when asked), pattern 3 written; both released
- *   return    A and B recovered, patterns 2 and 3 checked, both stopped
+ *             created (with zero copy when asked), pattern 3 written; both released, and
+ *             spdk_tgt stopped cleanly
+ *   return    A and B recovered, patterns 2 and 3 checked, pattern 4 written and flushed, both
+ *             stopped
  *
  * A phase reports one JSON object in --report (a container's termination message) and exits 0
  * when it passed or does not apply, 1 when it failed. A create that does not apply (the image
- * serves no ublk) makes the takeover prove the image against itself, and the return not apply.
+ * serves no ublk) makes the takeover prove the image against itself, and the return not apply;
+ * a create that did not run at all fails the takeover.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -36,7 +45,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PROOF_VERSION 2
+#define PROOF_VERSION 3
 #define PATTERN_BYTES (8u << 20)
 #define CHUNK (1u << 20)
 #define LVOL_MIB 16
@@ -46,11 +55,24 @@
  * ordinary memory it touches as it uses it. */
 #define IOBUF_POOLS "{\"small_pool_count\":2048,\"large_pool_count\":256}"
 
+/* A target that does not answer a request, or a disk that does not end one, by then never will:
+ * what the proof is there to find, and not to wait for. */
+#ifndef RPC_TIMEOUT_MS
+#define RPC_TIMEOUT_MS 60000
+#endif
+#ifndef IO_TIMEOUT_MS
+#define IO_TIMEOUT_MS 60000
+#endif
+/* The target's priority: its reactor polls without a pause, and yields to whatever else runs on its
+ * core, an spdk_tgt in service above all. */
+#define TGT_NICE 10
+
 static const char *g_phase = "?";
 static const char *g_tgt = "/usr/local/bin/spdk_tgt";
 static const char *g_dir = "/proof";
 static const char *g_report = "/dev/termination-log";
-static int g_core;
+/* The last CPU this process may run on, unless told. */
+static int g_core = -1;
 static unsigned g_id_a = 1048064, g_id_b = 1048065;
 static unsigned long long g_identity_a = 0x5052304641ull, g_identity_b = 0x5052304642ull;
 static int g_zero_copy;
@@ -58,6 +80,8 @@ static int g_zero_copy;
 static char g_detail[2048];
 static long long g_started_ms;
 static pid_t g_tgt_pid = -1;
+/* The process whose I/O on a disk did not end. */
+static pid_t g_io_pid = -1;
 static int g_sock = -1;
 static unsigned g_rpc_id;
 
@@ -128,12 +152,17 @@ report(const char *result)
 
 static void tgt_kill(void);
 static void stop_served(void);
+static void io_reap(void);
 
 static int g_failing;
 
+/* The ids that are this proof's disks: started or recovered here, or in the phase before. A failed
+ * phase stops these and no other: a device already there under an id may be a volume's. */
+static int g_ours[2];
+
 /* A failed phase ends its pod (restartPolicy Never): no later phase, and no last clean, runs. The
- * proof's disks are stopped first, those this process serves and those it left to the kernel,
- * so that none waits for a server until the next proof's clean. */
+ * proof's disks are stopped first, those this process serves and those left to the kernel, so
+ * that none waits for a server until the next proof's clean. */
 static void __attribute__((noreturn, format(printf, 1, 2)))
 fail(const char *fmt, ...)
 {
@@ -146,7 +175,10 @@ fail(const char *fmt, ...)
 	note("%s", why);
 	if (!g_failing) {
 		g_failing = 1;
+		/* Already said, should what follows not end. */
+		report("failed");
 		stop_served();
+		io_reap();
 	}
 	tgt_kill();
 	exit(report("failed"));
@@ -197,7 +229,10 @@ tgt_alive(void)
 {
 	int status;
 
-	return g_tgt_pid > 0 && waitpid(g_tgt_pid, &status, WNOHANG) == 0;
+	if (g_tgt_pid > 0 && waitpid(g_tgt_pid, &status, WNOHANG) != 0) {
+		g_tgt_pid = -1;
+	}
+	return g_tgt_pid > 0;
 }
 
 static void
@@ -224,6 +259,7 @@ tgt_start(void)
 			dup2(fd, 2);
 		}
 		setsid();
+		setpriority(PRIO_PROCESS, 0, TGT_NICE);
 		execl(g_tgt, g_tgt, "--no-huge", "-s", "1024", "-m", mask, "-r", sock, "--wait-for-rpc",
 		      "--num-trace-entries", "0", (char *)NULL);
 		_exit(127);
@@ -236,7 +272,6 @@ tgt_start(void)
 	deadline = now_ms() + 30000;
 	while (now_ms() < deadline) {
 		if (!tgt_alive()) {
-			g_tgt_pid = -1;
 			fail("%s exited before it answered (see %s)", g_tgt, log);
 		}
 		fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -346,6 +381,8 @@ rpc(const char *method, const char *params)
 	size_t len = 0;
 	int depth = 0, in_string = 0, started = 0, n;
 	const char *error;
+	struct pollfd answer = { .fd = g_sock, .events = POLLIN };
+	long long deadline = now_ms() + RPC_TIMEOUT_MS, left;
 
 	if (params != NULL) {
 		n = snprintf(req, sizeof(req), "{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"%s\",\"params\":%s}",
@@ -358,9 +395,15 @@ rpc(const char *method, const char *params)
 	}
 
 	for (;;) {
-		ssize_t got = read(g_sock, g_resp + len, sizeof(g_resp) - 1 - len);
-		ssize_t i;
+		ssize_t got, i;
 
+		left = deadline - now_ms();
+		if (poll(&answer, 1, left > 0 ? (int)left : 0) == 0) {
+			/* It will not stop its disks either: another target does. */
+			tgt_kill();
+			fail("%s: no answer in %d s", method, RPC_TIMEOUT_MS / 1000);
+		}
+		got = read(g_sock, g_resp + len, sizeof(g_resp) - 1 - len);
 		if (got <= 0) {
 			fail("%s: the connection closed without an answer", method);
 		}
@@ -465,6 +508,14 @@ fill(uint8_t *buf, size_t len, uint64_t seed, uint64_t offset)
 	}
 }
 
+/* The seed of one of the proof's patterns: no two of them hold the same bytes, so that a disk
+ * served from the other's lvol is seen (A's second pattern was B's). */
+static uint64_t
+seed_of(unsigned long long identity, unsigned step)
+{
+	return identity * 0x9e3779b97f4a7c15ull + step * 0xbf58476d1ce4e5b9ull;
+}
+
 static void
 device(char *path, size_t len, unsigned id)
 {
@@ -511,44 +562,105 @@ wait_gone(unsigned id)
 	fail("ublk %u is still held by the kernel 10 s after its stop", id);
 }
 
-/* Writes or checks PATTERN_BYTES of seed's bytes, in 1 MiB requests, with O_DIRECT. */
-static void
-pattern(unsigned id, uint64_t seed, int write)
+/* Writes or checks PATTERN_BYTES of seed's bytes, in 1 MiB requests, with O_DIRECT. Returns 0, or
+ * 1 with the reason written to out. */
+static int
+pattern_io(unsigned id, uint64_t seed, int write, int out)
 {
 	char path[64];
 	uint8_t *buf, *want;
-	uint64_t off;
+	unsigned long long off;
 	int fd;
 
 	device(path, sizeof(path), id);
 	if (posix_memalign((void **)&buf, 4096, CHUNK) != 0 || posix_memalign((void **)&want, 4096, CHUNK) != 0) {
-		fail("no memory for the pattern");
+		dprintf(out, "no memory for the pattern");
+		return 1;
 	}
 	fd = open(path, (write ? O_WRONLY : O_RDONLY) | O_DIRECT);
 	if (fd < 0) {
-		fail("open %s: %s", path, strerror(errno));
+		dprintf(out, "open %s: %s", path, strerror(errno));
+		return 1;
 	}
 	for (off = 0; off < PATTERN_BYTES; off += CHUNK) {
 		fill(want, CHUNK, seed, off);
 		if (write) {
 			if (pwrite(fd, want, CHUNK, (off_t)off) != CHUNK) {
-				fail("write of %s at %llu: %s", path, (unsigned long long)off, strerror(errno));
+				dprintf(out, "write of %s at %llu: %s", path, off, strerror(errno));
+				return 1;
 			}
 		} else {
 			if (pread(fd, buf, CHUNK, (off_t)off) != CHUNK) {
-				fail("read of %s at %llu: %s", path, (unsigned long long)off, strerror(errno));
+				dprintf(out, "read of %s at %llu: %s", path, off, strerror(errno));
+				return 1;
 			}
 			if (memcmp(buf, want, CHUNK) != 0) {
-				fail("%s at %llu does not hold what was written there", path, (unsigned long long)off);
+				dprintf(out, "%s at %llu does not hold what was written there", path, off);
+				return 1;
 			}
 		}
 	}
 	if (write && fdatasync(fd) != 0) {
-		fail("flush of %s: %s", path, strerror(errno));
+		dprintf(out, "flush of %s: %s", path, strerror(errno));
+		return 1;
 	}
-	close(fd);
-	free(buf);
-	free(want);
+	return 0;
+}
+
+/* The same, in a process of its own: the kernel holds the requests of a disk whose server died or
+ * does not answer, and whoever waits for one cannot be killed. Only the end of the disk ends it,
+ * which this process is then free to see to (stop_served). */
+static void
+pattern(unsigned id, uint64_t seed, int write)
+{
+	long long deadline = now_ms() + IO_TIMEOUT_MS;
+	char why[256];
+	int out[2], status = 0;
+	ssize_t len;
+
+	if (pipe(out) != 0 || (g_io_pid = fork()) < 0) {
+		fail("no process for the pattern: %s", strerror(errno));
+	}
+	if (g_io_pid == 0) {
+		_exit(pattern_io(id, seed, write, out[1]));
+	}
+	close(out[1]);
+	while (waitpid(g_io_pid, &status, WNOHANG) == 0) {
+		if (!tgt_alive()) {
+			fail("spdk_tgt died with I/O in flight on ublk %u", id);
+		}
+		if (now_ms() >= deadline) {
+			tgt_kill();
+			fail("I/O on ublk %u did not end in %d s", id, IO_TIMEOUT_MS / 1000);
+		}
+		usleep(5000);
+	}
+	g_io_pid = -1;
+	len = read(out[0], why, sizeof(why) - 1);
+	close(out[0]);
+	if (status != 0) {
+		why[len > 0 ? len : 0] = '\0';
+		fail("%s", len > 0 ? why : "the I/O's process died");
+	}
+}
+
+/* The I/O that did not end, once its disk was stopped. */
+static void
+io_reap(void)
+{
+	long long deadline = now_ms() + 5000;
+
+	if (g_io_pid <= 0) {
+		return;
+	}
+	kill(g_io_pid, SIGKILL);
+	while (waitpid(g_io_pid, NULL, WNOHANG) == 0) {
+		if (now_ms() >= deadline) {
+			note("its I/O is still held by the kernel: this container ends once the disk is recovered or stopped");
+			return;
+		}
+		usleep(5000);
+	}
 }
 
 /* ── the steps every phase shares ─────────────────────────────────────────────────────── */
@@ -618,13 +730,17 @@ lvol(const char *name)
 }
 
 /* ublk_start_disk or ublk_recover_disk under an identity; an image before identities is asked
- * without one. */
+ * without one. A start under an id the kernel holds is not asked at all: an image may delete the
+ * device it finds there. */
 static void
 disk(const char *method, const char *name, unsigned id, unsigned long long identity)
 {
 	char params[256];
 	int rc;
 
+	if (strcmp(method, "ublk_start_disk") == 0 && device_held(id)) {
+		fail("the kernel already holds a ublk %u, which is not this proof's: see clean, and --ids", id);
+	}
 	snprintf(params, sizeof(params), "{\"bdev_name\":\"proof/%s\",\"ublk_id\":%u,\"identity\":%llu}", name, id, identity);
 	rc = rpc_when_ready(method, params);
 	if (rc == INVALID_PARAMS) {
@@ -635,6 +751,7 @@ disk(const char *method, const char *name, unsigned id, unsigned long long ident
 	if (rc != 0) {
 		fail("%s %s as ublk %u: %d %s", method, name, id, rc, rpc_message());
 	}
+	g_ours[id == g_id_b] = 1;
 	wait_device(id);
 }
 
@@ -659,13 +776,29 @@ release(unsigned id)
 	return 1;
 }
 
+/* Stops the target. One that does not stop cleanly fails the image under proof; the image in
+ * place is only reported, being the one the node is to leave. */
+static void
+stop_target(void)
+{
+	int status = tgt_stop();
+
+	if (status == 0) {
+		return;
+	}
+	if (strcmp(g_phase, "takeover") == 0) {
+		fail("spdk_tgt did not stop cleanly (status %d)", status);
+	}
+	note("spdk_tgt did not stop cleanly (status %d)", status);
+}
+
 /* Ends the process once its disks are released: stopped when every release quiesced, killed
  * otherwise. */
 static void
 leave(int quiesced)
 {
 	if (quiesced) {
-		tgt_stop();
+		stop_target();
 	} else {
 		tgt_kill();
 	}
@@ -681,8 +814,7 @@ stop_disk(unsigned id)
 	wait_gone(id);
 }
 
-/* A proof disk's size in 4 KiB blocks, as the kernel holds it: a recovery over a bdev of another
- * size is refused (fork 0070). The proof's lvol size when the kernel does not say. */
+/* The size of a device the kernel holds, in 4 KiB blocks; 0 when the kernel does not say. */
 static unsigned long long
 held_blocks(unsigned id)
 {
@@ -698,21 +830,34 @@ held_blocks(unsigned id)
 		}
 		fclose(f);
 	}
-	return sectors >= 8 ? sectors / 8 : ((unsigned long long)LVOL_MIB << 20) / 4096;
+	return sectors / 8;
 }
 
 /* Takes back a proof disk the kernel holds, and stops it: a bdev of its size serves a recovery
- * that is only there to stop the device. Returns 0, or the code of the call that refused. */
+ * that is only there to stop the device. One of another size, or that carries another identity
+ * (fork 0064), is not the proof's and is left alone. Returns 0, or the code of the call that
+ * refused. */
 static int
-take_back_and_stop(unsigned id, int slot)
+take_back_and_stop(int slot)
 {
-	char params[128];
+	unsigned id = slot ? g_id_b : g_id_a;
+	unsigned long long blocks = ((unsigned long long)LVOL_MIB << 20) / 4096, held = held_blocks(id);
+	char params[160];
 	int rc;
 
+	if (held != 0 && held != blocks) {
+		note("ublk %u is not a proof's: %llu blocks of 4 KiB, not %llu", id, held, blocks);
+		return -EEXIST;
+	}
 	snprintf(params, sizeof(params), "{\"name\":\"clean%d\",\"num_blocks\":%llu,\"block_size\":4096}", slot,
-		 held_blocks(id));
+		 blocks);
 	rc = rpc("bdev_null_create", params);
 	if (rc == 0) {
+		snprintf(params, sizeof(params), "{\"bdev_name\":\"clean%d\",\"ublk_id\":%u,\"identity\":%llu}", slot, id,
+			 slot ? g_identity_b : g_identity_a);
+		rc = rpc_when_ready("ublk_recover_disk", params);
+	}
+	if (rc == INVALID_PARAMS) {
 		snprintf(params, sizeof(params), "{\"bdev_name\":\"clean%d\",\"ublk_id\":%u}", slot, id);
 		rc = rpc_when_ready("ublk_recover_disk", params);
 	}
@@ -723,25 +868,36 @@ take_back_and_stop(unsigned id, int slot)
 	return rc;
 }
 
-/* On a failure, best effort: the proof's disks this process serves are stopped, and those it left
- * to the kernel are taken back and stopped. Without a target in this process, the kernel's are
- * left to the next clean. */
+/* On a failure, best effort: the proof's disks are stopped, by the target that serves them, or
+ * taken back from the kernel by it, or by another when it is gone. */
 static void
 stop_served(void)
 {
 	unsigned ids[2] = { g_id_a, g_id_b };
 	char params[64];
-	int i;
+	int i, held = 0;
 
-	if (g_sock < 0 || !tgt_alive()) {
+	for (i = 0; i < 2; i++) {
+		g_ours[i] = g_ours[i] && device_held(ids[i]);
+		held += g_ours[i];
+	}
+	if (!held) {
 		return;
 	}
+	if (g_sock < 0 || !tgt_alive()) {
+		tgt_kill();
+		tgt_start();
+		initialise();
+		if (serve(0) != 0) {
+			return;
+		}
+	}
 	for (i = 0; i < 2; i++) {
-		if (!device_held(ids[i])) {
+		if (!g_ours[i]) {
 			continue;
 		}
 		snprintf(params, sizeof(params), "{\"ublk_id\":%u}", ids[i]);
-		if (rpc("ublk_stop_disk", params) == 0 || take_back_and_stop(ids[i], i) == 0) {
+		if (rpc("ublk_stop_disk", params) == 0 || take_back_and_stop(i) == 0) {
 			note("ublk %u stopped", ids[i]);
 		}
 	}
@@ -771,14 +927,14 @@ phase_clean(void)
 		if (!device_held(ids[i])) {
 			continue;
 		}
-		rc = take_back_and_stop(ids[i], i);
+		rc = take_back_and_stop(i);
 		if (rc != 0) {
-			fail("ublk %u, left from an earlier proof, was not taken back: %d %s", ids[i], rc, rpc_message());
+			fail("ublk %u was not taken back, and is left as it was: %d %s", ids[i], rc, rpc_message());
 		}
 		wait_gone(ids[i]);
 		note("ublk %u was left from an earlier proof: stopped", ids[i]);
 	}
-	tgt_stop();
+	stop_target();
 	return report("ok");
 }
 
@@ -839,7 +995,7 @@ create_a(void)
 	rpc_must("bdev_lvol_create_lvstore", "{\"bdev_name\":\"proof0\",\"lvs_name\":\"proof\",\"cluster_sz\":1048576}");
 	lvol("a");
 	disk("ublk_start_disk", "a", g_id_a, g_identity_a);
-	pattern(g_id_a, g_identity_a, 1);
+	pattern(g_id_a, seed_of(g_identity_a, 1), 1);
 	note("ublk %u written", g_id_a);
 	leave(release(g_id_a));
 	note("released to the kernel");
@@ -857,6 +1013,21 @@ phase_create(void)
 	return report("ok");
 }
 
+/* Zero copy was asked: a driver that has it and a disk that does not is an image that lost it. */
+static void
+check_zero_copy(void)
+{
+	if (rpc("ublk_get_disks", NULL) == 0 && (strstr(g_resp, "\"enabled\": true") != NULL ||
+			strstr(g_resp, "\"enabled\":true") != NULL)) {
+		note("zero copy enabled");
+		return;
+	}
+	if (rpc("ublk_get_target", NULL) == 0 && strstr(g_resp, "\"support_zero_copy\"") != NULL) {
+		fail("the kernel has zero copy, and ublk %u is served without it", g_id_b);
+	}
+	note("zero copy asked, which the image or the kernel does not have");
+}
+
 static int
 phase_takeover(void)
 {
@@ -865,11 +1036,15 @@ phase_takeover(void)
 	if (!kernel_has_ublk()) {
 		not_applicable("the node's kernel has no ublk driver");
 	}
-	if (marked("create.na") || !marked("create.ok")) {
+	if (!marked("create.ok")) {
+		if (!marked("create.na")) {
+			fail("no create phase ran in %s: there is nothing to take over", g_dir);
+		}
 		/* Nothing of the current image's to take over: the image proves itself. */
 		create_a();
 		note("the image took over its own disk");
 	}
+	g_ours[0] = 1;
 
 	/* The order of a process that restarts: the store and its lvols load, then the target. B's
 	 * lvol is there before the target too: a disk with zero copy over a bdev registered first is
@@ -885,15 +1060,15 @@ phase_takeover(void)
 		fail("ublk_create_target: %d %s", rc, rpc_message());
 	}
 	disk("ublk_recover_disk", "a", g_id_a, g_identity_a);
-	pattern(g_id_a, g_identity_a, 0);
+	pattern(g_id_a, seed_of(g_identity_a, 1), 0);
 	note("ublk %u recovered, its bytes intact", g_id_a);
-	pattern(g_id_a, g_identity_a + 1, 1);
+	pattern(g_id_a, seed_of(g_identity_a, 2), 1);
 
 	disk("ublk_start_disk", "b", g_id_b, g_identity_b);
-	pattern(g_id_b, g_identity_b, 1);
-	if (rpc("ublk_get_disks", NULL) == 0) {
-		note("ublk %u created%s", g_id_b,
-		     strstr(g_resp, "\"enabled\": true") != NULL || strstr(g_resp, "\"enabled\":true") != NULL ? ", zero copy enabled" : "");
+	pattern(g_id_b, seed_of(g_identity_b, 3), 1);
+	note("ublk %u created", g_id_b);
+	if (g_zero_copy) {
+		check_zero_copy();
 	}
 	quiesced = release(g_id_a);
 	quiesced &= release(g_id_b);
@@ -917,6 +1092,7 @@ phase_return(void)
 	if (!marked("takeover.ok")) {
 		fail("no takeover to return from");
 	}
+	g_ours[0] = g_ours[1] = 1;
 	tgt_start();
 	initialise();
 	open_store();
@@ -925,13 +1101,17 @@ phase_return(void)
 		fail("ublk_create_target: %d %s", rc, rpc_message());
 	}
 	disk("ublk_recover_disk", "a", g_id_a, g_identity_a);
-	pattern(g_id_a, g_identity_a + 1, 0);
+	pattern(g_id_a, seed_of(g_identity_a, 2), 0);
 	disk("ublk_recover_disk", "b", g_id_b, g_identity_b);
-	pattern(g_id_b, g_identity_b, 0);
+	pattern(g_id_b, seed_of(g_identity_b, 3), 0);
 	note("ublk %u and %u recovered, their bytes intact", g_id_a, g_id_b);
+	/* The kernel flushes a disk as the image that made it said: this one must follow. */
+	pattern(g_id_a, seed_of(g_identity_a, 4), 1);
+	pattern(g_id_b, seed_of(g_identity_b, 4), 1);
+	note("both written and flushed");
 	stop_disk(g_id_a);
 	stop_disk(g_id_b);
-	tgt_stop();
+	stop_target();
 	note("both stopped");
 	return report("ok");
 }
@@ -963,6 +1143,20 @@ install(const char *to)
 	close(out);
 	note("installed in %s", to);
 	return report("ok");
+}
+
+static int
+last_cpu(void)
+{
+	cpu_set_t cpus;
+	int cpu;
+
+	if (sched_getaffinity(0, sizeof(cpus), &cpus) != 0) {
+		return 0;
+	}
+	/* DPDK numbers no core past its RTE_MAX_LCORE, 128. */
+	for (cpu = 127; cpu > 0 && !CPU_ISSET(cpu, &cpus); cpu--) {}
+	return cpu;
 }
 
 static void
@@ -1018,6 +1212,10 @@ main(int argc, char **argv)
 		} else {
 			usage();
 		}
+	}
+
+	if (g_core < 0) {
+		g_core = last_cpu();
 	}
 
 	if (strcmp(g_phase, "clean") == 0) {

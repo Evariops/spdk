@@ -63,14 +63,18 @@ struct cbt_epoch {
 	uint64_t                generation;
 	enum cbt_epoch_state    state;
 
+	/* When this round was opened: an older proof is about an earlier one. */
+	uint64_t                opened_ticks;
+
 	/* Opaque control-plane nonce, echoed in get_bdevs: it tells apart two rounds
 	 * that reuse the same epoch id. Empty when the opener supplied none. */
 	char                    nonce[CBT_NONCE_MAX];
 
-	/* Set when the base bdev is RESIZED while this epoch is live: the growth zone
-	 * is covered by no bitmap, so the delta is incomplete and only a full rebuild
-	 * is safe. Never cleared — it survives generation takeovers and dies with the
-	 * epoch. */
+	/* Set when the base bdev is RESIZED while this epoch is live, or was since the
+	 * cbt was created: the growth zone is covered by no bitmap, so the delta is
+	 * incomplete and only a full rebuild is safe. Rebuilds of it are refused, and one
+	 * running at that moment fails (-ERANGE). Never cleared — it survives generation
+	 * takeovers and dies with the epoch. */
 	bool                    truncated;
 
 	/* Per-epoch frozen bitmap (allocated on freeze, freed on close). */
@@ -81,6 +85,9 @@ struct cbt_epoch {
 	 * Discarding such a buffer (re-freeze, close, evict) must first OR it back
 	 * into the live bitmap: those chunks exist nowhere else. */
 	bool                    frozen_live_consumed;
+
+	/* When this epoch was last frozen, in the order of the process's freezes. */
+	uint64_t                freeze_seq;
 
 	TAILQ_ENTRY(cbt_epoch)  link;
 };
@@ -153,8 +160,6 @@ int bdev_cbt_epoch_close(const char *cbt_name, const char *epoch_id,
 
 int bdev_cbt_epoch_invalidate(const char *cbt_name, const char *epoch_id);
 
-int bdev_cbt_epoch_rebuild_start(const char *cbt_name, const char *epoch_id);
-
 /* ── Partial rebuild (async — deferred RPC response) ───────────────── */
 
 struct cbt_rebuild_result {
@@ -164,11 +169,6 @@ struct cbt_rebuild_result {
 	uint64_t    duration_ms;
 	double      residual_dirty_ratio;
 	int         error;           /* 0 on success, negative errno on failure */
-};
-
-struct cbt_rebuild_range {
-	uint64_t    offset_blocks;
-	uint64_t    length_blocks;
 };
 
 /**
@@ -185,8 +185,6 @@ typedef void (*cbt_rebuild_done_cb)(void *cb_arg, const struct cbt_rebuild_resul
  * \param target_bdev_name  Destination bdev (must exist in this process)
  * \param max_bw_mb_sec     Bandwidth limit (MB/s), 0 = unlimited
  * \param queue_depth       Max concurrent I/Os (1..128)
- * \param override_ranges   If non-NULL, copy only these ranges
- * \param num_ranges        Number of override ranges (0 = use bitmap)
  * \param cb_fn             Completion callback
  * \param cb_arg            Opaque argument for callback
  * \return 0 if rebuild started, negative errno on immediate failure
@@ -195,8 +193,6 @@ int bdev_cbt_partial_rebuild(const char *cbt_name, const char *epoch_id,
 			     const char *target_bdev_name,
 			     const char *source_bdev_name,
 			     uint64_t max_bw_mb_sec, uint32_t queue_depth,
-			     const struct cbt_rebuild_range *override_ranges,
-			     uint32_t num_ranges,
 			     cbt_rebuild_done_cb cb_fn, void *cb_arg);
 
 /* ── Async rebuild API (Phase 2) ───────────────────────────────────── */

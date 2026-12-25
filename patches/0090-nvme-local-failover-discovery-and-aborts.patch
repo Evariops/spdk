@@ -1,0 +1,933 @@
+diff --git a/lib/nvme/nvme_local.c b/lib/nvme/nvme_local.c
+index 0c259c1..f2a6ccb 100644
+--- a/lib/nvme/nvme_local.c
++++ b/lib/nvme/nvme_local.c
+@@ -920,6 +920,22 @@ nvme_local_ctrlr_construct(const struct spdk_nvme_transport_id *trid,
+ 	return &lctrlr->ctrlr;
+ }
+ 
++/*
++ * Evariops 0090: a discovery connects its controller, reads its log and detaches it with waits that
++ * hold the reactor, which the target needs to answer: the process would freeze. Refused here for
++ * whoever connects the discovery NQN.
++ */
++static int
++nvme_local_ctrlr_scan(struct spdk_nvme_probe_ctx *probe_ctx, bool direct_connect)
++{
++	if (strcmp(probe_ctx->trid.subnqn, SPDK_NVMF_DISCOVERY_NQN) == 0) {
++		SPDK_ERRLOG("no discovery over LOCAL: connect the subsystem by its NQN\n");
++		return -ENOTSUP;
++	}
++
++	return nvme_fabric_ctrlr_scan(probe_ctx, direct_connect);
++}
++
+ static int
+ nvme_local_ctrlr_destruct(struct spdk_nvme_ctrlr *ctrlr)
+ {
+@@ -940,6 +956,43 @@ nvme_local_ctrlr_enable(struct spdk_nvme_ctrlr *ctrlr)
+ 	return 0;
+ }
+ 
++/*
++ * Evariops 0090: a register is a Fabrics command to the target, and these accessors wait for it on
++ * the reactor that the target needs. Refused before anything is sent: their asynchronous
++ * counterparts are what a controller is brought up with.
++ */
++static int
++nvme_local_refuse_sync_reg(struct spdk_nvme_ctrlr *ctrlr, uint32_t offset)
++{
++	NVME_CTRLR_ERRLOG(ctrlr, "no synchronous register access over LOCAL (offset 0x%x)\n",
++			  offset);
++	return -ENOTSUP;
++}
++
++static int
++nvme_local_ctrlr_set_reg_4(struct spdk_nvme_ctrlr *ctrlr, uint32_t offset, uint32_t value)
++{
++	return nvme_local_refuse_sync_reg(ctrlr, offset);
++}
++
++static int
++nvme_local_ctrlr_set_reg_8(struct spdk_nvme_ctrlr *ctrlr, uint32_t offset, uint64_t value)
++{
++	return nvme_local_refuse_sync_reg(ctrlr, offset);
++}
++
++static int
++nvme_local_ctrlr_get_reg_4(struct spdk_nvme_ctrlr *ctrlr, uint32_t offset, uint32_t *value)
++{
++	return nvme_local_refuse_sync_reg(ctrlr, offset);
++}
++
++static int
++nvme_local_ctrlr_get_reg_8(struct spdk_nvme_ctrlr *ctrlr, uint32_t offset, uint64_t *value)
++{
++	return nvme_local_refuse_sync_reg(ctrlr, offset);
++}
++
+ static uint32_t
+ nvme_local_ctrlr_get_max_xfer_size(struct spdk_nvme_ctrlr *ctrlr)
+ {
+@@ -1037,14 +1090,14 @@ const struct spdk_nvme_transport_ops local_ops = {
+ 	.name = NVME_LOCAL_TRSTRING,
+ 	.type = SPDK_NVME_TRANSPORT_CUSTOM_FABRICS,
+ 	.ctrlr_construct = nvme_local_ctrlr_construct,
+-	.ctrlr_scan = nvme_fabric_ctrlr_scan,
++	.ctrlr_scan = nvme_local_ctrlr_scan,
+ 	.ctrlr_destruct = nvme_local_ctrlr_destruct,
+ 	.ctrlr_enable = nvme_local_ctrlr_enable,
+ 
+-	.ctrlr_set_reg_4 = nvme_fabric_ctrlr_set_reg_4,
+-	.ctrlr_set_reg_8 = nvme_fabric_ctrlr_set_reg_8,
+-	.ctrlr_get_reg_4 = nvme_fabric_ctrlr_get_reg_4,
+-	.ctrlr_get_reg_8 = nvme_fabric_ctrlr_get_reg_8,
++	.ctrlr_set_reg_4 = nvme_local_ctrlr_set_reg_4,
++	.ctrlr_set_reg_8 = nvme_local_ctrlr_set_reg_8,
++	.ctrlr_get_reg_4 = nvme_local_ctrlr_get_reg_4,
++	.ctrlr_get_reg_8 = nvme_local_ctrlr_get_reg_8,
+ 	.ctrlr_set_reg_4_async = nvme_fabric_ctrlr_set_reg_4_async,
+ 	.ctrlr_set_reg_8_async = nvme_fabric_ctrlr_set_reg_8_async,
+ 	.ctrlr_get_reg_4_async = nvme_fabric_ctrlr_get_reg_4_async,
+diff --git a/lib/nvmf/local.c b/lib/nvmf/local.c
+index 69847ca..447238a 100644
+--- a/lib/nvmf/local.c
++++ b/lib/nvmf/local.c
+@@ -19,6 +19,8 @@
+ #include "spdk/util.h"
+ #include "spdk_internal/nvme_local.h"
+ 
++#include "nvmf_internal.h"
++
+ #define NVMF_LOCAL_DEFAULT_MAX_QUEUE_DEPTH		128
+ #define NVMF_LOCAL_DEFAULT_MAX_QPAIRS_PER_CTRLR		128
+ #define NVMF_LOCAL_DEFAULT_MAX_IO_SIZE			131072
+@@ -33,6 +35,8 @@ SPDK_STATIC_ASSERT(sizeof(union nvmf_c2h_msg) == sizeof(struct spdk_nvme_cpl), "
+ struct nvmf_local_req {
+ 	struct spdk_nvmf_request	req;
+ 	struct nvme_local_slot		*slot;
++	/* Evariops 0090: its bdev was asked to abort it, its initiator leaving. */
++	bool				aborted;
+ };
+ 
+ struct nvmf_local_qpair {
+@@ -346,6 +350,51 @@ nvmf_local_req_exec(struct nvmf_local_qpair *lqpair, struct nvme_local_slot *slo
+ 	spdk_nvmf_request_exec(req);
+ }
+ 
++static void
++nvmf_local_abort_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	spdk_bdev_free_io(bdev_io);
++}
++
++/*
++ * Evariops 0090: an initiator that leaves waits for its I/O slots, whose data are its buffers,
++ * where a socket's end would let it go: ask the bdevs to abort what they run, or a reset lasts as
++ * long as the I/O that made it necessary. An admin slot holds nobody.
++ */
++static void
++nvmf_local_qpair_abort_running(struct nvmf_local_qpair *lqpair)
++{
++	struct spdk_nvmf_request *req, *tmp;
++	struct nvmf_local_req *lreq;
++	struct spdk_bdev *bdev;
++	struct spdk_bdev_desc *desc;
++	struct spdk_io_channel *ch;
++
++	if (lqpair->qpair.ctrlr == NULL || nvmf_qpair_is_admin_queue(&lqpair->qpair)) {
++		return;
++	}
++
++	TAILQ_FOREACH_SAFE(req, &lqpair->qpair.outstanding, link, tmp) {
++		lreq = SPDK_CONTAINEROF(req, struct nvmf_local_req, req);
++		if (lreq->aborted) {
++			continue;
++		}
++		/* Before the call: the I/O may complete within it. */
++		lreq->aborted = true;
++		if (spdk_nvmf_request_get_bdev(req->cmd->nvme_cmd.nsid, req, &bdev, &desc,
++					       &ch) == 0 &&
++		    spdk_bdev_abort(desc, ch, req, nvmf_local_abort_done, NULL) == -ENOMEM) {
++			/* The next poll asks again. */
++			lreq->aborted = false;
++			return;
++		}
++		/* The last one may have finished the qpair, which a message frees. */
++		if (lqpair->closed) {
++			return;
++		}
++	}
++}
++
+ static int
+ nvmf_local_qpair_poll(struct nvmf_local_qpair *lqpair)
+ {
+@@ -366,6 +415,9 @@ nvmf_local_qpair_poll(struct nvmf_local_qpair *lqpair)
+ 			lqpair->disconnecting = true;
+ 			spdk_nvmf_qpair_disconnect(&lqpair->qpair);
+ 		}
++		if (!lqpair->closed) {
++			nvmf_local_qpair_abort_running(lqpair);
++		}
+ 		return 0;
+ 	}
+ 
+@@ -419,6 +471,14 @@ nvmf_local_hand_back(struct spdk_nvmf_request *req)
+ static void
+ nvmf_local_req_complete(struct spdk_nvmf_request *req)
+ {
++	struct spdk_nvme_cpl *cpl = &req->rsp->nvme_cpl;
++
++	/* Evariops 0090: aborted for its connection, not by its host, who would not retry. */
++	if (spdk_unlikely(SPDK_CONTAINEROF(req, struct nvmf_local_req, req)->aborted) &&
++	    spdk_nvme_cpl_is_aborted_by_request(cpl)) {
++		cpl->status.sc = SPDK_NVME_SC_ABORTED_SQ_DELETION;
++	}
++
+ 	nvmf_local_hand_back(req);
+ }
+ 
+@@ -461,10 +521,25 @@ nvmf_local_qpair_get_trid(struct spdk_nvmf_qpair *qpair, struct spdk_nvme_transp
+ 	return 0;
+ }
+ 
+-/* The transport holds no request of its own: each runs as it arrives. */
++/* The transport holds no request of its own: each runs as it arrives.
++ * Evariops 0090: so the one to abort is at its bdev, which nvmf asks. */
+ static void
+ nvmf_local_qpair_abort_request(struct spdk_nvmf_qpair *qpair, struct spdk_nvmf_request *req)
+ {
++	uint16_t cid = req->cmd->nvme_cmd.cdw10_bits.abort.cid;
++	struct spdk_nvmf_request *running;
++
++	TAILQ_FOREACH(running, &qpair->outstanding, link) {
++		if (running->cmd->nvme_cmd.cid == cid) {
++			req->req_to_abort = running;
++			if (nvmf_ctrlr_abort_request(req) ==
++			    SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS) {
++				return;
++			}
++			break;
++		}
++	}
++
+ 	spdk_nvmf_request_complete(req);
+ }
+ 
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index d71427c..5be217b 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -5102,6 +5102,13 @@ nvme_abort_cpl(void *ctx, const struct spdk_nvme_cpl *cpl)
+ 	}
+ }
+ 
++/* The target runs in this process, maybe on this reactor: nothing may wait for it synchronously. */
++static bool
++bdev_nvme_trid_is_local(const struct spdk_nvme_transport_id *trid)
++{
++	return strcasecmp(trid->trstring, "LOCAL") == 0;
++}
++
+ static void
+ timeout_cb(void *cb_arg, struct spdk_nvme_ctrlr *ctrlr,
+ 	   struct spdk_nvme_qpair *qpair, uint16_t cid)
+@@ -5119,8 +5126,10 @@ timeout_cb(void *cb_arg, struct spdk_nvme_ctrlr *ctrlr,
+ 	 * queue.  (Note: qpair == NULL when there's an admin cmd timeout.)  Otherwise we
+ 	 * would submit another fabrics cmd on the admin queue to read CSTS and check for its
+ 	 * completion recursively.
++	 * Evariops 0090: nor over LOCAL, which refuses to wait for a register.
+ 	 */
+-	if (nvme_ctrlr->active_path_id->trid.trtype == SPDK_NVME_TRANSPORT_PCIE || qpair != NULL) {
++	if (nvme_ctrlr->active_path_id->trid.trtype == SPDK_NVME_TRANSPORT_PCIE ||
++	    (qpair != NULL && !bdev_nvme_trid_is_local(&nvme_ctrlr->active_path_id->trid))) {
+ 		csts = spdk_nvme_ctrlr_get_regs_csts(ctrlr);
+ 		if (csts.bits.cfs) {
+ 			NVME_CTRLR_ERRLOG(nvme_ctrlr, "%s on qpair:%p, reset required\n",
+@@ -6880,7 +6889,7 @@ add_tail:
+ 
+ /* This is the case that a secondary path is added to an existing
+  * nvme_ctrlr for failover. After checking if it can access the same
+- * namespaces as the primary path, it is disconnected until failover occurs.
++ * namespaces as the primary path, the caller disconnects it until failover occurs.
+  */
+ static int
+ bdev_nvme_add_secondary_trid(struct nvme_ctrlr *nvme_ctrlr,
+@@ -6894,19 +6903,15 @@ bdev_nvme_add_secondary_trid(struct nvme_ctrlr *nvme_ctrlr,
+ 
+ 	rc = bdev_nvme_check_secondary_trid(nvme_ctrlr, new_ctrlr, trid);
+ 	if (rc != 0) {
+-		goto exit;
++		return rc;
+ 	}
+ 
+ 	rc = bdev_nvme_check_secondary_namespace(nvme_ctrlr, new_ctrlr);
+ 	if (rc != 0) {
+-		goto exit;
++		return rc;
+ 	}
+ 
+-	rc = _bdev_nvme_add_secondary_trid(nvme_ctrlr, trid);
+-
+-exit:
+-	spdk_nvme_detach(new_ctrlr);
+-	return rc;
++	return _bdev_nvme_add_secondary_trid(nvme_ctrlr, trid);
+ }
+ 
+ static void
+@@ -6928,6 +6933,22 @@ connect_attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+ }
+ 
+ 
++static int
++bdev_nvme_failover_detach_poll(void *arg)
++{
++	struct nvme_async_probe_ctx *ctx = arg;
++
++	if (spdk_nvme_detach_poll_async(ctx->detach_ctx) == -EAGAIN) {
++		return SPDK_POLLER_BUSY;
++	}
++
++	spdk_poller_unregister(&ctx->detach_poller);
++	ctx->reported_bdevs = 0;
++	populate_namespaces_cb(ctx, ctx->failover_rc);
++
++	return SPDK_POLLER_BUSY;
++}
++
+ static void
+ connect_set_failover_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+ 			struct spdk_nvme_ctrlr *ctrlr,
+@@ -6943,13 +6964,27 @@ connect_set_failover_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+ 
+ 	nvme_ctrlr = nvme_ctrlr_get_by_name(ctx->base_name);
+ 	if (nvme_ctrlr) {
+-		rc = bdev_nvme_add_secondary_trid(nvme_ctrlr, ctrlr, &ctx->trid);
++		ctx->failover_rc = bdev_nvme_add_secondary_trid(nvme_ctrlr, ctrlr, &ctx->trid);
+ 	} else {
+-		rc = -ENODEV;
++		ctx->failover_rc = -ENODEV;
++	}
++
++	/* Evariops 0090: not spdk_nvme_detach(), which spins until the controller has shut down: a
++	 * target that runs on this reactor (LOCAL) would never answer. The path is reported once
++	 * the controller is gone, as before. */
++	rc = spdk_nvme_detach_async(ctrlr, &ctx->detach_ctx);
++	if (rc == 0 && ctx->detach_ctx != NULL) {
++		ctx->detach_poller = SPDK_POLLER_REGISTER(bdev_nvme_failover_detach_poll, ctx,
++							  1000);
++		return;
++	}
++	if (rc != 0) {
++		SPDK_ERRLOG("Failed to detach the controller that checked a path of %s: %d\n",
++			    ctx->base_name, rc);
+ 	}
+ 
+ 	ctx->reported_bdevs = 0;
+-	populate_namespaces_cb(ctx, rc);
++	populate_namespaces_cb(ctx, ctx->failover_rc);
+ }
+ 
+ static int
+@@ -8103,6 +8138,13 @@ bdev_nvme_start_discovery(struct spdk_nvme_transport_id *trid,
+ 
+ 	assert(spdk_thread_is_app_thread(NULL));
+ 
++	/* Evariops 0090: the LOCAL transport refuses the discovery NQN, and the poller would try it
++	 * again for ever: say so to the caller. */
++	if (bdev_nvme_trid_is_local(trid)) {
++		SPDK_ERRLOG("no discovery over LOCAL: attach the subsystem by its NQN\n");
++		return -ENOTSUP;
++	}
++
+ 	snprintf(trid->subnqn, sizeof(trid->subnqn), "%s", SPDK_NVMF_DISCOVERY_NQN);
+ 	TAILQ_FOREACH(ctx, &g_discovery_ctxs, tailq) {
+ 		if (strcmp(ctx->name, base_name) == 0) {
+diff --git a/module/bdev/nvme/bdev_nvme.h b/module/bdev/nvme/bdev_nvme.h
+index fe05438..f13c548 100644
+--- a/module/bdev/nvme/bdev_nvme.h
++++ b/module/bdev/nvme/bdev_nvme.h
+@@ -40,6 +40,10 @@ struct nvme_async_probe_ctx {
+ 	bool ctrlr_attached;
+ 	bool probe_done;
+ 	bool namespaces_populated;
++	/* Evariops 0090: the controller that only checked a failover path, and the result */
++	struct spdk_nvme_detach_ctx *detach_ctx;
++	struct spdk_poller *detach_poller;
++	int failover_rc;
+ };
+ 
+ /**
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index c6a6f64..cdf669c 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -726,10 +726,15 @@ spdk_nvme_connect_async(const struct spdk_nvme_transport_id *trid,
+ 	return probe_ctx;
+ }
+ 
++/* Detaches that spun until the end, and polls that an asynchronous one still needs. */
++static int g_ut_sync_detaches;
++static int g_ut_detach_polls;
++
+ int
+ spdk_nvme_detach(struct spdk_nvme_ctrlr *ctrlr)
+ {
+ 	if (ctrlr->attached) {
++		g_ut_sync_detaches++;
+ 		ut_detach_ctrlr(ctrlr);
+ 	}
+ 
+@@ -748,7 +753,16 @@ spdk_nvme_detach_async(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_detach_ct
+ int
+ spdk_nvme_detach_poll_async(struct spdk_nvme_detach_ctx *ctx)
+ {
+-	return spdk_nvme_detach((struct spdk_nvme_ctrlr *)ctx);
++	struct spdk_nvme_ctrlr *ctrlr = (struct spdk_nvme_ctrlr *)ctx;
++
++	if (g_ut_detach_polls > 0) {
++		g_ut_detach_polls--;
++		return -EAGAIN;
++	}
++	if (ctrlr->attached) {
++		ut_detach_ctrlr(ctrlr);
++	}
++	return 0;
+ }
+ 
+ void
+@@ -797,11 +811,14 @@ spdk_nvme_ctrlr_is_active_ns(struct spdk_nvme_ctrlr *ctrlr, uint32_t nsid)
+ 	return ctrlr->ns[nsid - 1].is_active;
+ }
+ 
++static int g_ut_csts_reads;
++
+ union spdk_nvme_csts_register
+ 	spdk_nvme_ctrlr_get_regs_csts(struct spdk_nvme_ctrlr *ctrlr)
+ {
+ 	union spdk_nvme_csts_register csts;
+ 
++	g_ut_csts_reads++;
+ 	csts.raw = 0;
+ 
+ 	return csts;
+@@ -8524,6 +8541,157 @@ test_nvme_rpc_io_cmd_needs_a_connected_qpair(void)
+ 	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
+ }
+ 
++static void
++ut_secondary_trid_done(void *cb_ctx, size_t bdev_count, int rc)
++{
++	CU_ASSERT(bdev_count == 0);
++	*(int *)cb_ctx = rc;
++}
++
++/* The controller connected only to check a failover path goes away without holding the reactor:
++ * over a transport whose target runs on it, nothing would answer. The path is reported then. */
++static void
++test_add_secondary_trid_detaches_async(void)
++{
++	struct spdk_bdev_nvme_path_id path1 = {}, path2 = {};
++	struct spdk_bdev_nvme_ctrlr_opts bdev_opts = {};
++	struct spdk_nvme_ctrlr_opts drv_opts = {.hostnqn = UT_HOSTNQN};
++	struct spdk_nvme_ctrlr *ctrlr1, *ctrlr2;
++	struct nvme_ctrlr *nvme_ctrlr;
++	const char *attached_names[UT_ATTACHED_NAMES_MAX] = {};
++	int rc, status = 1;
++
++	set_thread(0);
++	ut_init_trid(&path1.trid);
++	ut_init_trid2(&path2.trid);
++	spdk_bdev_nvme_get_default_ctrlr_opts(&bdev_opts);
++	bdev_opts.multipath = false;
++	g_ut_attach_ctrlr_status = 0;
++	g_ut_attach_bdev_count = 0;
++	g_ut_sync_detaches = 0;
++
++	ctrlr1 = ut_attach_ctrlr(&path1.trid, 0, false, false);
++	SPDK_CU_ASSERT_FATAL(ctrlr1 != NULL);
++	rc = spdk_bdev_nvme_create(&path1.trid, "nvme0", attached_names, UT_ATTACHED_NAMES_MAX,
++				   attach_ctrlr_done, NULL, &drv_opts, &bdev_opts);
++	CU_ASSERT(rc == 0);
++	ut_complete_async_attach();
++	nvme_ctrlr = nvme_ctrlr_get_by_name("nvme0");
++	SPDK_CU_ASSERT_FATAL(nvme_ctrlr != NULL);
++
++	ctrlr2 = ut_attach_ctrlr(&path2.trid, 0, false, false);
++	SPDK_CU_ASSERT_FATAL(ctrlr2 != NULL);
++	g_ut_detach_polls = 3;
++	rc = spdk_bdev_nvme_create(&path2.trid, "nvme0", attached_names, UT_ATTACHED_NAMES_MAX,
++				   ut_secondary_trid_done, &status, &drv_opts, &bdev_opts);
++	CU_ASSERT(rc == 0);
++	spdk_delay_us(1000);
++	poll_threads();
++	CU_ASSERT(g_ut_sync_detaches == 0);
++	CU_ASSERT(status == 1);
++
++	while (g_ut_detach_polls > 0 && g_ut_sync_detaches == 0) {
++		CU_ASSERT(status == 1);
++		spdk_delay_us(1000);
++		poll_threads();
++	}
++	spdk_delay_us(1000);
++	poll_threads();
++	g_ut_detach_polls = 0;
++	CU_ASSERT(status == 0);
++	CU_ASSERT(TAILQ_FIRST(&g_ut_attached_ctrlrs) == ctrlr1);
++	CU_ASSERT(TAILQ_NEXT(ctrlr1, tailq) == NULL);
++	CU_ASSERT(nvme_ctrlr->ctrlr == ctrlr1);
++	SPDK_CU_ASSERT_FATAL(TAILQ_LAST(&nvme_ctrlr->trids, nvme_paths) != NULL);
++	CU_ASSERT(spdk_nvme_transport_id_compare(&TAILQ_LAST(&nvme_ctrlr->trids, nvme_paths)->trid,
++			&path2.trid) == 0);
++
++	rc = spdk_bdev_nvme_delete("nvme0", &g_any_path, NULL, NULL);
++	CU_ASSERT(rc == 0);
++	ut_complete_async_delete();
++	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
++}
++
++/* A discovery over LOCAL would wait, on this reactor, for a target that it runs on. */
++static void
++test_discovery_over_local_is_refused(void)
++{
++	struct spdk_nvme_transport_id trid = {}, local = { .trtype = SPDK_NVME_TRANSPORT_CUSTOM };
++	struct spdk_nvme_ctrlr_opts drv_opts = {.hostnqn = UT_HOSTNQN};
++	struct spdk_bdev_nvme_ctrlr_opts bdev_opts = {};
++	int rc;
++
++	set_thread(0);
++	spdk_bdev_nvme_get_default_ctrlr_opts(&bdev_opts);
++
++	snprintf(local.trstring, sizeof(local.trstring), "LOCAL");
++	snprintf(local.traddr, sizeof(local.traddr), "node0");
++	snprintf(local.trsvcid, sizeof(local.trsvcid), "1");
++	rc = bdev_nvme_start_discovery(&local, "disc", &drv_opts, &bdev_opts, 0, false, NULL, NULL);
++	CU_ASSERT(rc == -ENOTSUP);
++	CU_ASSERT(TAILQ_EMPTY(&g_discovery_ctxs));
++	if (rc == 0) {
++		CU_ASSERT(bdev_nvme_stop_discovery("disc", NULL, NULL) == 0);
++		poll_threads();
++	}
++
++	ut_init_trid(&trid);
++	rc = bdev_nvme_start_discovery(&trid, "disc", &drv_opts, &bdev_opts, 0, false, NULL, NULL);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(bdev_nvme_stop_discovery("disc", NULL, NULL) == 0);
++	spdk_delay_us(1000 * 1000);
++	poll_threads();
++	CU_ASSERT(TAILQ_EMPTY(&g_discovery_ctxs));
++}
++
++/* An I/O timed out: the controller's status is read by a command to it, which the caller waits for.
++ * Not over LOCAL: its target runs on this reactor. */
++static void
++test_io_timeout_over_local_reads_no_register(void)
++{
++	struct spdk_bdev_nvme_path_id path = {};
++	struct spdk_bdev_nvme_ctrlr_opts bdev_opts = {};
++	struct spdk_nvme_ctrlr_opts drv_opts = {.hostnqn = UT_HOSTNQN};
++	struct spdk_nvme_ctrlr *ctrlr;
++	struct spdk_nvme_qpair qpair = {};
++	struct nvme_ctrlr *nvme_ctrlr;
++	const char *attached_names[UT_ATTACHED_NAMES_MAX] = {};
++	int rc;
++
++	set_thread(0);
++	ut_init_trid(&path.trid);
++	spdk_bdev_nvme_get_default_ctrlr_opts(&bdev_opts);
++	bdev_opts.multipath = false;
++	g_ut_attach_ctrlr_status = 0;
++	g_ut_attach_bdev_count = 0;
++	ctrlr = ut_attach_ctrlr(&path.trid, 0, false, false);
++	SPDK_CU_ASSERT_FATAL(ctrlr != NULL);
++	rc = spdk_bdev_nvme_create(&path.trid, "nvme0", attached_names, UT_ATTACHED_NAMES_MAX,
++				   attach_ctrlr_done, NULL, &drv_opts, &bdev_opts);
++	CU_ASSERT(rc == 0);
++	ut_complete_async_attach();
++	nvme_ctrlr = nvme_ctrlr_get_by_name("nvme0");
++	SPDK_CU_ASSERT_FATAL(nvme_ctrlr != NULL);
++
++	g_ut_csts_reads = 0;
++	timeout_cb(nvme_ctrlr, ctrlr, &qpair, 1);
++	CU_ASSERT(g_ut_csts_reads == 1);
++
++	path.trid = nvme_ctrlr->active_path_id->trid;
++	nvme_ctrlr->active_path_id->trid.trtype = SPDK_NVME_TRANSPORT_CUSTOM;
++	snprintf(nvme_ctrlr->active_path_id->trid.trstring, SPDK_NVMF_TRSTRING_MAX_LEN + 1,
++		 "LOCAL");
++	timeout_cb(nvme_ctrlr, ctrlr, &qpair, 1);
++	CU_ASSERT(g_ut_csts_reads == 1);
++	CU_ASSERT(nvme_ctrlr->resetting == false);
++	nvme_ctrlr->active_path_id->trid = path.trid;
++
++	rc = spdk_bdev_nvme_delete("nvme0", &g_any_path, NULL, NULL);
++	CU_ASSERT(rc == 0);
++	ut_complete_async_delete();
++	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -8593,6 +8761,9 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_multipath_opts_validation);
+ 	CU_ADD_TEST(suite, test_bdev_nvme_ctrlr_iterators);
+ 	CU_ADD_TEST(suite, test_nvme_rpc_io_cmd_needs_a_connected_qpair);
++	CU_ADD_TEST(suite, test_add_secondary_trid_detaches_async);
++	CU_ADD_TEST(suite, test_discovery_over_local_is_refused);
++	CU_ADD_TEST(suite, test_io_timeout_over_local_reads_no_register);
+ 
+ 	allocate_threads(3);
+ 	set_thread(0);
+diff --git a/test/unit/lib/nvme/Makefile b/test/unit/lib/nvme/Makefile
+index 5b8d551..5dd781c 100644
+--- a/test/unit/lib/nvme/Makefile
++++ b/test/unit/lib/nvme/Makefile
+@@ -8,6 +8,7 @@ include $(SPDK_ROOT_DIR)/mk/spdk.common.mk
+ 
+ DIRS-y = nvme.c nvme_ctrlr.c nvme_ctrlr_cmd.c nvme_ctrlr_ocssd_cmd.c nvme_ns.c nvme_ns_cmd.c nvme_ns_ocssd_cmd.c nvme_kv.c nvme_pcie.c nvme_poll_group.c nvme_qpair.c \
+ 	 nvme_quirks.c nvme_tcp.c nvme_transport.c nvme_io_msg.c nvme_pcie_common.c nvme_fabric.c nvme_opal.c \
++	 nvme_local.c \
+ 
+ DIRS-$(CONFIG_HAVE_EVP_MAC) += nvme_auth.c
+ DIRS-$(CONFIG_RDMA) += nvme_rdma.c
+diff --git a/test/unit/lib/nvme/nvme_local.c/nvme_local_ut.c b/test/unit/lib/nvme/nvme_local.c/nvme_local_ut.c
+index 81027b7..7b8e453 100644
+--- a/test/unit/lib/nvme/nvme_local.c/nvme_local_ut.c
++++ b/test/unit/lib/nvme/nvme_local.c/nvme_local_ut.c
+@@ -211,6 +211,46 @@ test_qpairs_are_async_only(void)
+ 	ut_teardown();
+ }
+ 
++/* A discovery is synchronous from end to end: refused before it connects anything. */
++static void
++test_discovery_is_refused(void)
++{
++	struct spdk_nvme_probe_ctx probe_ctx = {};
++
++	ut_setup();
++	probe_ctx.trid = g_trid;
++	MOCK_SET(nvme_fabric_ctrlr_scan, 0);
++	snprintf(probe_ctx.trid.subnqn, sizeof(probe_ctx.trid.subnqn), "%s",
++		 SPDK_NVMF_DISCOVERY_NQN);
++	CU_ASSERT(local_ops.ctrlr_scan(&probe_ctx, true) == -ENOTSUP);
++	CU_ASSERT(local_ops.ctrlr_scan(&probe_ctx, false) == -ENOTSUP);
++
++	/* Any other subsystem is connected. */
++	snprintf(probe_ctx.trid.subnqn, sizeof(probe_ctx.trid.subnqn),
++		 "nqn.2026-10.io.evariops:s1");
++	CU_ASSERT(local_ops.ctrlr_scan(&probe_ctx, true) == 0);
++	MOCK_CLEAR(nvme_fabric_ctrlr_scan);
++	ut_teardown();
++}
++
++/* A register is a command to the target: the accessors that wait for it are refused, those that
++ * call back are not. */
++static void
++test_synchronous_registers_are_refused(void)
++{
++	uint32_t v4 = 0;
++	uint64_t v8 = 0;
++
++	ut_setup();
++	CU_ASSERT(local_ops.ctrlr_get_reg_4(&g_ctrlr, 0x1c, &v4) == -ENOTSUP);
++	CU_ASSERT(local_ops.ctrlr_get_reg_8(&g_ctrlr, 0, &v8) == -ENOTSUP);
++	CU_ASSERT(local_ops.ctrlr_set_reg_4(&g_ctrlr, 0x20, 0x4E564D65) == -ENOTSUP);
++	CU_ASSERT(local_ops.ctrlr_set_reg_8(&g_ctrlr, 0x48, 0) == -ENOTSUP);
++	CU_ASSERT(local_ops.ctrlr_get_reg_4_async(&g_ctrlr, 0x1c, NULL, NULL) == 0);
++	CU_ASSERT(local_ops.ctrlr_set_reg_4_async(&g_ctrlr, 0x14, 0, NULL, NULL) == 0);
++	ut_teardown();
++}
++
+ static void
+ test_io_data_stay_in_the_users_buffers(void)
+ {
+@@ -487,6 +527,8 @@ main(int argc, char **argv)
+ 	suite = CU_add_suite("nvme_local", NULL, NULL);
+ 	CU_ADD_TEST(suite, test_listen_and_refuse);
+ 	CU_ADD_TEST(suite, test_qpairs_are_async_only);
++	CU_ADD_TEST(suite, test_discovery_is_refused);
++	CU_ADD_TEST(suite, test_synchronous_registers_are_refused);
+ 	CU_ADD_TEST(suite, test_io_data_stay_in_the_users_buffers);
+ 	CU_ADD_TEST(suite, test_slots_run_out);
+ 	CU_ADD_TEST(suite, test_admin_data_go_through_the_slot);
+diff --git a/test/unit/lib/nvmf/Makefile b/test/unit/lib/nvmf/Makefile
+index 34ffd87..0499e21 100644
+--- a/test/unit/lib/nvmf/Makefile
++++ b/test/unit/lib/nvmf/Makefile
+@@ -7,7 +7,7 @@ SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../..)
+ include $(SPDK_ROOT_DIR)/mk/spdk.common.mk
+ 
+ DIRS-y = tcp.c ctrlr.c subsystem.c ctrlr_discovery.c ctrlr_bdev.c nvmf.c \
+-	 nvmf_pause_rpc.c
++	 local.c nvmf_pause_rpc.c
+ 
+ DIRS-$(CONFIG_HAVE_EVP_MAC) += auth.c
+ DIRS-$(CONFIG_RDMA) += rdma.c transport.c
+diff --git a/test/unit/lib/nvmf/local.c/local_ut.c b/test/unit/lib/nvmf/local.c/local_ut.c
+index 816c237..76e9cc7 100644
+--- a/test/unit/lib/nvmf/local.c/local_ut.c
++++ b/test/unit/lib/nvmf/local.c/local_ut.c
+@@ -13,6 +13,7 @@
+ 
+ #include "common/lib/test_env.c"
+ 
++#include "nvmf/nvmf_internal.h"
+ #include "nvmf/local.c"
+ 
+ SPDK_LOG_REGISTER_COMPONENT(nvmf)
+@@ -92,6 +93,7 @@ static struct nvmf_local_poll_group *g_lgroup;
+ void
+ spdk_nvmf_tgt_new_qpair(struct spdk_nvmf_tgt *tgt, struct spdk_nvmf_qpair *qpair)
+ {
++	TAILQ_INIT(&qpair->outstanding);
+ 	g_new_qpair = qpair;
+ }
+ 
+@@ -115,6 +117,7 @@ spdk_nvmf_request_exec(struct spdk_nvmf_request *req)
+ {
+ 	SPDK_CU_ASSERT_FATAL(g_execs < (int)SPDK_COUNTOF(g_exec));
+ 	g_exec[g_execs++] = req;
++	TAILQ_INSERT_TAIL(&req->qpair->outstanding, req, link);
+ 	if (g_fini_on_exec) {
+ 		/* nvmf finishing the qpair from within a request, as a completion in place may. */
+ 		nvmf_local_poll_group_remove(&g_lgroup->group, req->qpair);
+@@ -129,6 +132,61 @@ spdk_nvmf_request_complete(struct spdk_nvmf_request *req)
+ 	return 0;
+ }
+ 
++/* The abort of a request that its bdev runs, and what nvmf answers. */
++static struct spdk_nvmf_request *g_aborted;
++static int g_abort_status;
++
++int
++nvmf_ctrlr_abort_request(struct spdk_nvmf_request *req)
++{
++	g_aborted = req->req_to_abort;
++	return g_abort_status;
++}
++
++/* The bdev of a request, and the aborts that it is asked for. */
++static void *g_bdev_aborts[8];
++static int g_num_bdev_aborts;
++static int g_bdev_abort_rc;
++static bool g_bdev_abort_completes;
++
++DEFINE_STUB_V(spdk_bdev_free_io, (struct spdk_bdev_io *bdev_io));
++
++int
++spdk_nvmf_request_get_bdev(uint32_t nsid, struct spdk_nvmf_request *req, struct spdk_bdev **bdev,
++			   struct spdk_bdev_desc **desc, struct spdk_io_channel **ch)
++{
++	SPDK_CU_ASSERT_FATAL(req->qpair->ctrlr != NULL);
++	if (nsid != 1) {
++		return -EINVAL;
++	}
++	*bdev = (struct spdk_bdev *)0xB0;
++	*desc = (struct spdk_bdev_desc *)0xD0;
++	*ch = (struct spdk_io_channel *)0xC0;
++	return 0;
++}
++
++int
++spdk_bdev_abort(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, void *bio_cb_arg,
++		spdk_bdev_io_completion_cb cb, void *cb_arg)
++{
++	struct spdk_nvmf_request *req = bio_cb_arg;
++
++	if (g_bdev_abort_rc != 0) {
++		return g_bdev_abort_rc;
++	}
++	SPDK_CU_ASSERT_FATAL(g_num_bdev_aborts < (int)SPDK_COUNTOF(g_bdev_aborts));
++	g_bdev_aborts[g_num_bdev_aborts++] = req;
++	if (g_bdev_abort_completes) {
++		/* The aborted I/O first, as the bdev layer does, then the abort. */
++		TAILQ_REMOVE(&req->qpair->outstanding, req, link);
++		req->rsp->nvme_cpl.status.sct = SPDK_NVME_SCT_GENERIC;
++		req->rsp->nvme_cpl.status.sc = SPDK_NVME_SC_ABORTED_BY_REQUEST;
++		nvmf_local_req_complete(req);
++		cb(NULL, true, cb_arg);
++	}
++	return 0;
++}
++
+ /* ── Helpers ── */
+ 
+ static struct spdk_thread *g_thread;
+@@ -159,6 +217,9 @@ ut_setup(void)
+ 	g_execs = 0;
+ 	g_fini_on_exec = false;
+ 	g_fini_done = 0;
++	g_num_bdev_aborts = 0;
++	g_bdev_abort_rc = 0;
++	g_bdev_abort_completes = false;
+ }
+ 
+ static void
+@@ -426,6 +487,155 @@ test_a_qpair_finished_in_a_batch_takes_no_more(void)
+ 	ut_teardown();
+ }
+ 
++/* An Abort reaches the request that its bdev runs, through nvmf as for the other transports. */
++static void
++test_an_abort_reaches_the_request_that_runs(void)
++{
++	struct nvme_local_conn *conn, *admin_conn;
++	struct nvmf_local_qpair *lqpair, *admin;
++	struct nvme_local_slot *abort_slot;
++	int i;
++
++	ut_setup();
++	conn = ut_conn(4);
++	lqpair = ut_qpair(conn);
++	lqpair->qpair.qid = 1;
++	admin_conn = ut_conn(4);
++	admin = ut_qpair(admin_conn);
++	for (i = 0; i < 2; i++) {
++		conn->slots[i].cmd.opc = SPDK_NVME_OPC_WRITE;
++		conn->slots[i].cmd.cid = i;
++		ut_hand_over(conn, &conn->slots[i]);
++	}
++	CU_ASSERT(nvmf_local_poll_group_poll(&g_lgroup->group) == 2);
++	SPDK_CU_ASSERT_FATAL(g_execs == 2);
++
++	abort_slot = &admin_conn->slots[0];
++	abort_slot->cmd.opc = SPDK_NVME_OPC_ABORT;
++	abort_slot->cmd.cdw10_bits.abort.sqid = 1;
++	abort_slot->cmd.cdw10_bits.abort.cid = 1;
++	ut_hand_over(admin_conn, abort_slot);
++	CU_ASSERT(nvmf_local_poll_group_poll(&g_lgroup->group) == 1);
++	SPDK_CU_ASSERT_FATAL(g_execs == 3);
++
++	/* The bdev takes the abort: the Abort completes when the bdev answers. */
++	g_aborted = NULL;
++	g_abort_status = SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
++	spdk_nvmf_transport_local.qpair_abort_request(&lqpair->qpair, g_exec[2]);
++	CU_ASSERT(g_aborted == g_exec[1]);
++	CU_ASSERT(ut_back(admin_conn) == NULL);
++
++	/* The bdev does not: the Abort completes at once. */
++	g_aborted = NULL;
++	g_abort_status = SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
++	spdk_nvmf_transport_local.qpair_abort_request(&lqpair->qpair, g_exec[2]);
++	CU_ASSERT(g_aborted == g_exec[1]);
++	CU_ASSERT(ut_back(admin_conn) == abort_slot);
++
++	/* No request has this identifier: the same, and nothing is aborted. */
++	g_aborted = NULL;
++	abort_slot->cmd.cdw10_bits.abort.cid = 3;
++	admin->qpair.queue_depth++;
++	spdk_nvmf_transport_local.qpair_abort_request(&lqpair->qpair, g_exec[2]);
++	CU_ASSERT(g_aborted == NULL);
++	CU_ASSERT(ut_back(admin_conn) == abort_slot);
++
++	ut_finish(admin);
++	ut_initiator_leaves(admin_conn);
++	ut_finish(lqpair);
++	ut_initiator_leaves(conn);
++	ut_teardown();
++}
++
++/* The initiator leaves, with I/O that the target's bdev holds: it waits for their slots, so they
++ * are aborted, each once, and the wait lasts what an abort does. */
++static void
++test_an_initiator_that_leaves_has_its_io_aborted(void)
++{
++	struct spdk_nvmf_ctrlr ctrlr = {};
++	struct nvme_local_conn *conn;
++	struct nvmf_local_qpair *lqpair;
++	int i;
++
++	ut_setup();
++	conn = ut_conn(4);
++	lqpair = ut_qpair(conn);
++	lqpair->qpair.qid = 1;
++	lqpair->qpair.ctrlr = &ctrlr;
++	for (i = 0; i < 3; i++) {
++		conn->slots[i].cmd.opc = SPDK_NVME_OPC_WRITE;
++		conn->slots[i].cmd.cid = i;
++		/* The second one has no bdev left. */
++		conn->slots[i].cmd.nsid = i == 1 ? 2 : 1;
++		ut_hand_over(conn, &conn->slots[i]);
++	}
++	CU_ASSERT(nvmf_local_poll_group_poll(&g_lgroup->group) == 3);
++	CU_ASSERT(g_num_bdev_aborts == 0);
++
++	/* No memory for an abort: asked again at the next poll. */
++	__atomic_store_n(&conn->initiator_leaving, true, __ATOMIC_RELEASE);
++	g_bdev_abort_rc = -ENOMEM;
++	nvmf_local_poll_group_poll(&g_lgroup->group);
++	CU_ASSERT(g_disconnects == 1);
++	g_bdev_abort_rc = 0;
++	for (i = 0; i < 3; i++) {
++		nvmf_local_poll_group_poll(&g_lgroup->group);
++	}
++	CU_ASSERT(g_disconnects == 1);
++	CU_ASSERT(g_num_bdev_aborts == 2);
++	CU_ASSERT(g_bdev_aborts[0] == g_exec[0] && g_bdev_aborts[1] == g_exec[2]);
++	ut_finish(lqpair);
++	spdk_nvme_local_conn_put(conn);
++
++	/* Aborts that complete within the call. */
++	g_execs = 0;
++	g_num_bdev_aborts = 0;
++	g_bdev_abort_completes = true;
++	conn = ut_conn(4);
++	lqpair = ut_qpair(conn);
++	lqpair->qpair.qid = 1;
++	lqpair->qpair.ctrlr = &ctrlr;
++	for (i = 0; i < 3; i++) {
++		conn->slots[i].cmd.opc = SPDK_NVME_OPC_READ;
++		conn->slots[i].cmd.cid = i;
++		conn->slots[i].cmd.nsid = 1;
++		ut_hand_over(conn, &conn->slots[i]);
++	}
++	CU_ASSERT(nvmf_local_poll_group_poll(&g_lgroup->group) == 3);
++	__atomic_store_n(&conn->initiator_leaving, true, __ATOMIC_RELEASE);
++	nvmf_local_poll_group_poll(&g_lgroup->group);
++	CU_ASSERT(g_num_bdev_aborts == 3);
++	/* No host asked for it: the initiator sees a lost connection, which it retries. */
++	for (i = 0; i < 3; i++) {
++		CU_ASSERT(ut_back(conn) == &conn->slots[i]);
++		CU_ASSERT(spdk_nvme_cpl_is_aborted_sq_deletion(&conn->slots[i].cpl));
++	}
++	g_bdev_abort_completes = false;
++	ut_finish(lqpair);
++	spdk_nvme_local_conn_put(conn);
++
++	/* Nothing of an admin queue holds its initiator, and a qpair may leave before it has a
++	 * controller. */
++	g_execs = 0;
++	g_num_bdev_aborts = 0;
++	conn = ut_conn(4);
++	lqpair = ut_qpair(conn);
++	conn->slots[0].cmd.opc = SPDK_NVME_OPC_FABRIC;
++	conn->slots[0].cmd.nsid = 1;
++	lqpair->qpair.qid = 1;
++	ut_hand_over(conn, &conn->slots[0]);
++	CU_ASSERT(nvmf_local_poll_group_poll(&g_lgroup->group) == 1);
++	__atomic_store_n(&conn->initiator_leaving, true, __ATOMIC_RELEASE);
++	nvmf_local_poll_group_poll(&g_lgroup->group);
++	lqpair->qpair.ctrlr = &ctrlr;
++	lqpair->qpair.qid = 0;
++	nvmf_local_poll_group_poll(&g_lgroup->group);
++	CU_ASSERT(g_num_bdev_aborts == 0);
++	ut_finish(lqpair);
++	spdk_nvme_local_conn_put(conn);
++	ut_teardown();
++}
++
+ static void
+ test_destroy_closes_what_was_never_given(void)
+ {
+@@ -469,6 +679,8 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_a_request_freed_comes_back_aborted);
+ 	CU_ADD_TEST(suite, test_an_initiator_that_leaves_disconnects_the_qpair);
+ 	CU_ADD_TEST(suite, test_a_qpair_finished_in_a_batch_takes_no_more);
++	CU_ADD_TEST(suite, test_an_abort_reaches_the_request_that_runs);
++	CU_ADD_TEST(suite, test_an_initiator_that_leaves_has_its_io_aborted);
+ 	CU_ADD_TEST(suite, test_destroy_closes_what_was_never_given);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);

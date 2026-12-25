@@ -15,6 +15,10 @@
 #   patches.sh regen   <spdk_worktree>   regenerate patches/*.patch from a
 #                                      worktree whose commits (one per patch,
 #                                      in order) sit on top of the pinned base.
+#                                      Every commit is checked before a patch is
+#                                      written, and the series replaced at once.
+#   patches.sh index                   check that patches/README.md has one row
+#                                      per patch, in order, and no other.
 #   patches.sh verify  [<spdk_src>]   clone the pinned upstream into a temp dir
 #                                      and run `check` against it (no local SPDK
 #                                      needed; requires network + git).
@@ -28,7 +32,16 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PATCH_DIR="$REPO_ROOT/patches"
 DOCKERFILE="$REPO_ROOT/images/spdk/Dockerfile"
 
-pinned_sha() { sed -n 's/^ARG SPDK_COMMIT_SHA=\([0-9a-f]\{7,\}\).*/\1/p' "$DOCKERFILE"; }
+# The whole hash: a prefix is not a pin.
+pinned_sha() {
+	local sha
+	sha="$(sed -n 's/^ARG SPDK_COMMIT_SHA=\([0-9a-f]*\).*/\1/p' "$DOCKERFILE")"
+	if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+		echo "FATAL: SPDK_COMMIT_SHA is not a full commit hash in $DOCKERFILE: '$sha'" >&2
+		return 1
+	fi
+	echo "$sha"
+}
 pinned_tag() { sed -n 's/^ARG SPDK_VERSION=\(v[^ ]*\).*/\1/p' "$DOCKERFILE"; }
 
 # NUL-delimited list so a patch path with spaces/globs is never word-split.
@@ -79,20 +92,58 @@ cmd_apply() {
 # `git apply` + one commit per patch, subject = filename stem).
 cmd_regen() {
 	local wt="${1:?usage: patches.sh regen <spdk_worktree>}"
-	local base commit subject n=0
+	local base commit subject last="" out n=0
 	base="$(pinned_sha)"
-	rm -f "$PATCH_DIR"/[0-9]*.patch
+	if ! git -C "$wt" merge-base --is-ancestor "$base" HEAD; then
+		echo "FATAL: $wt is not on top of the pinned base $base" >&2
+		return 1
+	fi
+	out="$(mktemp -d "$PATCH_DIR/.regen.XXXXXX")"
+	# shellcheck disable=SC2064  # the directory of this call, not of the exit
+	trap "rm -rf '$out'" EXIT
 	while IFS= read -r commit; do
 		subject="$(git -C "$wt" log -1 --format=%s "$commit")"
-		case "$subject" in
-			[0-9][0-9][0-9][0-9]-*) ;;
-			*) echo "FATAL: commit $commit subject '$subject' is not NNNN-name (the subject IS the patch filename)" >&2
-			   return 1;;
-		esac
-		git -C "$wt" diff "$commit^..$commit" > "$PATCH_DIR/$subject.patch"
+		if [[ ! "$subject" =~ ^[0-9]{4}-[A-Za-z0-9._-]+$ ]]; then
+			echo "FATAL: commit $commit subject '$subject' is not NNNN-name (the subject IS the patch filename)" >&2
+			return 1
+		fi
+		# The numbers are the apply order: two commits under one number, or out of
+		# order, would come back as another series.
+		if [[ -n "$last" && ! "${subject%%-*}" > "$last" ]]; then
+			echo "FATAL: commit $commit '$subject' comes after $last" >&2
+			return 1
+		fi
+		last="${subject%%-*}"
+		git -C "$wt" -c core.abbrev=7 diff --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ \
+			"$commit^..$commit" > "$out/$subject.patch"
+		if [[ ! -s "$out/$subject.patch" ]]; then
+			echo "FATAL: commit $commit '$subject' changes nothing" >&2
+			return 1
+		fi
 		n=$((n + 1))
 	done < <(git -C "$wt" rev-list --reverse "$base..HEAD")
+	if [[ "$n" -eq 0 ]]; then
+		echo "FATAL: no commit on top of $base in $wt" >&2
+		return 1
+	fi
+	rm -f "$PATCH_DIR"/[0-9]*.patch
+	mv "$out"/*.patch "$PATCH_DIR"/
 	echo "Regenerated $n raw-diff patches from $wt ($base..HEAD)."
+}
+
+cmd_index() {
+	local readme="$PATCH_DIR/README.md" files rows
+	files="$(patches | xargs -0 -n1 basename | sed 's/-.*//')"
+	rows="$(sed -n 's/^| \([0-9]\{4\}\) |.*/\1/p' "$readme")"
+	if ! diff <(echo "$files") <(echo "$rows"); then
+		echo "FATAL: patches/ (<) and the table of $readme (>) differ" >&2
+		return 1
+	fi
+	if ! grep -qF "(\`$(head -n1 <<< "$files")\` … \`$(tail -n1 <<< "$files")\`)" "$readme"; then
+		echo "FATAL: $readme does not say that the series goes to $(tail -n1 <<< "$files")" >&2
+		return 1
+	fi
+	echo "$(patches_count) patches, one row each."
 }
 
 cmd_verify() {
@@ -101,10 +152,11 @@ cmd_verify() {
 		src="$(mktemp -d)/spdk"
 		echo "Cloning $(pinned_tag) into $src ..."
 		git clone --branch "$(pinned_tag)" --depth 1 "https://github.com/spdk/spdk.git" "$src" >/dev/null 2>&1
-		local actual
-		actual="$(git -C "$src" rev-parse --short=7 HEAD)"
-		if [[ "$actual" != "$(pinned_sha)" ]]; then
-			echo "FATAL: $(pinned_tag) resolves to $actual, expected $(pinned_sha) (tag moved?)" >&2
+		local actual expected
+		expected="$(pinned_sha)"
+		actual="$(git -C "$src" rev-parse HEAD)"
+		if [[ "$actual" != "$expected" ]]; then
+			echo "FATAL: $(pinned_tag) resolves to $actual, expected $expected (tag moved?)" >&2
 			return 1
 		fi
 	fi
@@ -115,6 +167,7 @@ case "${1:-}" in
 	check)  shift; cmd_check "$@";;
 	apply)  shift; cmd_apply "$@";;
 	regen)  shift; cmd_regen "$@";;
+	index)  shift; cmd_index "$@";;
 	verify) shift; cmd_verify "$@";;
-	*) sed -n '2,30p' "${BASH_SOURCE[0]}"; exit 1;;
+	*) sed -n '2,27p' "${BASH_SOURCE[0]}"; exit 1;;
 esac

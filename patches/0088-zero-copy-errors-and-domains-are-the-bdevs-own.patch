@@ -1,0 +1,778 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index d3059b5..f7ae57d 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -1408,51 +1408,59 @@ raid_bdev_write_config_json(struct spdk_bdev *bdev, struct spdk_json_write_ctx *
+ 	spdk_json_write_object_end(w);
+ }
+ 
++/*
++ * Evariops 0088: the domains every member serves. An I/O reaches the members with its domain as it
++ * is, and the raid declared what any of them served: a ublk request's pages (0068), which a local
++ * disk takes, failed on a member over NVMe-oF, which the raid then removed, healthy, after each of
++ * its rebuilds. A slot without a member may receive one that serves none, once the raid's users
++ * have asked: a raid with one declares none, and its data is copied.
++ */
+ static int
+ raid_bdev_get_memory_domains(void *ctx, struct spdk_memory_domain **domains, int array_size)
+ {
++	struct spdk_memory_domain *common[16] = {}, *own[SPDK_COUNTOF(common)];
+ 	struct raid_bdev *raid_bdev = ctx;
+ 	struct raid_base_bdev_info *base_info;
+-	int domains_count = 0, rc = 0;
++	int count = -1, own_count, kept, i, j;
+ 
+ 	if (raid_bdev->module->memory_domains_supported == false) {
+ 		return 0;
+ 	}
+ 
+-	/* First loop to get the number of memory domains */
+ 	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+ 		if (base_info->is_configured == false) {
+-			continue;
++			return 0;
+ 		}
+-		rc = spdk_bdev_get_memory_domains(spdk_bdev_desc_get_bdev(base_info->desc), NULL, 0);
+-		if (rc < 0) {
+-			return rc;
++		own_count = spdk_bdev_get_memory_domains(spdk_bdev_desc_get_bdev(base_info->desc), own,
++				SPDK_COUNTOF(own));
++		if (own_count < 0) {
++			return own_count;
+ 		}
+-		domains_count += rc;
+-	}
+-
+-	if (!domains || array_size < domains_count) {
+-		return domains_count;
+-	}
+-
+-	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+-		if (base_info->is_configured == false) {
++		if (own_count > (int)SPDK_COUNTOF(own)) {
++			return 0;
++		}
++		if (count < 0) {
++			memcpy(common, own, own_count * sizeof(own[0]));
++			count = own_count;
+ 			continue;
+ 		}
+-		rc = spdk_bdev_get_memory_domains(spdk_bdev_desc_get_bdev(base_info->desc), domains, array_size);
+-		if (rc < 0) {
+-			return rc;
++		for (i = 0, kept = 0; i < count; i++) {
++			for (j = 0; j < own_count && own[j] != common[i]; j++) {}
++			if (j < own_count) {
++				common[kept++] = common[i];
++			}
+ 		}
+-		domains += rc;
+-		array_size -= rc;
++		count = kept;
++	}
++
++	count = spdk_max(count, 0);
++	if (domains != NULL && array_size >= count) {
++		memcpy(domains, common, count * sizeof(common[0]));
+ 	}
+ 
+-	return domains_count;
++	return count;
+ }
+ 
+-/* TODO: when get_memory_domains() logic is removed, fix get_memory_domain_types() here
+- * to only report the types supported by all of the raid volume's base bdevs.
+- */
+ static int
+ raid_bdev_get_memory_domain_types(void *ctx, enum spdk_dma_device_type *types, uint32_t array_size)
+ {
+diff --git a/module/bdev/uring/bdev_uring.c b/module/bdev/uring/bdev_uring.c
+index c415901..c7ce764 100644
+--- a/module/bdev/uring/bdev_uring.c
++++ b/module/bdev/uring/bdev_uring.c
+@@ -81,7 +81,8 @@ struct bdev_uring_task {
+ 	struct spdk_ublk_zc_op		zc_op;
+ 	uint32_t			zc_pending;
+ 	uint64_t			zc_done;
+-	bool				zc_failed;
++	/* The first error of an operation, one not to be tried again rather than -EAGAIN. */
++	int32_t				zc_error;
+ };
+ 
+ struct bdev_uring {
+@@ -371,6 +372,37 @@ bdev_uring_destruct(void *ctx)
+ 	return rc;
+ }
+ 
++/* What an I/O that did not move all its bytes ends with. Evariops 0088: one of a ublk request's
++ * pages too (bdev_uring_zc_done), which failed for good what a copied one has tried again, and
++ * did not see that the device was gone. */
++static enum spdk_bdev_io_status
++bdev_uring_io_error(struct bdev_uring *uring, struct bdev_uring_group_channel *group_ch, int res)
++{
++	/* Since spdk_fd_get_size is not cost-free, we prioritize the check for -EAGAIN/-EWOULDBLOCK
++	 * as it's not likely that these errors are returned when a device is detached.
++	 */
++	if (res == -EAGAIN || res == -EWOULDBLOCK) {
++		return SPDK_BDEV_IO_STATUS_NOMEM;
++	}
++
++	/* When the block device device is detached from the system, IOs fail with different
++	 * observed res such as 0, -EIO or -ENOSPC.
++	 * In this case the ioctl BLKGETSIZE64 yields a device size of 0.
++	 * Note that re-attaching the device will not correct this because the existing fd is
++	 * still invalid.
++	 */
++	if (!group_ch->detached && spdk_fd_get_size(uring->fd) == 0) {
++		group_ch->detached = true;
++	}
++
++	if (group_ch->detached) {
++		bdev_uring_try_hot_remove(uring);
++	} else {
++		URING_ERRLOG(uring, "I/O failed with error %d\n", res);
++	}
++	return SPDK_BDEV_IO_STATUS_FAILED;
++}
++
+ static int
+ bdev_uring_reap(struct bdev_uring_group_channel *group_ch, int max)
+ {
+@@ -379,7 +411,6 @@ bdev_uring_reap(struct bdev_uring_group_channel *group_ch, int max)
+ 	struct bdev_uring_task *uring_task;
+ 	enum spdk_bdev_io_status status;
+ 	struct spdk_bdev_io *bdev_io;
+-	struct bdev_uring *uring;
+ 	struct io_uring *ring = &group_ch->uring;
+ 
+ 	count = 0;
+@@ -396,31 +427,7 @@ bdev_uring_reap(struct bdev_uring_group_channel *group_ch, int max)
+ 		bdev_io = spdk_bdev_io_from_ctx(uring_task);
+ 		rc = cqe->res;
+ 		if (spdk_unlikely(rc != (signed)uring_task->len)) {
+-			uring = uring_from_bdev(bdev_io->bdev);
+-
+-			/* Since spdk_fd_get_size is not cost-free, we prioritize the check for -EAGAIN/-EWOULDBLOCK
+-			 * as it's not likely that these errors are returned when a device is detached.
+-			 */
+-			if (rc == -EAGAIN || rc == -EWOULDBLOCK) {
+-				status = SPDK_BDEV_IO_STATUS_NOMEM;
+-			} else {
+-				/* When the block device device is detached from the system, IOs fail with different
+-				 * observed res such as 0, -EIO or -ENOSPC.
+-				 * In this case the ioctl BLKGETSIZE64 yields a device size of 0.
+-				 * Note that re-attaching the device will not correct this because the existing fd is
+-				 * still invalid.
+-				 */
+-				if (!group_ch->detached && spdk_fd_get_size(uring->fd) == 0) {
+-					group_ch->detached = true;
+-				}
+-
+-				if (group_ch->detached) {
+-					bdev_uring_try_hot_remove(uring);
+-				} else {
+-					URING_ERRLOG(uring, "I/O failed with error %d\n", rc);
+-				}
+-				status = SPDK_BDEV_IO_STATUS_FAILED;
+-			}
++			status = bdev_uring_io_error(uring_from_bdev(bdev_io->bdev), group_ch, rc);
+ 		} else {
+ 			status = SPDK_BDEV_IO_STATUS_SUCCESS;
+ 		}
+@@ -799,27 +806,27 @@ bdev_uring_zc_done(struct spdk_ublk_zc_op *op, int32_t res)
+ 	struct bdev_uring_task *task = SPDK_CONTAINEROF(op, struct bdev_uring_task, zc_op);
+ 	struct spdk_bdev_io *bdev_io = spdk_bdev_io_from_ctx(task);
+ 
+-	if (res < 0) {
+-		task->zc_failed = true;
+-	} else {
++	if (res >= 0) {
+ 		task->zc_done += (uint64_t)res;
++	} else if (task->zc_error == 0 || task->zc_error == -EAGAIN) {
++		task->zc_error = res;
+ 	}
+ 	if (--task->zc_pending > 0) {
+ 		return;
+ 	}
+ 
+-	if (spdk_unlikely(task->zc_failed || task->zc_done != task->len)) {
+-		URING_ERRLOG(uring_from_bdev(bdev_io->bdev), "zero copy %s of %" PRIu64 " bytes moved %" PRIu64 "%s\n",
+-			     bdev_io->type == SPDK_BDEV_IO_TYPE_READ ? "read" : "write", task->len, task->zc_done,
+-			     task->zc_failed ? ", an operation failed" : "");
+-		spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_FAILED);
++	if (spdk_unlikely(task->zc_error != 0 || task->zc_done != task->len)) {
++		/* Short, with no error: what was moved. */
++		res = task->zc_error != 0 ? task->zc_error : (int32_t)task->zc_done;
++		spdk_bdev_io_complete(bdev_io, bdev_uring_io_error(uring_from_bdev(bdev_io->bdev),
++				      task->ch->group_ch, res));
+ 		return;
+ 	}
+ 	spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_SUCCESS);
+ }
+ 
+ static void
+-bdev_uring_zc_rw(struct spdk_bdev_io *bdev_io)
++bdev_uring_zc_rw(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
+ {
+ 	struct bdev_uring *uring = uring_from_bdev(bdev_io->bdev);
+ 	struct bdev_uring_task *task = (struct bdev_uring_task *)bdev_io->driver_ctx;
+@@ -838,7 +845,8 @@ bdev_uring_zc_rw(struct spdk_bdev_io *bdev_io)
+ 	task->zc_op.cb = bdev_uring_zc_done;
+ 	task->zc_pending = bdev_io->u.bdev.iovcnt;
+ 	task->zc_done = 0;
+-	task->zc_failed = false;
++	task->zc_error = 0;
++	task->ch = spdk_io_channel_get_ctx(ch);
+ 	task->len = bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen;
+ 	for (i = 0; i < bdev_io->u.bdev.iovcnt; i++) {
+ 		iov = &bdev_io->u.bdev.iovs[i];
+@@ -875,7 +883,7 @@ _bdev_uring_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev
+ 		/* Evariops 0068: a ublk request's pages are read and written where they are. Any
+ 		 * other domain is bounced through a buffer, as before. */
+ 		if (bdev_uring_io_is_zero_copy(bdev_io)) {
+-			bdev_uring_zc_rw(bdev_io);
++			bdev_uring_zc_rw(ch, bdev_io);
+ 			return 0;
+ 		}
+ 		spdk_bdev_io_get_buf(bdev_io, bdev_uring_get_buf_cb,
+diff --git a/test/unit/lib/bdev/Makefile b/test/unit/lib/bdev/Makefile
+index 0c44eaa..04fb47e 100644
+--- a/test/unit/lib/bdev/Makefile
++++ b/test/unit/lib/bdev/Makefile
+@@ -9,6 +9,7 @@ include $(SPDK_ROOT_DIR)/mk/spdk.common.mk
+ DIRS-y = bdev.c part.c scsi_nvme.c gpt vbdev_lvol.c mt raid bdev_zone.c vbdev_zone_block.c nvme
+ 
+ DIRS-$(CONFIG_CRYPTO) += crypto.c
++DIRS-$(CONFIG_URING) += bdev_uring.c
+ 
+ .PHONY: all clean $(DIRS-y)
+ 
+diff --git a/test/unit/lib/bdev/bdev_uring.c/Makefile b/test/unit/lib/bdev/bdev_uring.c/Makefile
+new file mode 100644
+index 0000000..0d0173e
+--- /dev/null
++++ b/test/unit/lib/bdev/bdev_uring.c/Makefile
+@@ -0,0 +1,13 @@
++#  SPDX-License-Identifier: BSD-3-Clause
++#  Copyright (C) 2026 Evariops.
++#  All rights reserved.
++#
++
++SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../../..)
++
++TEST_FILE = bdev_uring_ut.c
++
++# liburing's own functions are not linked: the suite stands for the ring.
++SPDK_LIB_LIST = json dma
++
++include $(SPDK_ROOT_DIR)/mk/spdk.unittest.mk
+diff --git a/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c b/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
+new file mode 100644
+index 0000000..4e9db5a
+--- /dev/null
++++ b/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
+@@ -0,0 +1,371 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Evariops.
++ *   All rights reserved.
++ */
++
++#include "spdk_internal/cunit.h"
++#include "spdk/stdinc.h"
++#include "common/lib/ut_multithread.c"
++
++#include "spdk/fd.h"
++#include "spdk/file.h"
++
++/* The file is a stand-in: its size, its blocks and its queue are the test's to say. */
++#define spdk_fd_get_size ut_fd_get_size
++#define spdk_fd_get_blocklen ut_fd_get_blocklen
++#define spdk_read_sysfs_attribute ut_read_sysfs_attribute
++uint64_t ut_fd_get_size(int fd);
++uint32_t ut_fd_get_blocklen(int fd);
++int ut_read_sysfs_attribute(char **attribute_p, const char *path_format, ...);
++
++#include "bdev/uring/bdev_uring.c"
++
++#define UT_BLOCK	4096
++#define UT_RING		8
++
++DEFINE_STUB_V(spdk_bdev_module_list_add, (struct spdk_bdev_module *bdev_module));
++DEFINE_STUB(spdk_bdev_open_ext, int, (const char *bdev_name, bool write,
++				      spdk_bdev_event_cb_t event_cb, void *event_ctx, struct spdk_bdev_desc **desc), -ENODEV);
++DEFINE_STUB(spdk_bdev_desc_get_bdev, struct spdk_bdev *, (struct spdk_bdev_desc *desc), NULL);
++DEFINE_STUB_V(spdk_bdev_close, (struct spdk_bdev_desc *desc));
++DEFINE_STUB(spdk_bdev_notify_blockcnt_change, int, (struct spdk_bdev *bdev, uint64_t size), 0);
++
++/* A ring, laid out as liburing's inline functions read it, that nothing serves but the test. */
++struct ut_ring {
++	struct io_uring		*r;
++	unsigned		sq_head, sq_tail, cq_head, cq_tail, sq_flags;
++	struct io_uring_sqe	sqes[2 * UT_RING];
++	struct io_uring_cqe	cqes[SPDK_URING_QUEUE_DEPTH];
++};
++
++static struct {
++	uint64_t		size;
++	struct spdk_bdev	*bdev;
++	struct spdk_io_channel	*ch;
++	int			unregistered;
++	/* The bdev's own ring, and that of a ublk queue. */
++	struct ut_ring		own;
++	struct ut_ring		ublk;
++	struct io_uring		ublk_uring;
++} g_ut;
++
++/* The bdev I/O, and the driver's context that follows it. */
++struct ut_io {
++	struct spdk_bdev_io		bdev_io;
++	struct bdev_uring_task		task;
++	struct iovec			iovs[4];
++	struct spdk_ublk_zc_ctx		zc;
++	int				completions;
++	enum spdk_bdev_io_status	status;
++};
++
++uint64_t
++ut_fd_get_size(int fd)
++{
++	return g_ut.size;
++}
++
++uint32_t
++ut_fd_get_blocklen(int fd)
++{
++	return UT_BLOCK;
++}
++
++int
++ut_read_sysfs_attribute(char **attribute_p, const char *path_format, ...)
++{
++	*attribute_p = strdup("none");
++	return 0;
++}
++
++int
++spdk_bdev_register(struct spdk_bdev *bdev)
++{
++	g_ut.bdev = bdev;
++	return 0;
++}
++
++int
++spdk_bdev_unregister_by_name(const char *bdev_name, struct spdk_bdev_module *module,
++			     spdk_bdev_unregister_cb cb_fn, void *cb_arg)
++{
++	SPDK_CU_ASSERT_FATAL(g_ut.bdev != NULL && strcmp(bdev_name, g_ut.bdev->name) == 0);
++	g_ut.unregistered++;
++	cb_fn(cb_arg, 0);
++	return 0;
++}
++
++void
++spdk_bdev_io_complete(struct spdk_bdev_io *bdev_io, enum spdk_bdev_io_status status)
++{
++	struct ut_io *io = SPDK_CONTAINEROF(bdev_io, struct ut_io, bdev_io);
++
++	io->completions++;
++	io->status = status;
++}
++
++void
++spdk_bdev_io_get_buf(struct spdk_bdev_io *bdev_io, spdk_bdev_io_get_buf_cb cb, uint64_t len)
++{
++	cb(g_ut.ch, bdev_io, true);
++}
++
++/* ---- The ring ---- */
++
++static void
++ut_ring_init(struct ut_ring *ring, struct io_uring *r)
++{
++	memset(ring, 0, sizeof(*ring));
++	memset(r, 0, sizeof(*r));
++	ring->r = r;
++	r->sq.ring_entries = UT_RING;
++	r->sq.ring_mask = UT_RING - 1;
++	r->cq.ring_entries = SPDK_COUNTOF(ring->cqes);
++	r->cq.ring_mask = SPDK_COUNTOF(ring->cqes) - 1;
++	r->sq.khead = &ring->sq_head;
++	r->sq.ktail = &ring->sq_tail;
++	r->sq.kflags = &ring->sq_flags;
++	r->sq.sqes = ring->sqes;
++	r->cq.khead = &ring->cq_head;
++	r->cq.ktail = &ring->cq_tail;
++	r->cq.cqes = ring->cqes;
++}
++
++int
++io_uring_queue_init(unsigned entries, struct io_uring *r, unsigned flags)
++{
++	ut_ring_init(&g_ut.own, r);
++	return 0;
++}
++
++void
++io_uring_queue_exit(struct io_uring *r)
++{
++}
++
++int
++io_uring_submit(struct io_uring *r)
++{
++	int n = r->sq.sqe_tail - g_ut.own.sq_head;
++
++	SPDK_CU_ASSERT_FATAL(r == g_ut.own.r);
++	g_ut.own.sq_head = r->sq.sqe_tail;
++	return n;
++}
++
++int
++__io_uring_get_cqe(struct io_uring *r, struct io_uring_cqe **cqe_ptr, unsigned submit, unsigned wait_nr,
++		   sigset_t *sigmask)
++{
++	SPDK_CU_ASSERT_FATAL(wait_nr == 0);
++	*cqe_ptr = NULL;
++	return -EAGAIN;
++}
++
++/* ---- Setup ---- */
++
++static void
++ut_start(void)
++{
++	struct bdev_uring_opts opts = { .name = "disk", .filename = "/dev/null" };
++
++	memset(&g_ut, 0, sizeof(g_ut));
++	g_ut.size = 1024 * UT_BLOCK;
++	allocate_threads(1);
++	set_thread(0);
++	ut_ring_init(&g_ut.ublk, &g_ut.ublk_uring);
++	g_ut.ublk_uring.flags = IORING_SETUP_SQE128;
++	SPDK_CU_ASSERT_FATAL(bdev_uring_init() == 0);
++	SPDK_CU_ASSERT_FATAL(create_uring_bdev(&opts) != NULL);
++	SPDK_CU_ASSERT_FATAL(g_ut.bdev != NULL);
++	g_ut.ch = g_ut.bdev->fn_table->get_io_channel(g_ut.bdev->ctxt);
++	SPDK_CU_ASSERT_FATAL(g_ut.ch != NULL);
++}
++
++static void
++ut_stop(void)
++{
++	spdk_put_io_channel(g_ut.ch);
++	poll_threads();
++	CU_ASSERT(g_ut.bdev->fn_table->destruct(g_ut.bdev->ctxt) == 0);
++	bdev_uring_fini();
++	poll_threads();
++	free_threads();
++}
++
++/* Submits a read or write of a block per iovec; domain: on a ublk request's pages. */
++static struct ut_io *
++ut_submit(enum spdk_bdev_io_type type, int iovcnt, struct spdk_memory_domain *domain)
++{
++	static char data[UT_BLOCK];
++	struct ut_io *io = calloc(1, sizeof(*io));
++	int i;
++
++	SPDK_CU_ASSERT_FATAL(io != NULL);
++	SPDK_CU_ASSERT_FATAL(offsetof(struct ut_io, task) ==
++			     offsetof(struct ut_io, bdev_io) + offsetof(struct spdk_bdev_io, driver_ctx));
++	io->bdev_io.bdev = g_ut.bdev;
++	io->bdev_io.type = type;
++	io->bdev_io.u.bdev.iovs = io->iovs;
++	io->bdev_io.u.bdev.iovcnt = iovcnt;
++	io->bdev_io.u.bdev.num_blocks = iovcnt;
++	io->bdev_io.u.bdev.offset_blocks = 16;
++	for (i = 0; i < iovcnt; i++) {
++		io->iovs[i].iov_len = UT_BLOCK;
++		io->iovs[i].iov_base = domain == NULL ? data :
++				       (void *)(uintptr_t)(SPDK_UBLK_ZC_ADDR_BASE + i * UT_BLOCK);
++	}
++	if (domain != NULL) {
++		io->zc.ring = &g_ut.ublk_uring;
++		io->bdev_io.u.bdev.memory_domain = domain;
++		io->bdev_io.u.bdev.memory_domain_ctx = &io->zc;
++	}
++	g_ut.bdev->fn_table->submit_request(g_ut.ch, &io->bdev_io);
++	return io;
++}
++
++/* Ends the oldest operation of the bdev's own ring. */
++static void
++ut_own_done(struct ut_io *io, int res)
++{
++	struct ut_ring *ring = &g_ut.own;
++	struct io_uring_cqe *cqe = &ring->cqes[ring->cq_tail & ring->r->cq.ring_mask];
++
++	poll_threads();
++	cqe->user_data = (uint64_t)(uintptr_t)&io->task;
++	cqe->res = res;
++	ring->cq_tail++;
++	poll_threads();
++}
++
++/* Ends the oldest operation of the ublk queue's ring, as ublk does. */
++static void
++ut_ublk_done(int res)
++{
++	struct ut_ring *ring = &g_ut.ublk;
++	struct io_uring_sqe *sqe;
++	struct spdk_ublk_zc_op *op;
++
++	SPDK_CU_ASSERT_FATAL(ring->sq_head != ring->r->sq.sqe_tail);
++	sqe = &ring->sqes[(ring->sq_head++ & ring->r->sq.ring_mask) << 1];
++	SPDK_CU_ASSERT_FATAL(sqe->user_data & SPDK_UBLK_ZC_OP_FLAG);
++	op = (struct spdk_ublk_zc_op *)(uintptr_t)(sqe->user_data & ~SPDK_UBLK_ZC_OP_FLAG);
++	op->cb(op, res);
++	poll_threads();
++}
++
++static void
++ut_check(struct ut_io *io, enum spdk_bdev_io_status status)
++{
++	CU_ASSERT(io->completions == 1);
++	CU_ASSERT(io->status == status);
++	free(io);
++}
++
++/* ---- Tests ---- */
++
++/* An I/O the bdev copies: what the kernel answers, and what the bdev layer is told. */
++static void
++test_copied_io(void)
++{
++	struct ut_io *io;
++
++	ut_start();
++	io = ut_submit(SPDK_BDEV_IO_TYPE_WRITE, 2, NULL);
++	ut_own_done(io, 2 * UT_BLOCK);
++	ut_check(io, SPDK_BDEV_IO_STATUS_SUCCESS);
++
++	/* The kernel is short of something: the bdev layer tries again. */
++	io = ut_submit(SPDK_BDEV_IO_TYPE_READ, 1, NULL);
++	ut_own_done(io, -EAGAIN);
++	ut_check(io, SPDK_BDEV_IO_STATUS_NOMEM);
++
++	io = ut_submit(SPDK_BDEV_IO_TYPE_READ, 1, NULL);
++	ut_own_done(io, -EIO);
++	ut_check(io, SPDK_BDEV_IO_STATUS_FAILED);
++	CU_ASSERT(g_ut.unregistered == 0);
++
++	/* The drive is gone: its file has no size any more. */
++	g_ut.size = 0;
++	io = ut_submit(SPDK_BDEV_IO_TYPE_READ, 1, NULL);
++	ut_own_done(io, -EIO);
++	ut_check(io, SPDK_BDEV_IO_STATUS_FAILED);
++	CU_ASSERT(g_ut.unregistered == 1);
++	ut_stop();
++}
++
++/* The same answers mean the same when the I/O moves a ublk request's pages with no copy. */
++static void
++test_zero_copy_io(void)
++{
++	struct spdk_memory_domain *domain;
++	struct ut_io *io;
++
++	ut_start();
++	SPDK_CU_ASSERT_FATAL(spdk_memory_domain_create(&domain, SPDK_UBLK_ZC_DMA_DEVICE_TYPE, NULL,
++			     SPDK_UBLK_ZC_DMA_DEVICE_ID) == 0);
++
++	io = ut_submit(SPDK_BDEV_IO_TYPE_WRITE, 3, domain);
++	ut_ublk_done(UT_BLOCK);
++	ut_ublk_done(UT_BLOCK);
++	CU_ASSERT(io->completions == 0);
++	ut_ublk_done(UT_BLOCK);
++	ut_check(io, SPDK_BDEV_IO_STATUS_SUCCESS);
++
++	/* One of its operations is to be tried again: the I/O is, once they all ended. */
++	io = ut_submit(SPDK_BDEV_IO_TYPE_WRITE, 3, domain);
++	ut_ublk_done(UT_BLOCK);
++	ut_ublk_done(-EAGAIN);
++	CU_ASSERT(io->completions == 0);
++	ut_ublk_done(UT_BLOCK);
++	ut_check(io, SPDK_BDEV_IO_STATUS_NOMEM);
++
++	/* An error is not hidden by an operation to try again, in any order. */
++	io = ut_submit(SPDK_BDEV_IO_TYPE_WRITE, 2, domain);
++	ut_ublk_done(-EAGAIN);
++	ut_ublk_done(-EIO);
++	ut_check(io, SPDK_BDEV_IO_STATUS_FAILED);
++	io = ut_submit(SPDK_BDEV_IO_TYPE_WRITE, 2, domain);
++	ut_ublk_done(-EIO);
++	ut_ublk_done(-EAGAIN);
++	ut_check(io, SPDK_BDEV_IO_STATUS_FAILED);
++
++	/* A short read gives no byte it did not read. */
++	io = ut_submit(SPDK_BDEV_IO_TYPE_READ, 2, domain);
++	ut_ublk_done(UT_BLOCK);
++	ut_ublk_done(512);
++	ut_check(io, SPDK_BDEV_IO_STATUS_FAILED);
++	CU_ASSERT(g_ut.unregistered == 0);
++
++	/* The drive is gone: the bdev goes, though no other I/O says so. */
++	g_ut.size = 0;
++	io = ut_submit(SPDK_BDEV_IO_TYPE_READ, 1, domain);
++	ut_ublk_done(-EIO);
++	ut_check(io, SPDK_BDEV_IO_STATUS_FAILED);
++	CU_ASSERT(g_ut.unregistered == 1);
++
++	/* The ring is full. */
++	while (io_uring_get_sqe(&g_ut.ublk_uring) != NULL) {}
++	io = ut_submit(SPDK_BDEV_IO_TYPE_READ, 1, domain);
++	ut_check(io, SPDK_BDEV_IO_STATUS_NOMEM);
++
++	spdk_memory_domain_destroy(domain);
++	ut_stop();
++}
++
++int
++main(int argc, char **argv)
++{
++	CU_pSuite suite = NULL;
++	unsigned int num_failures;
++
++	CU_initialize_registry();
++	suite = CU_add_suite("bdev_uring", NULL, NULL);
++	CU_ADD_TEST(suite, test_copied_io);
++	CU_ADD_TEST(suite, test_zero_copy_io);
++
++	num_failures = spdk_ut_run_tests(argc, argv, NULL);
++	CU_cleanup_registry();
++
++	return num_failures;
++}
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index e4594f8..68be104 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -198,8 +198,31 @@ DEFINE_STUB(spdk_json_write_named_string_fmt, int, (struct spdk_json_write_ctx *
+ DEFINE_STUB(spdk_strerror, const char *, (int errnum), NULL);
+ DEFINE_STUB(spdk_bdev_queue_io_wait, int, (struct spdk_bdev *bdev, struct spdk_io_channel *ch,
+ 		struct spdk_bdev_io_wait_entry *entry), 0);
+-DEFINE_STUB(spdk_bdev_get_memory_domains, int, (struct spdk_bdev *bdev,
+-		struct spdk_memory_domain **domains,	int array_size), 0);
++/* Evariops 0088: the domains each member declares: none, unless a test names it. */
++static struct {
++	struct spdk_bdev		*bdev;
++	struct spdk_memory_domain	*domains[2];
++	int				count;
++} g_ut_domains[2];
++
++int
++spdk_bdev_get_memory_domains(struct spdk_bdev *bdev, struct spdk_memory_domain **domains,
++			     int array_size)
++{
++	size_t i;
++
++	for (i = 0; i < SPDK_COUNTOF(g_ut_domains); i++) {
++		if (bdev != NULL && g_ut_domains[i].bdev == bdev) {
++			if (domains != NULL && array_size >= g_ut_domains[i].count) {
++				memcpy(domains, g_ut_domains[i].domains,
++				       g_ut_domains[i].count * sizeof(domains[0]));
++			}
++			return g_ut_domains[i].count;
++		}
++	}
++	return 0;
++}
++
+ DEFINE_STUB(spdk_bdev_get_memory_domain_types, int, (struct spdk_bdev *bdev,
+ 		enum spdk_dma_device_type *types, uint32_t array_size), 0);
+ DEFINE_STUB(spdk_memory_domain_get_dma_device_type, enum spdk_dma_device_type,
+@@ -1294,6 +1317,72 @@ test_raid_write_cache_from_members(void)
+ 	reset_globals();
+ }
+ 
++/* Evariops 0088: an I/O reaches the members with its domain as it is: the raid declares the domains
++ * that all of them serve, and none while a slot is empty, whose member to come is not known. */
++static void
++test_raid_memory_domains_of_every_member(void)
++{
++	struct spdk_memory_domain *ublk = (void *)0x1000, *rdma = (void *)0x2000, *nvme = (void *)0x3000;
++	struct spdk_memory_domain *domains[4];
++	enum spdk_dma_device_type types[4];
++	struct rpc_bdev_raid_create_ctx req;
++	struct rpc_bdev_raid_delete_ctx delete_req;
++	struct raid_bdev *pbdev;
++	const struct spdk_bdev_fn_table *fn;
++	bool supported = g_ut_raid_module.memory_domains_supported;
++	uint8_t base_bdevs = g_max_base_drives;
++
++	g_ut_raid_module.memory_domains_supported = true;
++	g_max_base_drives = 2;
++	set_globals();
++	CU_ASSERT(raid_bdev_init() == 0);
++	create_raid_bdev_create_req(&req, "raid1", 0, true, 0, false);
++	rpc_bdev_raid_create(NULL, NULL);
++	CU_ASSERT(g_rpc_err == 0);
++	pbdev = raid_bdev_find_by_name("raid1");
++	SPDK_CU_ASSERT_FATAL(pbdev != NULL);
++	SPDK_CU_ASSERT_FATAL(pbdev->num_base_bdevs == 2);
++	fn = pbdev->bdev.fn_table;
++
++	/* A local disk that takes a ublk request's pages, and a remote one that does not. */
++	g_ut_domains[0].bdev = spdk_bdev_desc_get_bdev(pbdev->base_bdev_info[0].desc);
++	g_ut_domains[0].domains[0] = ublk;
++	g_ut_domains[0].count = 1;
++	g_ut_domains[1].bdev = spdk_bdev_desc_get_bdev(pbdev->base_bdev_info[1].desc);
++	g_ut_domains[1].domains[0] = nvme;
++	g_ut_domains[1].count = 1;
++	CU_ASSERT(fn->get_memory_domains(pbdev, NULL, 0) == 0);
++	CU_ASSERT(fn->get_memory_domains(pbdev, domains, 4) == 0);
++	CU_ASSERT(fn->get_memory_domain_types(pbdev, types, 4) == 0);
++	g_ut_domains[1].count = 0;
++	CU_ASSERT(fn->get_memory_domains(pbdev, domains, 4) == 0);
++
++	/* What they have in common, once. */
++	g_ut_domains[0].domains[1] = rdma;
++	g_ut_domains[0].count = 2;
++	g_ut_domains[1].domains[1] = rdma;
++	g_ut_domains[1].count = 2;
++	CU_ASSERT(fn->get_memory_domains(pbdev, NULL, 0) == 1);
++	CU_ASSERT(fn->get_memory_domains(pbdev, domains, 4) == 1);
++	CU_ASSERT(domains[0] == rdma);
++	CU_ASSERT(fn->get_memory_domain_types(pbdev, types, 4) == 1);
++
++	pbdev->base_bdev_info[1].is_configured = false;
++	CU_ASSERT(fn->get_memory_domains(pbdev, domains, 4) == 0);
++	pbdev->base_bdev_info[1].is_configured = true;
++
++	memset(g_ut_domains, 0, sizeof(g_ut_domains));
++	free_test_req(&req);
++	create_raid_bdev_delete_req(&delete_req, "raid1", 0);
++	rpc_bdev_raid_delete(NULL, NULL);
++	CU_ASSERT(g_rpc_err == 0);
++	raid_bdev_exit();
++	base_bdevs_cleanup();
++	reset_globals();
++	g_ut_raid_module.memory_domains_supported = supported;
++	g_max_base_drives = base_bdevs;
++}
++
+ static void
+ test_delete_raid(void)
+ {
+@@ -3723,6 +3812,7 @@ main(int argc, char **argv)
+ 	suite = CU_add_suite("raid", set_test_opts, NULL);
+ 	CU_ADD_TEST(suite, test_create_raid);
+ 	CU_ADD_TEST(suite, test_raid_write_cache_from_members);
++	CU_ADD_TEST(suite, test_raid_memory_domains_of_every_member);
+ 	CU_ADD_TEST(suite, test_create_raid_superblock);
+ 	CU_ADD_TEST(suite, test_delete_raid);
+ 	CU_ADD_TEST(suite, test_create_raid_without_incarnation);
+diff --git a/test/unit/unittest.sh b/test/unit/unittest.sh
+index b73a82e..94f63c9 100755
+--- a/test/unit/unittest.sh
++++ b/test/unit/unittest.sh
+@@ -190,6 +190,9 @@ fi
+ run_test "unittest_pci_event" $valgrind $testdir/lib/env_dpdk/pci_event.c/pci_event_ut
+ run_test "unittest_include" $valgrind $testdir/include/spdk/histogram_data.h/histogram_ut
+ run_test "unittest_bdev" unittest_bdev
++if [[ $CONFIG_URING == y ]]; then
++	run_test "unittest_bdev_uring" $valgrind $testdir/lib/bdev/bdev_uring.c/bdev_uring_ut
++fi
+ if [[ $CONFIG_CRYPTO == y ]]; then
+ 	run_test "unittest_bdev_crypto" $valgrind $testdir/lib/bdev/crypto.c/crypto_ut
+ 	run_test "unittest_bdev_crypto" $valgrind $testdir/lib/accel/dpdk_cryptodev.c/accel_dpdk_cryptodev_ut

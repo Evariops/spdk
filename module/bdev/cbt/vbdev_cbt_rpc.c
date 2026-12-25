@@ -756,9 +756,6 @@ free_rpc_cbt_partial_rebuild(struct rpc_cbt_partial_rebuild *r)
 	free(r->source_bdev_name);
 }
 
-/* The engine supports override_ranges, but this RPC exposes only the
- * bitmap-driven mode. */
-
 static const struct spdk_json_object_decoder rpc_cbt_partial_rebuild_decoders[] = {
 	{"name",                 offsetof(struct rpc_cbt_partial_rebuild, name),                 spdk_json_decode_string},
 	{"epoch_id",             offsetof(struct rpc_cbt_partial_rebuild, epoch_id),             spdk_json_decode_string},
@@ -825,7 +822,6 @@ rpc_bdev_cbt_partial_rebuild(struct spdk_jsonrpc_request *request,
 				      req.source_bdev_name,
 				      req.max_bandwidth_mb_sec,
 				      req.queue_depth,
-				      NULL, 0,
 				      rpc_rebuild_done_cb, cb_arg);
 	if (rc != 0) {
 		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));

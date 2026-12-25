@@ -5,15 +5,21 @@
 # unit-tests.sh <patches_dir> <map>
 #
 # Run from the root of an SPDK tree that is already built (the image's builder
-# stage). Builds and runs the upstream unit-test suites the patch series owes:
-# unit-tests.map says which suites a patched file names.
+# stage). Builds and runs the upstream unit-test suites the patch series owes
+# (unit-tests.map says which suites a patched file names), and every suite of the
+# out-of-tree modules (module/bdev/<module>/ut).
 #
 # The suites are compiled against the libraries of that build: SPDK is not
 # built a second time. Each suite is built from its own leaf directory, because
 # the parent Makefiles skip some suites with a mere warning (blob.c wants
 # CUnit 2.1-3), and a skip must not read as a pass. A suite whose binary is
-# missing after its build fails the stage, as does a suite that fails.
+# missing after its build fails the stage, as does a suite that fails, or one
+# that has not ended after UNIT_TEST_TIMEOUT seconds (600).
 set -euo pipefail
+
+# UBSAN only prints by default, and a suite that printed would pass. No effect on a
+# build without the sanitizers.
+export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
 
 patches_dir="${1:?usage: unit-tests.sh <patches_dir> <map>}"
 map="${2:?usage: unit-tests.sh <patches_dir> <map>}"
@@ -42,8 +48,17 @@ unmapped=()
 for f in "${touched[@]}"; do
 	case "${f}" in
 		test/unit/*)
-			# A patch's own tests: the leaf directory of the file it touches.
-			owed+=("$(dirname "${f#test/unit/}")")
+			d="$(dirname "${f}")"
+			if compgen -G "${d}/*_ut.c" > /dev/null; then
+				# A patch's own tests: the leaf directory of the file it touches.
+				owed+=("${d}")
+			elif [[ "${f}" != */Makefile && "${f}" != test/unit/unittest.sh ]]; then
+				# What the suites below share. (Upstream's lists of suites, the two
+				# exceptions, hold no test: a suite is found by its sources.)
+				while IFS= read -r t; do
+					owed+=("$(dirname "${t}")")
+				done < <(find "${d}" -name '*_ut.c')
+			fi
 			continue
 			;;
 		lib/*.c | module/*.c | app/*.c) ;;
@@ -64,7 +79,7 @@ for f in "${touched[@]}"; do
 		continue
 	fi
 	for s in ${suites_of[$best]}; do
-		[[ "${s}" == "-" ]] || owed+=("${s}")
+		[[ "${s}" == "-" ]] || owed+=("test/unit/${s}")
 	done
 done
 
@@ -74,11 +89,23 @@ if ((${#unmapped[@]} > 0)); then
 	exit 1
 fi
 
+# ── The modules' own suites: all of them, whatever the series touches ──
+for d in module/bdev/*/ut; do
+	[[ -d "${d}" ]] && owed+=("${d}")
+done
+# A module of this repository without a suite is an omission, not a choice.
+for m in cbt tier; do
+	if [[ ! -d "module/bdev/${m}/ut" ]]; then
+		echo "FATAL: module/bdev/${m} has no ut/ directory in this tree" >&2
+		exit 1
+	fi
+done
+
 suites=()
 while IFS= read -r s; do
 	suites+=("${s}")
 done < <(printf '%s\n' "${owed[@]}" | sort -u)
-echo "Unit-test suites owed by the series (${#suites[@]}):"
+echo "Unit-test suites to run (${#suites[@]}):"
 printf '  %s\n' "${suites[@]}"
 
 # ── Build ──
@@ -89,11 +116,11 @@ make -C lib/ut -j"$(nproc)"
 logs="$(mktemp -d)"
 failed=()
 for s in "${suites[@]}"; do
-	if [[ ! -d "test/unit/${s}" ]]; then
-		echo "FATAL: unit-tests.map names test/unit/${s}, which does not exist" >&2
+	if [[ ! -d "${s}" ]]; then
+		echo "FATAL: unit-tests.map names ${s}, which does not exist" >&2
 		exit 1
 	fi
-	if ! make -C "test/unit/${s}" -j"$(nproc)" > "${logs}/${s//\//_}.build.log" 2>&1; then
+	if ! make -C "${s}" -j"$(nproc)" > "${logs}/${s//\//_}.build.log" 2>&1; then
 		echo "FAIL ${s}: does not build"
 		{ grep -E 'error|undefined reference' "${logs}/${s//\//_}.build.log" | head -n 40 | sed 's/^/     /'; } || true
 		failed+=("${s}")
@@ -102,9 +129,9 @@ done
 
 # ── Run ──
 for s in "${suites[@]}"; do
-	src="$(find "test/unit/${s}" -maxdepth 1 -name '*_ut.c' | head -n 1)"
+	src="$(find "${s}" -maxdepth 1 -name '*_ut.c' | head -n 1)"
 	if [[ -z "${src}" ]]; then
-		echo "FATAL: test/unit/${s} holds no *_ut.c" >&2
+		echo "FATAL: ${s} holds no *_ut.c" >&2
 		exit 1
 	fi
 	bin="${src%.c}"
@@ -119,7 +146,7 @@ for s in "${suites[@]}"; do
 		continue
 	fi
 	start=${SECONDS}
-	if "${bin}" > "${log}" 2>&1; then
+	if timeout "${UNIT_TEST_TIMEOUT:-600}" "${bin}" > "${log}" 2>&1; then
 		echo "PASS ${s} ($((SECONDS - start)) s)"
 		grep -E '^\s+(suites|tests|asserts)\s' "${log}" | sed 's/^/     /' || true
 	else

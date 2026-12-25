@@ -1,0 +1,2055 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 21c13f3..96b5ccb 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -314,6 +314,7 @@ raid_bdev_create_cb(void *io_device, void *ctx_buf)
+ {
+ 	struct raid_bdev            *raid_bdev = io_device;
+ 	struct raid_bdev_io_channel *raid_ch = ctx_buf;
++	struct raid_bdev_process *process;
+ 	uint8_t i;
+ 	int ret = -ENOMEM;
+ 
+@@ -355,8 +356,9 @@ raid_bdev_create_cb(void *io_device, void *ctx_buf)
+ 		}
+ 	}
+ 
+-	if (raid_bdev->process != NULL) {
+-		ret = raid_bdev_ch_process_setup(raid_ch, raid_bdev->process);
++	process = __atomic_load_n(&raid_bdev->channel_process, __ATOMIC_ACQUIRE);
++	if (process != NULL) {
++		ret = raid_bdev_ch_process_setup(raid_ch, process);
+ 		if (ret != 0) {
+ 			SPDK_ERRLOG("Failed to setup process io channel\n");
+ 			goto err;
+@@ -1035,6 +1037,34 @@ raid_bdev_submit_rw_request(struct raid_bdev_io *raid_io)
+ 	raid_io->raid_bdev->module->submit_rw_request(raid_io);
+ }
+ 
++void
++raid_bdev_internal_write_submit(struct raid_bdev_internal_write *write,
++				struct raid_bdev_io_channel *raid_ch, void *buf,
++				uint64_t offset_blocks, uint64_t num_blocks,
++				raid_bdev_io_completion_cb cb_fn)
++{
++	struct spdk_io_channel *ch = spdk_io_channel_from_ctx(raid_ch);
++	struct raid_bdev *raid_bdev = spdk_io_channel_get_io_device(ch);
++	struct spdk_bdev_io *bdev_io = &write->bdev_io;
++
++	write->iov.iov_base = buf;
++	write->iov.iov_len = num_blocks * raid_bdev->bdev.blocklen;
++
++	/* what an I/O split at the offset of a process is put together from */
++	memset(bdev_io, 0, sizeof(*bdev_io));
++	bdev_io->bdev = &raid_bdev->bdev;
++	bdev_io->type = SPDK_BDEV_IO_TYPE_WRITE;
++	bdev_io->u.bdev.offset_blocks = offset_blocks;
++	bdev_io->u.bdev.num_blocks = num_blocks;
++	bdev_io->u.bdev.iovs = &write->iov;
++	bdev_io->u.bdev.iovcnt = 1;
++
++	raid_bdev_io_init(&write->raid_io, raid_ch, bdev_io->type, offset_blocks, num_blocks,
++			  &write->iov, 1, NULL, NULL, NULL);
++	write->raid_io.completion_cb = cb_fn;
++	raid_bdev_submit_rw_request(&write->raid_io);
++}
++
+ static void
+ raid_bdev_submit_null_payload_request(struct raid_bdev_io *raid_io)
+ {
+@@ -3654,6 +3684,7 @@ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ 	}
+ 
+ 	raid_bdev->process = NULL;
++	__atomic_store_n(&raid_bdev->channel_process, NULL, __ATOMIC_RELEASE);
+ 	process->target->is_process_target = false;
+ 	if (process->seeded && process->status == 0) {
+ 		/* Promote read-eligibility under the whole-raid quiesce, so no read is
+@@ -4791,6 +4822,7 @@ raid_bdev_channels_start_process_done(struct spdk_io_channel_iter *i, int status
+ 
+ 	return;
+ err:
++	__atomic_store_n(&raid_bdev->channel_process, NULL, __ATOMIC_RELEASE);
+ 	spdk_for_each_channel(process->raid_bdev, raid_bdev_channel_abort_start_process, process,
+ 			      raid_bdev_channels_abort_start_process_done);
+ }
+@@ -4801,9 +4833,12 @@ raid_bdev_channel_start_process(struct spdk_io_channel_iter *i)
+ 	struct raid_bdev_process *process = spdk_io_channel_iter_get_ctx(i);
+ 	struct spdk_io_channel *ch = spdk_io_channel_iter_get_channel(i);
+ 	struct raid_bdev_io_channel *raid_ch = spdk_io_channel_get_ctx(ch);
+-	int rc;
++	int rc = 0;
+ 
+-	rc = raid_bdev_ch_process_setup(raid_ch, process);
++	/* Evariops 0100: a channel created since the start has it from there. */
++	if (raid_ch->process.ch_processed == NULL) {
++		rc = raid_bdev_ch_process_setup(raid_ch, process);
++	}
+ 
+ 	spdk_for_each_channel_continue(i, rc);
+ }
+@@ -4819,6 +4854,9 @@ raid_bdev_process_start(struct raid_bdev_process *process)
+ 	/* Evariops 0099: claimed here, not once every channel took part: another start, an add
+ 	 * or the admission of a rebuild elsewhere may come before that. */
+ 	raid_bdev->process_starting = true;
++	/* Evariops 0100: a channel created on a thread that was already asked for its own would
++	 * know nothing of the process, and crash on the first write below its offset. */
++	__atomic_store_n(&raid_bdev->channel_process, process, __ATOMIC_RELEASE);
+ 
+ 	spdk_for_each_channel(raid_bdev, raid_bdev_channel_start_process, process,
+ 			      raid_bdev_channels_start_process_done);
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index a25f30c..24d8382 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -236,6 +236,14 @@ struct raid_bdev_process_request {
+ 	TAILQ_ENTRY(raid_bdev_process_request) link;
+ };
+ 
++/* Evariops 0100: a write that the module makes to a raid itself. */
++struct raid_bdev_internal_write {
++	/* bdev_io is raid_io's driver_ctx - don't reorder them! */
++	struct spdk_bdev_io bdev_io;
++	struct raid_bdev_io raid_io;
++	struct iovec iov;
++};
++
+ /*
+  * raid_bdev is the single entity structure which contains SPDK block device
+  * and the information related to any raid bdev either configured or
+@@ -358,6 +366,10 @@ struct raid_bdev {
+ 	 * process points at it once it is there. */
+ 	bool				process_starting;
+ 
++	/* Evariops 0100: the process that a new channel takes part in, from before the start is
++	 * told to the channels there are. Atomic: a channel is created on any thread. */
++	struct raid_bdev_process	*channel_process;
++
+ 	/* Evariops 0023: how much this raid has served in degraded mode. Written
+ 	 * on the raid5f I/O paths with relaxed atomics, read by get_bdevs. The
+ 	 * slots are level-agnostic so other levels can feed them. 0 = never. */
+@@ -382,6 +394,10 @@ struct raid_bdev {
+ 	uint32_t			verify_clean_version;
+ 	uint32_t			verify_clean_legs;
+ 
++	/* Evariops 0100: the rebuild_ranges and the correction of a read under way. Atomic:
++	 * a read starts its correction on any thread. */
++	uint32_t			num_repairs;
++
+ 	/* Callback and context for raid_bdev configuration */
+ 	raid_bdev_action_cb		configure_cb;
+ 	void				*configure_cb_ctx;
+@@ -637,6 +653,23 @@ raid_bdev_base_bdev_slot(struct raid_base_bdev_info *base_info)
+ 	return base_info - base_info->raid_bdev->base_bdev_info;
+ }
+ 
++/* Evariops 0100: writes to the raid from under its bdev, which only the bdev that claimed it may
++ * open for writing. The caller holds the LBA range locked, which keeps the host's writes and a
++ * change of members away, and gives what one request to the raid module may be: a full stripe
++ * where parity needs one. cb_fn gets every status, NOMEM included. */
++void raid_bdev_internal_write_submit(struct raid_bdev_internal_write *write,
++				     struct raid_bdev_io_channel *raid_ch, void *buf,
++				     uint64_t offset_blocks, uint64_t num_blocks,
++				     raid_bdev_io_completion_cb cb_fn);
++
++/* Evariops 0100: rewrites a range that a member failed to read and source gave, as
++ * bdev_raid_rebuild_ranges does: read again and written back under its lock. It is read from
++ * source and no other: a member that failed it may answer the next time, with something else.
++ * One at a time, none while something else locks ranges of the raid: the next read of the range
++ * asks again. Called from the read, on its thread, before it completes. */
++void raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_blocks,
++			     uint64_t num_blocks);
++
+ static inline void
+ raid_bdev_io_set_default_status(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status status)
+ {
+diff --git a/module/bdev/raid/bdev_raid_repair.c b/module/bdev/raid/bdev_raid_repair.c
+index f0664e7..096ee6b 100644
+--- a/module/bdev/raid/bdev_raid_repair.c
++++ b/module/bdev/raid/bdev_raid_repair.c
+@@ -3,15 +3,22 @@
+  *   All rights reserved.
+  *
+  *   bdev_raid_rebuild_ranges — repair lost ranges of a degraded member by
+- *   READ-RECONSTRUCT-WRITEBACK through the raid bdev: the read reconstructs from
++ *   READ-RECONSTRUCT-WRITEBACK through the raid: the read reconstructs from
+  *   survivors+parity (raid5f) or a healthy mirror (raid1), the write-back recomputes
+  *   parity / rewrites all mirrors. Data never leaves SPDK.
+  *
++ *   Evariops 0100: the raid is in service, so its bdev is claimed for writing by the one
++ *   stacked on it, or by an NVMe-oF namespace. The repair reads and locks through a
++ *   read-only descriptor, and writes back from inside the module.
++ *
+  *   Each read/write-back pair holds a channel-owned LBA range lock on exactly the
+  *   chunk being repaired. Overlapping host writes are HELD at submission and replayed
+  *   after the unlock, so they land after our write-back and host data wins; our own
+- *   repair I/O is exempt (same channel and same cb_arg as the lock). Host reads are
++ *   write-back does not pass through the bdev layer that holds them. Host reads are
+  *   never held. Ranges must be stripe-aligned on parity raids. Sequential (QD=1).
++ *
++ *   Evariops 0100: a raid1 corrects a member that failed a host read the same way
++ *   (raid_bdev_correct_range), with nobody waiting for it.
+  */
+ 
+ #include "bdev_raid.h"
+@@ -23,7 +30,7 @@
+ #include "spdk/env.h"
+ 
+ #define RAID_REPAIR_MAX_RANGES 4096u
+-/* Chunk for non-parity raids (raid1/concat, strip_size == 0): 2048 blocks
++/* Chunk for non-parity raids (raid1, strip_size == 0): 2048 blocks
+  * (1 MiB @ 512B). Parity raids always use the full stripe. */
+ #define RAID_REPAIR_NOSTRIPE_CHUNK_BLOCKS 2048u
+ 
+@@ -34,8 +41,14 @@ struct raid_repair_range {
+ 
+ struct raid_repair_ctx {
+ 	struct spdk_jsonrpc_request	*request;
++	/* the member that a correction reads: it has no request to answer */
++	struct raid_base_bdev_info	*source;
+ 	struct spdk_bdev_desc		*desc;
+ 	struct spdk_io_channel		*ch;
++	struct raid_bdev		*raid_bdev;
++	struct raid_bdev_io_channel	*raid_ch;	/* the write-back's */
++	struct raid_bdev_internal_write	write;
++	uint8_t				num_members;	/* in the raid when the repair started */
+ 	struct raid_repair_range	*ranges;
+ 	uint32_t			num_ranges;
+ 	uint32_t			cur;		/* current range index */
+@@ -57,6 +70,11 @@ raid_repair_complete(struct raid_repair_ctx *c, int rc)
+ {
+ 	struct spdk_json_write_ctx *w;
+ 
++	/* the raid is there for as long as its descriptor is open */
++	__atomic_sub_fetch(&c->raid_bdev->num_repairs, 1, __ATOMIC_RELEASE);
++	if (c->raid_ch != NULL) {
++		spdk_put_io_channel(spdk_io_channel_from_ctx(c->raid_ch));
++	}
+ 	if (c->ch != NULL) {
+ 		spdk_put_io_channel(c->ch);
+ 	}
+@@ -66,6 +84,9 @@ raid_repair_complete(struct raid_repair_ctx *c, int rc)
+ 	if (c->buf != NULL) {
+ 		spdk_dma_free(c->buf);
+ 	}
++	if (c->source != NULL) {
++		goto out;
++	}
+ 	if (rc == 0) {
+ 		w = spdk_jsonrpc_begin_result(c->request);
+ 		spdk_json_write_object_begin(w);
+@@ -76,6 +97,7 @@ raid_repair_complete(struct raid_repair_ctx *c, int rc)
+ 		spdk_jsonrpc_send_error_response_fmt(c->request, rc, "rebuild_ranges failed: %s",
+ 						     spdk_strerror(rc < 0 ? -rc : rc));
+ 	}
++out:
+ 	free(c->ranges);
+ 	free(c);
+ }
+@@ -122,14 +144,48 @@ raid_repair_chunk_unlocked(struct lba_range *range, void *cb_arg, int status)
+ 	raid_repair_next(c);
+ }
+ 
++/* The members that take the write-back and stay for it. */
++static uint8_t
++raid_repair_num_members(const struct raid_bdev *raid_bdev)
++{
++	const struct raid_base_bdev_info *base_info;
++	uint8_t num = 0;
++
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		if (base_info->is_configured && !base_info->is_failed &&
++		    !base_info->remove_scheduled) {
++			num++;
++		}
++	}
++
++	return num;
++}
++
++static void raid_repair_write_back(void *ctx);
++
+ static void
+-raid_repair_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++raid_repair_write_done(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status status)
+ {
+-	struct raid_repair_ctx *c = cb_arg;
++	struct raid_repair_ctx *c;
+ 
+-	spdk_bdev_free_io(bdev_io);
+-	if (!success) {
+-		raid_repair_finish(c, -EIO);
++	c = SPDK_CONTAINEROF(raid_io, struct raid_repair_ctx, write.raid_io);
++
++	if (status == SPDK_BDEV_IO_STATUS_NOMEM) {
++		/* the host's I/O has all of the module's requests: after some of it */
++		spdk_thread_send_msg(spdk_get_thread(), raid_repair_write_back, c);
++		return;
++	}
++	if (status != SPDK_BDEV_IO_STATUS_SUCCESS || raid_io->enospc) {
++		raid_repair_finish(c, raid_io->enospc ? -ENOSPC : -EIO);
++		return;
++	}
++	/* A mirror's write succeeds without the member that refused it, which leaves for that:
++	 * it may be the one whose range was lost. */
++	if (raid_repair_num_members(c->raid_bdev) < c->num_members) {
++		SPDK_ERRLOG("raid repair: a member of '%s' left during the repair of chunk "
++			    "[%" PRIu64 ", +%" PRIu64 "), which it may still lack\n",
++			    c->raid_bdev->bdev.name, c->io_lba, c->io_blocks);
++		raid_repair_finish(c, -ENODEV);
+ 		return;
+ 	}
+ 	c->cur_off += c->io_blocks;
+@@ -143,11 +199,19 @@ raid_repair_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ 	}
+ }
+ 
++static void
++raid_repair_write_back(void *ctx)
++{
++	struct raid_repair_ctx *c = ctx;
++
++	raid_bdev_internal_write_submit(&c->write, c->raid_ch, c->buf, c->io_lba, c->io_blocks,
++					raid_repair_write_done);
++}
++
+ static void
+ raid_repair_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ {
+ 	struct raid_repair_ctx *c = cb_arg;
+-	int rc;
+ 
+ 	spdk_bdev_free_io(bdev_io);
+ 	if (!success) {
+@@ -160,16 +224,28 @@ raid_repair_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ 		raid_repair_finish(c, -EIO);
+ 		return;
+ 	}
+-	rc = spdk_bdev_write_blocks(c->desc, c->ch, c->buf, c->io_lba, c->io_blocks,
+-				    raid_repair_write_done, c);
+-	if (rc != 0) {
+-		raid_repair_finish(c, rc);
++	raid_repair_write_back(c);
++}
++
++/* A correction reads the member that gave the host its data. That may have failed a write or left
++ * since, and another be in its slot that has yet to be rebuilt. */
++static int
++raid_repair_read_source(struct raid_repair_ctx *c)
++{
++	struct raid_base_bdev_info *source = c->source;
++	struct spdk_io_channel *base_ch;
++
++	base_ch = raid_bdev_channel_get_base_channel(c->raid_ch, raid_bdev_base_bdev_slot(source));
++	if (base_ch == NULL || source->read_excluded || source->is_failed) {
++		return -ENODEV;
+ 	}
++
++	return spdk_bdev_read_blocks(source->desc, base_ch, c->buf, source->data_offset + c->io_lba,
++				     c->io_blocks, raid_repair_read_done, c);
+ }
+ 
+ /* The chunk range is locked (in-flight host I/O drained, new host writes held) —
+- * do the read-reconstruct-writeback. Our own I/O passes the lock because it is
+- * submitted on the locking channel with cb_arg == locked_ctx. */
++ * do the read-reconstruct-writeback. The lock lets reads through. */
+ static void
+ raid_repair_chunk_locked(struct lba_range *range, void *cb_arg, int status)
+ {
+@@ -182,8 +258,12 @@ raid_repair_chunk_locked(struct lba_range *range, void *cb_arg, int status)
+ 		return;
+ 	}
+ 	c->locked = true;
+-	rc = spdk_bdev_read_blocks(c->desc, c->ch, c->buf, c->io_lba, c->io_blocks,
+-				   raid_repair_read_done, c);
++	if (c->source != NULL) {
++		rc = raid_repair_read_source(c);
++	} else {
++		rc = spdk_bdev_read_blocks(c->desc, c->ch, c->buf, c->io_lba, c->io_blocks,
++					   raid_repair_read_done, c);
++	}
+ 	if (rc != 0) {
+ 		raid_repair_finish(c, rc);
+ 	}
+@@ -272,6 +352,89 @@ raid_repair_base_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev
+ 	}
+ }
+ 
++/* What the repair of c->raid_bdev by chunks of c->stripe_blocks takes. raid_repair_complete gives
++ * it back, after a failure too. */
++static int
++raid_repair_open(struct raid_repair_ctx *c)
++{
++	struct raid_bdev *raid_bdev = c->raid_bdev;
++	struct spdk_io_channel *raid_ch;
++	int rc;
++
++	/* none of the buffers is for it: rewritten without theirs, the blocks would be lost */
++	if (spdk_bdev_is_md_separate(&raid_bdev->bdev)) {
++		return -ENOTSUP;
++	}
++
++	c->num_members = raid_repair_num_members(raid_bdev);
++	rc = spdk_bdev_open_ext(raid_bdev->bdev.name, false, raid_repair_base_event_cb, c,
++				&c->desc);
++	if (rc != 0) {
++		return rc;
++	}
++	c->ch = spdk_bdev_get_io_channel(c->desc);
++	raid_ch = spdk_get_io_channel(raid_bdev);
++	if (raid_ch != NULL) {
++		c->raid_ch = spdk_io_channel_get_ctx(raid_ch);
++	}
++	c->buf = spdk_dma_malloc(c->stripe_blocks * raid_bdev->bdev.blocklen,
++				 spdk_max(raid_bdev->bdev.blocklen,
++					  spdk_bdev_get_buf_align(&raid_bdev->bdev)), NULL);
++
++	return c->ch != NULL && c->raid_ch != NULL && c->buf != NULL ? 0 : -ENOMEM;
++}
++
++static void
++raid_repair_correct(void *ctx)
++{
++	struct raid_repair_ctx *c = ctx;
++	struct raid_bdev *raid_bdev = c->raid_bdev;
++	int rc = -EBUSY;
++
++	/* A rebuild and a verify pass lock one range after the other. The locks of one more
++	 * between theirs could keep a member waiting for ever to leave (Evariops 0034). */
++	if (!raid_bdev_has_process(raid_bdev) && !raid_bdev->verify_active) {
++		rc = raid_repair_open(c);
++	}
++	if (rc != 0) {
++		raid_repair_complete(c, rc);
++		return;
++	}
++	raid_repair_next(c);
++}
++
++void
++raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_blocks,
++			uint64_t num_blocks)
++{
++	struct raid_bdev *raid_bdev = source->raid_bdev;
++	struct raid_repair_ctx *c;
++	uint32_t none = 0;
++
++	/* The read of a rebuild_ranges comes here too: it must not ask for one of its own. */
++	if (!__atomic_compare_exchange_n(&raid_bdev->num_repairs, &none, 1, false,
++					 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++		return;
++	}
++
++	c = calloc(1, sizeof(*c));
++	if (c == NULL || (c->ranges = calloc(1, sizeof(*c->ranges))) == NULL) {
++		free(c);
++		__atomic_sub_fetch(&raid_bdev->num_repairs, 1, __ATOMIC_RELEASE);
++		return;
++	}
++	c->source = source;
++	c->raid_bdev = raid_bdev;
++	c->ranges->start_lba = offset_blocks;
++	c->ranges->num_blocks = num_blocks;
++	c->num_ranges = 1;
++	c->stripe_blocks = spdk_min(num_blocks, RAID_REPAIR_NOSTRIPE_CHUNK_BLOCKS);
++
++	/* The raid is freed once this thread has let go of the channel that the read is on, which
++	 * the app thread hears of after this. */
++	spdk_thread_send_msg(spdk_thread_get_app_thread(), raid_repair_correct, c);
++}
++
+ static void
+ rpc_bdev_raid_rebuild_ranges(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
+ {
+@@ -303,10 +466,26 @@ rpc_bdev_raid_rebuild_ranges(struct spdk_jsonrpc_request *request, const struct
+ 		goto cleanup;
+ 	}
+ 
++	/* The levels with a rebuild are those with something to rebuild from. */
++	if (raid_bdev->module->submit_process_request == NULL) {
++		spdk_jsonrpc_send_error_response(request, -ENOTSUP,
++						 "raid level without redundancy to rebuild from");
++		goto cleanup;
++	}
++
++	/* Evariops 0100: with no more members than it takes to read, the one whose ranges were
++	 * lost is not there to be written, or there is nothing to rebuild them from. */
++	if (raid_repair_num_members(raid_bdev) <= raid_bdev->min_base_bdevs_operational) {
++		spdk_jsonrpc_send_error_response_fmt(request, -ENODEV,
++			"raid '%s' is missing a member: a repair takes %u, %u are there", req.name,
++			raid_bdev->min_base_bdevs_operational + 1,
++			raid_repair_num_members(raid_bdev));
++		goto cleanup;
++	}
++
+ 	if (raid_bdev->strip_size > 0) {
+ 		/* Full-stripe size = strip_size × number of DATA chunks. For raid5f
+-		 * min_base_bdevs_operational == num_base_bdevs - 1 == data chunks; for
+-		 * striped non-parity raids min == num == data chunks. */
++		 * min_base_bdevs_operational == num_base_bdevs - 1 == data chunks. */
+ 		stripe_blocks = (uint64_t)raid_bdev->strip_size *
+ 				raid_bdev->min_base_bdevs_operational;
+ 		if (stripe_blocks == 0) {
+@@ -331,7 +510,7 @@ rpc_bdev_raid_rebuild_ranges(struct spdk_jsonrpc_request *request, const struct
+ 			}
+ 		}
+ 	} else {
+-		/* raid1/concat: no full-stripe constraint — fixed repair chunk. */
++		/* raid1: no full-stripe constraint — fixed repair chunk. */
+ 		stripe_blocks = RAID_REPAIR_NOSTRIPE_CHUNK_BLOCKS;
+ 		for (i = 0; i < req.num_ranges; i++) {
+ 			if (req.ranges[i].num_blocks == 0) {
+@@ -354,20 +533,14 @@ rpc_bdev_raid_rebuild_ranges(struct spdk_jsonrpc_request *request, const struct
+ 	c->ranges = req.ranges;
+ 	req.ranges = NULL;
+ 
+-	rc = spdk_bdev_open_ext(req.name, true, raid_repair_base_event_cb, c, &c->desc);
++	c->raid_bdev = raid_bdev;
++	__atomic_add_fetch(&raid_bdev->num_repairs, 1, __ATOMIC_ACQUIRE);
++	rc = raid_repair_open(c);
+ 	if (rc != 0) {
+ 		raid_repair_complete(c, rc);
+ 		c = NULL;
+ 		goto cleanup;
+ 	}
+-	c->ch = spdk_bdev_get_io_channel(c->desc);
+-	c->buf = spdk_dma_malloc(stripe_blocks * (uint64_t)raid_bdev->bdev.blocklen,
+-				 raid_bdev->bdev.blocklen, NULL);
+-	if (c->ch == NULL || c->buf == NULL) {
+-		raid_repair_complete(c, -ENOMEM);
+-		c = NULL;
+-		goto cleanup;
+-	}
+ 
+ 	/* Audit trail: this repair mutates data (reads and rewrites full stripes). */
+ 	{
+diff --git a/module/bdev/raid/bdev_raid_rpc.c b/module/bdev/raid/bdev_raid_rpc.c
+index d7b2c07..1555214 100644
+--- a/module/bdev/raid/bdev_raid_rpc.c
++++ b/module/bdev/raid/bdev_raid_rpc.c
+@@ -1013,7 +1013,10 @@ rpc_bdev_raid_start_seeded_rebuild(struct spdk_jsonrpc_request *request,
+ 		goto cleanup;
+ 	}
+ 
+-	qsort(req.ranges, req.num_ranges, sizeof(*req.ranges), seed_range_cmp);
++	/* Evariops 0100: no array without a range */
++	if (req.num_ranges > 0) {
++		qsort(req.ranges, req.num_ranges, sizeof(*req.ranges), seed_range_cmp);
++	}
+ 	ranges = req.ranges;
+ 	req.ranges = NULL;
+ 	seeded_rebuild_start(request, "bdev_raid_start_seeded_rebuild", raid_bdev, base_info,
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index 97a20a1..fae346d 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -263,8 +263,9 @@ raid_verify_check(struct raid_verify_ctx *c)
+ 		return -ENODEV;
+ 	}
+ 	/* A background process appeared (rebuild) — its writes would show up
+-	 * as phantom divergences. Abort cleanly; the caller re-drives. */
+-	if (raid_bdev->process != NULL) {
++	 * as phantom divergences. Abort cleanly; the caller re-drives.
++	 * Evariops 0100: or was started, and is on its way. */
++	if (raid_bdev_has_process(raid_bdev)) {
+ 		return -EBUSY;
+ 	}
+ 	/* Evariops 0096: a leg left, joined or was replaced. The chunks before and after
+@@ -784,7 +785,7 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 						 "raid5f syndrome verify supports plain data bdevs only");
+ 		goto cleanup;
+ 	}
+-	if (raid_bdev->process != NULL) {
++	if (raid_bdev_has_process(raid_bdev)) {
+ 		spdk_jsonrpc_send_error_response(request, -EBUSY,
+ 						 "raid bdev has a background process");
+ 		goto cleanup;
+diff --git a/module/bdev/raid/raid1.c b/module/bdev/raid/raid1.c
+index ea34aed..76bde7c 100644
+--- a/module/bdev/raid/raid1.c
++++ b/module/bdev/raid/raid1.c
+@@ -114,75 +114,14 @@ raid1_write_completion_cb(const struct raid_base_bdev_info *base_info)
+ 	       raid1_write_bdev_io_completion : raid1_joiner_write_bdev_io_completion;
+ }
+ 
+-static struct raid_base_bdev_info *
+-raid1_get_read_io_base_bdev(struct raid_bdev_io *raid_io)
+-{
+-	assert(raid_io->type == SPDK_BDEV_IO_TYPE_READ);
+-	return &raid_io->raid_bdev->base_bdev_info[raid_io->base_bdev_io_submitted];
+-}
+-
+-static void
+-raid1_correct_read_error_completion(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+-{
+-	struct raid_bdev_io *raid_io = cb_arg;
+-	uint32_t cdw0;
+-	int sct = SPDK_NVME_SCT_GENERIC, sc = SPDK_NVME_SC_SUCCESS;
+-
+-	if (!success) {
+-		spdk_bdev_io_get_nvme_status(bdev_io, &cdw0, &sct, &sc);
+-	}
+-	spdk_bdev_free_io(bdev_io);
+-
+-	/* Evariops 0098: a member without room for the rewrite stays, as for a write (Evariops
+-	 * 0009): the block is unreadable there, not stale. */
+-	if (!success && !(sct == SPDK_NVME_SCT_GENERIC && sc == SPDK_NVME_SC_CAPACITY_EXCEEDED)) {
+-		struct raid_base_bdev_info *base_info = raid1_get_read_io_base_bdev(raid_io);
+-
+-		/* Writing to the bdev that had the read error failed so fail the base bdev
+-		 * but complete the raid_io successfully. */
+-		raid_bdev_fail_base_bdev(base_info);
+-	}
+-
+-	raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_SUCCESS);
+-}
+-
+-static void
+-raid1_correct_read_error(void *_raid_io)
+-{
+-	struct raid_bdev_io *raid_io = _raid_io;
+-	struct raid_bdev *raid_bdev = raid_io->raid_bdev;
+-	struct spdk_bdev_ext_io_opts io_opts;
+-	struct raid_base_bdev_info *base_info;
+-	struct spdk_io_channel *base_ch;
+-	uint8_t i;
+-	int ret;
+-
+-	i = raid_io->base_bdev_io_submitted;
+-	base_info = &raid_bdev->base_bdev_info[i];
+-	base_ch = raid_bdev_channel_get_base_channel(raid_io->raid_ch, i);
+-	assert(base_ch != NULL);
+-
+-	raid1_init_ext_io_opts(&io_opts, raid_io);
+-	ret = raid_bdev_writev_blocks_ext(base_info, base_ch, raid_io->iovs, raid_io->iovcnt,
+-					  raid_io->offset_blocks, raid_io->num_blocks,
+-					  raid1_correct_read_error_completion, raid_io, &io_opts);
+-	if (spdk_unlikely(ret != 0)) {
+-		if (ret == -ENOMEM) {
+-			raid_bdev_queue_io_wait(raid_io, spdk_bdev_desc_get_bdev(base_info->desc),
+-						base_ch, raid1_correct_read_error);
+-		} else {
+-			raid_bdev_fail_base_bdev(base_info);
+-			raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_SUCCESS);
+-		}
+-	}
+-}
+-
+ static void raid1_read_other_base_bdev(void *_raid_io);
+ 
+ static void
+ raid1_read_other_completion(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ {
+ 	struct raid_bdev_io *raid_io = cb_arg;
++	struct raid_bdev *raid_bdev = raid_io->raid_bdev;
++	uint8_t idx = raid_bdev->num_base_bdevs - raid_io->base_bdev_io_remaining;
+ 
+ 	spdk_bdev_free_io(bdev_io);
+ 
+@@ -193,8 +132,12 @@ raid1_read_other_completion(struct spdk_bdev_io *bdev_io, bool success, void *cb
+ 		return;
+ 	}
+ 
+-	/* try to correct the read error by writing data read from the other base bdev */
+-	raid1_correct_read_error(raid_io);
++	/* Evariops 0100: the host has its data. The member that did not give it is corrected apart,
++	 * under a lock: written from here, what was read could land over a later write of the host,
++	 * already acknowledged, and leave the members different. */
++	raid_bdev_correct_range(&raid_bdev->base_bdev_info[idx], raid_io->offset_blocks,
++				raid_io->num_blocks);
++	raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_SUCCESS);
+ }
+ 
+ static void
+@@ -214,7 +157,7 @@ raid1_read_other_base_bdev(void *_raid_io)
+ 		base_ch = raid_bdev_channel_get_base_channel(raid_io->raid_ch, i);
+ 
+ 		/* Evariops 0013: never fall back to a read_excluded member. Its data
+-		 * may still be stale, and raid1_correct_read_error would then "repair"
++		 * may still be stale, and raid_bdev_correct_range would then "repair"
+ 		 * the healthy leg with those stale blocks. */
+ 		if (base_ch == NULL || i == raid_io->base_bdev_io_submitted ||
+ 		    base_info->read_excluded || raid1_is_failed(base_info)) {
+diff --git a/test/unit/lib/bdev/raid/Makefile b/test/unit/lib/bdev/raid/Makefile
+index 1bcf9b8..94d0457 100644
+--- a/test/unit/lib/bdev/raid/Makefile
++++ b/test/unit/lib/bdev/raid/Makefile
+@@ -8,7 +8,7 @@ include $(SPDK_ROOT_DIR)/mk/spdk.common.mk
+ 
+ DIRS-y = bdev_raid.c bdev_raid_envelopes.c bdev_raid_sb.c concat.c raid1.c raid0.c
+ 
+-DIRS-$(CONFIG_RAID5F) += raid5f.c
++DIRS-$(CONFIG_RAID5F) += raid5f.c bdev_raid_repair.c
+ 
+ .PHONY: all clean $(DIRS-y)
+ 
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 3860c16..8f8a536 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -6307,6 +6307,79 @@ test_raid_add_that_configures_waits_for_the_module(void)
+ 	ut_view_teardown();
+ }
+ 
++static void
++ut_gap_rebuild_starts(void)
++{
++	CU_ASSERT(ut_seeded_rebuild("Nvme2n1", "starts-meanwhile") == 0);
++	CU_ASSERT(raid_bdev_find_by_name("raid1")->process == NULL);
++}
++
++/* Evariops 0100: a rebuild is the raid's from its start, some messages before its process is
++ * there. A verify pass is refused from then on, and one under way ends there, be it with no
++ * chunk left: it would tell of legs that are about to change. */
++static void
++test_raid_verify_ranges_leaves_place_to_a_rebuild_that_starts(void)
++{
++	const uint32_t after_chunk[] = { 0, 1, UT_VERIFY_CHUNKS };
++	struct raid_rebuild_outcome *outcome;
++	struct raid_bdev *raid_bdev;
++	size_t i;
++	int rc;
++
++	for (i = 0; i < SPDK_COUNTOF(after_chunk); i++) {
++		raid_bdev = ut_verify_setup(2);
++		ut_leg_joins_write_only("Nvme2n1");
++		outcome = ut_verify_ranges(0, 0, &rc);
++		CU_ASSERT(rc == 0 && outcome->verified);
++
++		if (after_chunk[i] == 0) {
++			ut_gap_rebuild_starts();
++		}
++		g_ut_gap_fn = ut_gap_rebuild_starts;
++		g_ut_gap_after_chunk = after_chunk[i];
++		outcome = ut_verify_ranges(0, 0, &rc);
++		CU_ASSERT(rc == -EBUSY);
++		CU_ASSERT(g_ut_chunks_unlocked == after_chunk[i]);
++		/* refused, it leaves the outcome of the pass before */
++		CU_ASSERT(outcome->verified == (after_chunk[i] == 0));
++
++		SPDK_CU_ASSERT_FATAL(raid_bdev->process != NULL);
++		ut_run_process(raid_bdev);
++		CU_ASSERT(raid_bdev->base_bdev_info[2].is_configured);
++		CU_ASSERT(!raid_bdev->base_bdev_info[2].write_only_pending);
++		ut_verify_teardown();
++	}
++}
++
++/* Evariops 0100: UBSan calls this as it reports. It goes on after that, and reports a place once,
++ * so the count is that of the suite up to here. */
++static uint32_t g_ut_ub_reports;
++
++void __ubsan_on_report(void);
++
++void
++__ubsan_on_report(void)
++{
++	g_ut_ub_reports++;
++}
++
++/* Evariops 0100: a member that missed no write has no range to copy: it is promoted as it is, and
++ * what sorts the ranges is not given the array that is not there. */
++static void
++test_raid_seeded_rebuild_without_a_range(void)
++{
++	struct raid_bdev *raid_bdev = ut_verify_setup(2);
++
++	ut_leg_joins_write_only("Nvme2n1");
++	CU_ASSERT(ut_seeded_rebuild("Nvme2n1", "nothing-missed") == 0);
++	poll_app_thread();
++	ut_run_process(raid_bdev);
++	CU_ASSERT(!raid_bdev->base_bdev_info[2].write_only_pending);
++	CU_ASSERT(raid_bdev->base_bdev_info[2].is_configured);
++	CU_ASSERT(g_ut_ub_reports == 0);
++	ut_verify_teardown();
++}
++
+ static int
+ test_new_thread_fn(struct spdk_thread *thread)
+ {
+@@ -6418,6 +6491,8 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_create_that_fails_waits_for_its_module);
+ 	CU_ADD_TEST(suite, test_raid_delete_waits_for_a_module_stopping);
+ 	CU_ADD_TEST(suite, test_raid_add_that_configures_waits_for_the_module);
++	CU_ADD_TEST(suite, test_raid_verify_ranges_leaves_place_to_a_rebuild_that_starts);
++	CU_ADD_TEST(suite, test_raid_seeded_rebuild_without_a_range);
+ 
+ 	spdk_thread_lib_init(test_new_thread_fn, 0);
+ 	g_app_thread = spdk_thread_create("app_thread", NULL);
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_repair.c/Makefile b/test/unit/lib/bdev/raid/bdev_raid_repair.c/Makefile
+new file mode 100644
+index 0000000..ec7b5e4
+--- /dev/null
++++ b/test/unit/lib/bdev/raid/bdev_raid_repair.c/Makefile
+@@ -0,0 +1,10 @@
++#  SPDX-License-Identifier: BSD-3-Clause
++#  Copyright (C) 2026 Evariops.
++#  All rights reserved.
++#
++
++SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../../../..)
++
++TEST_FILE = bdev_raid_repair_ut.c
++
++include $(SPDK_ROOT_DIR)/mk/spdk.unittest.mk
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c b/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
+new file mode 100644
+index 0000000..639973d
+--- /dev/null
++++ b/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
+@@ -0,0 +1,1039 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Evariops.
++ *   All rights reserved.
++ */
++
++/* Evariops 0100: bdev_raid_rebuild_ranges over the raid module and the bdev layer of the tree:
++ * only the disks are fake, and lose blocks that read as errors until they are written, as a
++ * cluster moved off a lost tier band does.
++ * Evariops 0100: and the correction of what a host read met there. */
++
++#include "bdev/ut/ut_ramdisk.h"
++#include "spdk/xor.h"
++
++#include "bdev/raid/bdev_raid.c"
++#include "bdev/raid/bdev_raid_sb.c"
++#include "bdev/raid/bdev_raid_outcomes.c"
++#include "bdev/raid/bdev_raid_envelopes.c"
++#include "bdev/raid/raid1.c"
++#include "bdev/raid/raid5f.c"
++#include "bdev/raid/concat.c"
++#include "bdev/raid/bdev_raid_repair.c"
++
++DEFINE_STUB_V(raid_tier_heat_record, (void *heat, uint64_t offset_blocks, bool is_write));
++DEFINE_STUB_V(raid_tier_heat_destroy, (void *heat));
++DEFINE_STUB(vbdev_cbt_query_latest_epoch, int, (const char *bdev_name,
++		struct vbdev_cbt_epoch_facts *out), -ENODEV);
++DEFINE_STUB(vbdev_cbt_auto_epoch_open, int, (const char *base_bdev_name,
++		const char *stale_backend_id), -ENODEV);
++DEFINE_STUB(vbdev_cbt_freeze_seq, uint64_t, (void), 0);
++DEFINE_STUB(spdk_json_decode_array, int, (const struct spdk_json_val *values,
++		spdk_json_decode_fn decode_func, void *out, size_t max_size, size_t *out_size,
++		size_t stride), 0);
++DEFINE_STUB(spdk_json_decode_string, int, (const struct spdk_json_val *val, void *out), 0);
++DEFINE_STUB(spdk_json_decode_uint64, int, (const struct spdk_json_val *val, void *out), 0);
++DEFINE_STUB_V(spdk_rpc_register_method, (const char *method, spdk_rpc_method_handler func,
++		uint32_t state_mask));
++DEFINE_STUB_V(spdk_jsonrpc_request_audit, (struct spdk_jsonrpc_request *request,
++		const char *method, const char *detail));
++
++/* Two repair chunks and a part of a third. */
++#define NUM_BLOCKS	4500
++#define MAX_LEGS	3
++#define STRIP_KB	64
++
++static struct ut_disk *g_legs[MAX_LEGS];
++static uint8_t g_num_legs;
++static bool g_lost[MAX_LEGS][NUM_BLOCKS];
++/* A leg that fails the read of a lost block once, and answers the next with what it holds. */
++static bool g_fails_once[MAX_LEGS];
++/* A leg whose thin pool has no room for a write. */
++static bool g_full[MAX_LEGS];
++static struct raid_bdev *g_raid;
++static struct ut_host g_host;
++static struct ut_host g_reader;
++
++struct xor_ctx {
++	spdk_accel_completion_cb	cb_fn;
++	void				*cb_arg;
++};
++
++static void
++finish_xor(void *_ctx)
++{
++	struct xor_ctx *ctx = _ctx;
++
++	ctx->cb_fn(ctx->cb_arg, 0);
++	free(ctx);
++}
++
++int
++spdk_accel_submit_xor(struct spdk_io_channel *ch, void *dst, void **sources, uint32_t nsrcs,
++		      uint64_t nbytes, spdk_accel_completion_cb cb_fn, void *cb_arg)
++{
++	struct xor_ctx *ctx = malloc(sizeof(*ctx));
++
++	SPDK_CU_ASSERT_FATAL(ctx != NULL);
++	ctx->cb_fn = cb_fn;
++	ctx->cb_arg = cb_arg;
++	SPDK_CU_ASSERT_FATAL(spdk_xor_gen(dst, sources, nsrcs, nbytes) == 0);
++	spdk_thread_send_msg(spdk_get_thread(), finish_xor, ctx);
++
++	return 0;
++}
++
++/* The request the RPC decodes, and its answer: 0, or the error. */
++static struct raid_repair_range g_req_range;
++static int g_rpc_rc;
++static char g_rpc_msg[256];
++
++int
++spdk_json_decode_object(const struct spdk_json_val *values,
++			const struct spdk_json_object_decoder *decoders, size_t num_decoders,
++			void *out)
++{
++	struct rpc_raid_repair *req = out;
++
++	req->name = strdup("r");
++	req->ranges = calloc(1, sizeof(*req->ranges));
++	SPDK_CU_ASSERT_FATAL(req->name != NULL && req->ranges != NULL);
++	req->ranges[0] = g_req_range;
++	req->num_ranges = 1;
++
++	return 0;
++}
++
++struct spdk_json_write_ctx *
++spdk_jsonrpc_begin_result(struct spdk_jsonrpc_request *request)
++{
++	return NULL;
++}
++
++void
++spdk_jsonrpc_end_result(struct spdk_jsonrpc_request *request, struct spdk_json_write_ctx *w)
++{
++	g_rpc_rc = 0;
++}
++
++void
++spdk_jsonrpc_send_error_response(struct spdk_jsonrpc_request *request, int error_code,
++				 const char *msg)
++{
++	g_rpc_rc = error_code;
++}
++
++void
++spdk_jsonrpc_send_error_response_fmt(struct spdk_jsonrpc_request *request, int error_code,
++				     const char *fmt, ...)
++{
++	va_list args;
++
++	g_rpc_rc = error_code;
++	va_start(args, fmt);
++	vsnprintf(g_rpc_msg, sizeof(g_rpc_msg), fmt, args);
++	va_end(args);
++}
++
++static uint8_t
++leg_index(const struct spdk_bdev *bdev)
++{
++	uint8_t i;
++
++	for (i = 0; i < MAX_LEGS && bdev->ctxt != g_legs[i]; i++) {
++	}
++	SPDK_CU_ASSERT_FATAL(i < MAX_LEGS);
++
++	return i;
++}
++
++static void
++leg_submit(struct spdk_io_channel *ch, struct spdk_bdev_io *io)
++{
++	uint8_t i = leg_index(io->bdev);
++	bool *lost = &g_lost[i][io->u.bdev.offset_blocks];
++
++	if (io->type == SPDK_BDEV_IO_TYPE_READ && memchr(lost, true, io->u.bdev.num_blocks)) {
++		if (g_fails_once[i]) {
++			memset(lost, false, io->u.bdev.num_blocks);
++		}
++		spdk_bdev_io_complete(io, SPDK_BDEV_IO_STATUS_FAILED);
++		return;
++	}
++	if (io->type == SPDK_BDEV_IO_TYPE_WRITE && g_full[i]) {
++		spdk_bdev_io_complete_nvme_status(io, 0, SPDK_NVME_SCT_GENERIC,
++						  SPDK_NVME_SC_CAPACITY_EXCEEDED);
++		return;
++	}
++	if (io->type == SPDK_BDEV_IO_TYPE_WRITE) {
++		memset(lost, false, io->u.bdev.num_blocks);
++	}
++	ut_disk_submit(ch, io);
++}
++
++static const struct spdk_bdev_fn_table g_leg_fn_table = {
++	.destruct		= ut_disk_destruct,
++	.submit_request		= leg_submit,
++	.io_type_supported	= ut_disk_io_type_supported,
++	.get_io_channel		= ut_disk_get_io_channel,
++};
++
++/* The blocks of a leg read as errors until written, over content that is not the raid's. */
++static void
++leg_loses(uint8_t i, uint64_t lba, uint64_t num_blocks)
++{
++	memset(&g_lost[i][lba], true, num_blocks);
++	ut_fill(g_legs[i], lba, num_blocks, '?');
++}
++
++static void
++status_cb(void *ctx, int rc)
++{
++	*(int *)ctx = rc;
++}
++
++/* What a cbt, or an NVMe-oF namespace, is to the raid under it. */
++static struct spdk_bdev_module g_claimer = { .name = "claimer" };
++
++/* A raid of num_legs disks full of 'g', of which a bdev stacked on it holds the claim. */
++static void
++repair_setup(enum spdk_bdev_raid_level level, uint8_t num_legs)
++{
++	char name[8], *names[MAX_LEGS] = { "leg0", "leg1", "leg2" };
++	struct spdk_bdev_opts opts = {};
++	struct spdk_uuid uuid;
++	uint64_t lba, n;
++	int rc = 1;
++	uint8_t i;
++
++	/* no examine: it would read a disk before its fn_table is ours */
++	spdk_bdev_get_opts(&opts, sizeof(opts));
++	opts.bdev_auto_examine = false;
++	CU_ASSERT(spdk_bdev_set_opts(&opts) == 0);
++	ut_setup();
++	memset(g_lost, 0, sizeof(g_lost));
++	memset(g_full, 0, sizeof(g_full));
++	memset(g_fails_once, 0, sizeof(g_fails_once));
++	g_num_legs = num_legs;
++	for (i = 0; i < MAX_LEGS; i++) {
++		snprintf(name, sizeof(name), "leg%u", i);
++		g_legs[i] = ut_disk_create(name, NUM_BLOCKS);
++		g_legs[i]->bdev.fn_table = &g_leg_fn_table;
++		g_legs[i]->bdev.required_alignment = spdk_u32log2(UT_BLOCKLEN);
++	}
++	spdk_uuid_generate(&uuid);
++	CU_ASSERT(raid_bdev_create("r", level == SPDK_BDEV_RAID_LEVEL_RAID1 ? 0 : STRIP_KB,
++				   num_legs, names, level, false, &uuid, "ut", status_cb,
++				   &rc) == 0);
++	poll_threads();
++	SPDK_CU_ASSERT_FATAL(rc == 0);
++	g_raid = raid_bdev_find_by_name("r");
++	SPDK_CU_ASSERT_FATAL(g_raid != NULL);
++	CU_ASSERT(g_raid->state == SPDK_BDEV_RAID_STATE_ONLINE);
++
++	memset(&g_host, 0, sizeof(g_host));
++	SPDK_CU_ASSERT_FATAL(spdk_bdev_open_ext("r", true, ut_host_event_cb, NULL,
++						&g_host.desc) == 0);
++	SPDK_CU_ASSERT_FATAL(spdk_bdev_module_claim_bdev(&g_raid->bdev, g_host.desc,
++			     &g_claimer) == 0);
++	g_host.ch = spdk_bdev_get_io_channel(g_host.desc);
++	g_host.buf = calloc(256, UT_BLOCKLEN);
++	SPDK_CU_ASSERT_FATAL(g_host.ch != NULL && g_host.buf != NULL);
++	for (lba = 0; lba < g_raid->bdev.blockcnt; lba += n) {
++		n = spdk_min(256, g_raid->bdev.blockcnt - lba);
++		n -= n % spdk_max(1, g_raid->bdev.write_unit_size);
++		CU_ASSERT(ut_host_write(&g_host, lba, n, 'g') == 0);
++	}
++}
++
++/* The host goes, then the raid: *rc is 0 once it is gone. */
++static void
++raid_delete(int *rc)
++{
++	spdk_put_io_channel(g_host.ch);
++	spdk_bdev_module_release_bdev(&g_raid->bdev);
++	spdk_bdev_close(g_host.desc);
++	free(g_host.buf);
++	poll_threads();
++	*rc = 1;
++	raid_bdev_delete(g_raid, false, status_cb, rc);
++	poll_threads();
++}
++
++static void
++legs_teardown(void)
++{
++	uint8_t i;
++
++	for (i = 0; i < MAX_LEGS; i++) {
++		ut_disk_free(g_legs[i]);
++	}
++	ut_teardown();
++}
++
++static void
++repair_teardown(void)
++{
++	int rc;
++
++	raid_delete(&rc);
++	CU_ASSERT(rc == 0);
++	legs_teardown();
++}
++
++/* Asks for the repair of a range, without waiting for it. */
++static void
++repair_start(uint64_t lba, uint64_t num_blocks)
++{
++	g_req_range.start_lba = lba;
++	g_req_range.num_blocks = num_blocks;
++	g_rpc_rc = -EINPROGRESS;
++	rpc_bdev_raid_rebuild_ranges(NULL, NULL);
++}
++
++static int
++repair(uint64_t lba, uint64_t num_blocks)
++{
++	repair_start(lba, num_blocks);
++	poll_threads();
++
++	return g_rpc_rc;
++}
++
++/* Whether every member is in the raid. */
++static bool
++no_member_left(void)
++{
++	uint8_t i;
++
++	for (i = 0; i < g_num_legs; i++) {
++		const struct raid_base_bdev_info *base_info = &g_raid->base_bdev_info[i];
++
++		if (!base_info->is_configured || base_info->is_failed) {
++			return false;
++		}
++	}
++
++	return g_raid->num_base_bdevs_operational == g_num_legs;
++}
++
++/* The raid is in service, claimed by the bdev stacked on it. What a member of a raid1 lost comes
++ * back from the other one, whichever is read first, and nobody is ejected for the errors. */
++static void
++test_raid1_lost_range(void)
++{
++	uint8_t read_first;
++
++	for (read_first = 0; read_first < 2; read_first++) {
++		repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
++		CU_ASSERT(raid_bdev_set_read_preference(g_raid, g_legs[read_first]->name) == 0);
++		leg_loses(1, 100, 3000);
++
++		CU_ASSERT(repair(100, 3000) == 0);
++		CU_ASSERT(ut_holds(g_legs[0], 0, NUM_BLOCKS, 'g'));
++		CU_ASSERT(ut_holds(g_legs[1], 0, NUM_BLOCKS, 'g'));
++		CU_ASSERT(memchr(g_lost[1], true, NUM_BLOCKS) == NULL);
++		CU_ASSERT(no_member_left());
++
++		/* the claim is still the other bdev's, and the raid is still usable */
++		CU_ASSERT(g_raid->bdev.internal.claim.v1.module == &g_claimer);
++		CU_ASSERT(ut_host_write(&g_host, 100, 1, 'g') == 0);
++		repair_teardown();
++	}
++}
++
++/* A host write into the chunk under repair waits, and lands after the write-back. */
++static void
++test_raid1_host_write_during_the_repair(void)
++{
++	uint8_t i;
++
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
++	CU_ASSERT(raid_bdev_set_read_preference(g_raid, "leg0") == 0);
++	leg_loses(1, 100, 200);
++
++	/* the repair has read the chunk, and waits for the disk to give it */
++	g_legs[0]->hold = true;
++	repair_start(100, 200);
++	poll_threads();
++	CU_ASSERT(g_legs[0]->held == 1);
++	ut_host_write_start(&g_host, 150, 1, 'h');
++	poll_threads();
++	CU_ASSERT(g_host.outstanding == 1);
++	g_legs[0]->hold = false;
++	ut_disk_release(g_legs[0], 0);
++	poll_threads();
++
++	CU_ASSERT(g_rpc_rc == 0);
++	CU_ASSERT(g_host.last_status == 0);
++	for (i = 0; i < 2; i++) {
++		CU_ASSERT(ut_holds(g_legs[i], 100, 50, 'g'));
++		CU_ASSERT(ut_holds(g_legs[i], 150, 1, 'h'));
++		CU_ASSERT(ut_holds(g_legs[i], 151, 149, 'g'));
++	}
++	repair_teardown();
++}
++
++/* A host read of a block, answered whatever becomes of the correction it may start. */
++static void
++host_reads(uint64_t lba, uint8_t c)
++{
++	static uint8_t buf[UT_BLOCKLEN];
++	uint8_t want[UT_BLOCKLEN];
++
++	memset(want, c, sizeof(want));
++	memset(buf, 0, sizeof(buf));
++	g_reader.desc = g_host.desc;
++	g_reader.ch = g_host.ch;
++	g_reader.buf = buf;
++	CU_ASSERT(ut_host_read(&g_reader, lba, 1) == 0);
++	CU_ASSERT(memcmp(buf, want, sizeof(want)) == 0);
++}
++
++/* A raid1 whose leg1, read first, lost a block, and has the correction of a host read of it in
++ * flight. */
++static void
++correction_setup(uint8_t num_legs)
++{
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, num_legs);
++	CU_ASSERT(raid_bdev_set_read_preference(g_raid, "leg1") == 0);
++	leg_loses(1, 150, 1);
++	g_legs[1]->hold = true;
++	host_reads(150, 'g');
++	CU_ASSERT(g_legs[1]->held == 1);
++	g_legs[1]->hold = false;
++}
++
++/* Evariops 0100: a host read meets a block that a member lost, and is served by the other member.
++ * A host write of the same block that completes meanwhile stays: correcting the member with
++ * what was read before would leave the two apart. */
++static void
++test_raid1_host_write_during_the_correction_of_a_read(void)
++{
++	correction_setup(2);
++	/* the disk may do a later write first */
++	ut_host_write_start(&g_host, 150, 1, 'h');
++	poll_threads();
++	ut_disk_release(g_legs[1], 0);
++	poll_threads();
++
++	CU_ASSERT(g_host.outstanding == 0 && g_host.last_status == 0);
++	CU_ASSERT(ut_holds(g_legs[0], 150, 1, 'h'));
++	CU_ASSERT(ut_holds(g_legs[1], 150, 1, 'h'));
++	CU_ASSERT(no_member_left());
++	repair_teardown();
++}
++
++/* A member that failed a read is not believed when it answers the next: the others are rewritten
++ * with what a correction reads, which is what the host was given, from the member that gave it. */
++static void
++test_raid1_correction_reads_what_the_host_was_given(void)
++{
++	uint8_t num_legs, i;
++
++	for (num_legs = 2; num_legs <= 3; num_legs++) {
++		repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, num_legs);
++		CU_ASSERT(raid_bdev_set_read_preference(g_raid, "leg1") == 0);
++		/* leg1 is asked first, then leg0; the last leg is the one that gives the data */
++		for (i = 0; i < num_legs - 1; i++) {
++			g_fails_once[num_legs == 2 ? 1 : i] = true;
++			leg_loses(num_legs == 2 ? 1 : i, 150, 1);
++		}
++		host_reads(150, 'g');
++		for (i = 0; i < num_legs; i++) {
++			CU_ASSERT(ut_holds(g_legs[i], 0, NUM_BLOCKS, 'g'));
++		}
++		host_reads(150, 'g');
++		CU_ASSERT(no_member_left());
++		repair_teardown();
++	}
++}
++
++enum source_fate { SOURCE_LEAVES, SOURCE_FAILS, SOURCE_REPLACED };
++
++/* The member that gave the data leaves before the correction reads it again, or failed a write and
++ * is about to, or its slot has a member that is not rebuilt: there is no correction, and the next
++ * read asks for another. */
++static void
++_test_raid1_source_leaves_before_the_correction(enum source_fate fate)
++{
++	int rc = 1;
++
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, 3);
++	CU_ASSERT(raid_bdev_set_read_preference(g_raid, "leg1") == 0);
++	g_fails_once[1] = true;
++	leg_loses(1, 150, 1);
++
++	set_thread(1);
++	g_reader.ch = spdk_bdev_get_io_channel(g_host.desc);
++	SPDK_CU_ASSERT_FATAL(g_reader.ch != NULL);
++	g_reader.outstanding = 1;
++	CU_ASSERT(spdk_bdev_read_blocks(g_host.desc, g_reader.ch, g_host.buf, 150, 1,
++					ut_host_done, &g_reader) == 0);
++	poll_thread(1);
++	CU_ASSERT(g_reader.outstanding == 0 && g_reader.last_status == 0);
++	spdk_put_io_channel(g_reader.ch);
++	poll_thread(1);
++	set_thread(0);
++	if (fate != SOURCE_LEAVES) {
++		g_raid->base_bdev_info[0].is_failed = fate == SOURCE_FAILS;
++		g_raid->base_bdev_info[0].read_excluded = fate == SOURCE_REPLACED;
++		ut_fill(g_legs[0], 0, NUM_BLOCKS, 'o');
++		poll_threads();
++	} else {
++		CU_ASSERT(raid_bdev_remove_base_bdev(&g_legs[0]->bdev, NULL, status_cb, &rc) == 0);
++		poll_threads();
++		CU_ASSERT(rc == 0);
++		CU_ASSERT(!g_raid->base_bdev_info[0].is_configured);
++	}
++	CU_ASSERT(ut_holds(g_legs[2], 0, NUM_BLOCKS, 'g'));
++	CU_ASSERT(ut_holds(g_legs[1], 150, 1, '?'));
++
++	g_lost[1][150] = true;
++	host_reads(150, 'g');
++	CU_ASSERT(ut_holds(g_legs[1], 0, NUM_BLOCKS, 'g'));
++	CU_ASSERT(ut_holds(g_legs[2], 0, NUM_BLOCKS, 'g'));
++	repair_teardown();
++}
++
++static void
++test_raid1_source_leaves_before_the_correction(void)
++{
++	_test_raid1_source_leaves_before_the_correction(SOURCE_LEAVES);
++	_test_raid1_source_leaves_before_the_correction(SOURCE_FAILS);
++	_test_raid1_source_leaves_before_the_correction(SOURCE_REPLACED);
++}
++
++/* A raid corrects one read at a time. What the others met stays with the peers, for the next
++ * read; and nothing is started under a rebuild_ranges, which heals what it reads, nor under a
++ * verify pass or a rebuild, whose locks a second set would tie into one that never ends. */
++static void
++test_raid1_one_correction_at_a_time(void)
++{
++	uint64_t writes;
++
++	correction_setup(2);
++	leg_loses(1, 300, 1);
++	host_reads(300, 'g');
++	ut_disk_release(g_legs[1], 0);
++	poll_threads();
++	CU_ASSERT(ut_holds(g_legs[1], 150, 1, 'g'));
++	CU_ASSERT(ut_holds(g_legs[1], 300, 1, '?'));
++	host_reads(300, 'g');
++	CU_ASSERT(ut_holds(g_legs[1], 0, NUM_BLOCKS, 'g'));
++
++	leg_loses(1, 100, 200);
++	writes = g_legs[1]->count[SPDK_BDEV_IO_TYPE_WRITE];
++	CU_ASSERT(repair(100, 200) == 0);
++	CU_ASSERT(ut_holds(g_legs[1], 0, NUM_BLOCKS, 'g'));
++	CU_ASSERT(g_legs[1]->count[SPDK_BDEV_IO_TYPE_WRITE] == writes + 1);
++
++	leg_loses(1, 300, 1);
++	g_raid->verify_active = true;
++	host_reads(300, 'g');
++	CU_ASSERT(ut_holds(g_legs[1], 300, 1, '?'));
++	g_raid->verify_active = false;
++	g_raid->process_starting = true;
++	host_reads(300, 'g');
++	CU_ASSERT(ut_holds(g_legs[1], 300, 1, '?'));
++	g_raid->process_starting = false;
++	host_reads(300, 'g');
++	CU_ASSERT(ut_holds(g_legs[1], 300, 1, 'g'));
++	CU_ASSERT(no_member_left());
++	repair_teardown();
++}
++
++/* A member without room for the correction stays, as for a write (Evariops 0009, 0098): the
++ * block is unreadable there, not stale. One that refuses it leaves, as for a write. */
++static void
++test_raid1_member_refuses_the_correction(void)
++{
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
++	CU_ASSERT(raid_bdev_set_read_preference(g_raid, "leg1") == 0);
++	leg_loses(1, 150, 1);
++	g_full[1] = true;
++	host_reads(150, 'g');
++	CU_ASSERT(no_member_left());
++	CU_ASSERT(ut_holds(g_legs[1], 150, 1, '?'));
++	g_full[1] = false;
++	host_reads(150, 'g');
++	CU_ASSERT(ut_holds(g_legs[1], 150, 1, 'g'));
++
++	leg_loses(1, 150, 1);
++	g_legs[1]->fail[SPDK_BDEV_IO_TYPE_WRITE] = true;
++	host_reads(150, 'g');
++	CU_ASSERT(!g_raid->base_bdev_info[1].is_configured);
++	CU_ASSERT(g_raid->state == SPDK_BDEV_RAID_STATE_ONLINE);
++	host_reads(150, 'g');
++	repair_teardown();
++}
++
++/* The member under correction leaves once that is over. */
++static void
++test_raid1_member_leaves_during_its_correction(void)
++{
++	int rc = 1;
++
++	correction_setup(2);
++	CU_ASSERT(raid_bdev_remove_base_bdev(&g_legs[1]->bdev, NULL, status_cb, &rc) == 0);
++	poll_threads();
++	CU_ASSERT(rc == 1);
++	ut_disk_release(g_legs[1], 0);
++	poll_threads();
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(!g_raid->base_bdev_info[1].is_configured);
++	CU_ASSERT(ut_host_write(&g_host, 150, 1, 'h') == 0);
++	CU_ASSERT(ut_holds(g_legs[0], 150, 1, 'h'));
++	repair_teardown();
++}
++
++/* So does the raid. */
++static void
++test_raid1_deleted_during_a_correction(void)
++{
++	int rc;
++
++	correction_setup(2);
++	raid_delete(&rc);
++	CU_ASSERT(rc == 1);
++	ut_disk_release(g_legs[1], 0);
++	poll_threads();
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(raid_bdev_find_by_name("r") == NULL);
++	legs_teardown();
++}
++
++/* The raid is deleted as a read on another thread is served, before the correction it asked for
++ * has begun. */
++static void
++test_raid1_deleted_before_a_correction(void)
++{
++	int rc;
++
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
++	CU_ASSERT(raid_bdev_set_read_preference(g_raid, "leg1") == 0);
++	leg_loses(1, 150, 1);
++
++	set_thread(1);
++	g_reader.ch = spdk_bdev_get_io_channel(g_host.desc);
++	SPDK_CU_ASSERT_FATAL(g_reader.ch != NULL);
++	g_reader.buf = g_host.buf;
++	g_reader.outstanding = 1;
++	CU_ASSERT(spdk_bdev_read_blocks(g_host.desc, g_reader.ch, g_reader.buf, 150, 1,
++					ut_host_done, &g_reader) == 0);
++	poll_thread(1);
++	CU_ASSERT(g_reader.outstanding == 0 && g_reader.last_status == 0);
++	spdk_put_io_channel(g_reader.ch);
++	poll_thread(1);
++	set_thread(0);
++	CU_ASSERT(ut_holds(g_legs[1], 150, 1, '?'));
++
++	spdk_put_io_channel(g_host.ch);
++	spdk_bdev_module_release_bdev(&g_raid->bdev);
++	spdk_bdev_close(g_host.desc);
++	free(g_host.buf);
++	rc = 1;
++	raid_bdev_delete(g_raid, false, status_cb, &rc);
++	poll_threads();
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(raid_bdev_find_by_name("r") == NULL);
++	legs_teardown();
++}
++
++/* A rebuild that starts meanwhile copies the range once it is corrected. */
++static void
++test_raid1_rebuild_starts_during_a_correction(void)
++{
++	struct spdk_thread *process_thread;
++	int rc = 1, i;
++
++	correction_setup(3);
++	CU_ASSERT(raid_bdev_remove_base_bdev(&g_legs[2]->bdev, NULL, status_cb, &rc) == 0);
++	ut_disk_release(g_legs[1], 0);
++	poll_threads();
++	CU_ASSERT(rc == 0);
++	ut_fill(g_legs[2], 0, NUM_BLOCKS, '?');
++
++	leg_loses(1, 150, 1);
++	g_legs[1]->hold = true;
++	host_reads(150, 'g');
++	g_legs[1]->hold = false;
++	CU_ASSERT(raid_bdev_add_base_bdev(g_raid, "leg2", false, false, NULL, NULL) == 0);
++	poll_threads();
++	SPDK_CU_ASSERT_FATAL(g_raid->process != NULL);
++	process_thread = g_raid->process->thread;
++	for (i = 0; i < 100; i++) {
++		spdk_thread_poll(process_thread, 0, 0);
++		poll_threads();
++	}
++	CU_ASSERT(g_raid->process->window_offset == 0);
++	ut_disk_release(g_legs[1], 0);
++	while (!spdk_thread_is_exited(process_thread)) {
++		poll_threads();
++		spdk_thread_poll(process_thread, 0, 0);
++	}
++	spdk_thread_destroy(process_thread);
++	CU_ASSERT(no_member_left());
++	for (i = 0; i < 3; i++) {
++		CU_ASSERT(ut_holds(g_legs[i], 0, NUM_BLOCKS, 'g'));
++	}
++	repair_teardown();
++}
++
++/* Evariops 0100: another host connects, on another thread. Returns the raid's channel there. */
++static struct raid_bdev_io_channel *
++second_host_connect(void)
++{
++	struct spdk_io_channel *ch;
++
++	set_thread(1);
++	g_reader.desc = g_host.desc;
++	g_reader.ch = spdk_bdev_get_io_channel(g_host.desc);
++	g_reader.buf = calloc(1, UT_BLOCKLEN);
++	SPDK_CU_ASSERT_FATAL(g_reader.ch != NULL && g_reader.buf != NULL);
++	/* the bdev's channel holds it */
++	ch = spdk_get_io_channel(g_raid);
++	spdk_put_io_channel(ch);
++	set_thread(0);
++
++	return spdk_io_channel_get_ctx(ch);
++}
++
++static void
++second_host_writes(uint64_t lba)
++{
++	set_thread(1);
++	CU_ASSERT(ut_host_write(&g_reader, lba, 1, 'h') == 0);
++	set_thread(0);
++}
++
++static void
++second_host_disconnect(void)
++{
++	set_thread(1);
++	spdk_put_io_channel(g_reader.ch);
++	poll_thread(1);
++	set_thread(0);
++	free(g_reader.buf);
++}
++
++/* A raid1 whose leg2 is added for a full rebuild that has just started: the channel of the host
++ * was told of it if told, and nothing else took place. */
++static void
++rebuild_starts(bool told)
++{
++	struct spdk_io_channel *ch;
++	struct raid_bdev_io_channel *raid_ch;
++	int rc = 1;
++
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, 3);
++	CU_ASSERT(raid_bdev_remove_base_bdev(&g_legs[2]->bdev, NULL, status_cb, &rc) == 0);
++	poll_threads();
++	CU_ASSERT(rc == 0);
++	ut_fill(g_legs[2], 0, NUM_BLOCKS, '?');
++
++	ch = spdk_get_io_channel(g_raid);
++	raid_ch = spdk_io_channel_get_ctx(ch);
++	CU_ASSERT(raid_bdev_add_base_bdev(g_raid, "leg2", false, false, NULL, NULL) == 0);
++	while (told ? raid_ch->process.ch_processed == NULL : !g_raid->process_starting) {
++		SPDK_CU_ASSERT_FATAL(spdk_thread_poll(g_ut_threads[0].thread, 1, 0) > 0);
++	}
++	CU_ASSERT(told || raid_ch->process.ch_processed == NULL);
++	spdk_put_io_channel(ch);
++	CU_ASSERT(g_raid->process_starting);
++}
++
++/* Evariops 0100: a host connects as a rebuild starts, before the channels there were are told of
++ * it or after. It is told in both cases: what it writes where the rebuild has been reaches the
++ * new member too, and all of it does once that is promoted. */
++static void
++test_raid1_host_connects_as_a_rebuild_starts(void)
++{
++	struct raid_bdev_io_channel *raid_ch;
++	struct spdk_thread *process_thread;
++	int told, i;
++
++	for (told = 0; told < 2; told++) {
++		rebuild_starts(told);
++		raid_ch = second_host_connect();
++		poll_threads();
++		SPDK_CU_ASSERT_FATAL(g_raid->process != NULL);
++		SPDK_CU_ASSERT_FATAL(raid_ch->process.ch_processed != NULL);
++		process_thread = g_raid->process->thread;
++		while (g_raid->process->window_offset == 0) {
++			spdk_thread_poll(process_thread, 0, 0);
++			poll_threads();
++		}
++		CU_ASSERT(g_raid->process->window_offset < 2048);
++		second_host_writes(0);
++		CU_ASSERT(ut_holds(g_legs[2], 0, 1, 'h'));
++		while (!spdk_thread_is_exited(process_thread)) {
++			poll_threads();
++			spdk_thread_poll(process_thread, 0, 0);
++		}
++		spdk_thread_destroy(process_thread);
++		second_host_writes(4000);
++		second_host_disconnect();
++
++		/* nothing is left of the process for the next one */
++		raid_ch = second_host_connect();
++		CU_ASSERT(raid_ch->process.ch_processed == NULL);
++		second_host_writes(4001);
++		second_host_disconnect();
++		CU_ASSERT(no_member_left());
++		for (i = 0; i < 3; i++) {
++			CU_ASSERT(ut_holds(g_legs[i], 0, 1, 'h'));
++			CU_ASSERT(ut_holds(g_legs[i], 1, 3999, 'g'));
++			CU_ASSERT(ut_holds(g_legs[i], 4000, 2, 'h'));
++		}
++		repair_teardown();
++	}
++}
++
++/* The start fails, for its member leaves: the host that connected since is told of that too. */
++static void
++test_raid1_host_connects_as_a_rebuild_fails_to_start(void)
++{
++	struct raid_bdev_io_channel *raid_ch;
++	int rc = 1, i;
++
++	rebuild_starts(true);
++	raid_ch = second_host_connect();
++	CU_ASSERT(raid_bdev_remove_base_bdev(&g_legs[2]->bdev, NULL, status_cb, &rc) == 0);
++	poll_threads();
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(!raid_bdev_has_process(g_raid));
++	CU_ASSERT(raid_ch->process.ch_processed == NULL);
++	CU_ASSERT(raid_ch->process.target_ch == NULL);
++	second_host_writes(0);
++	second_host_disconnect();
++	raid_ch = second_host_connect();
++	CU_ASSERT(raid_ch->process.ch_processed == NULL);
++	second_host_writes(1);
++	second_host_disconnect();
++	for (i = 0; i < 2; i++) {
++		CU_ASSERT(ut_holds(g_legs[i], 0, 2, 'h'));
++	}
++	repair_teardown();
++}
++
++/* Evariops 0100: without a member to spare there is none to repair, nor one to repair it from: no
++ * repair is answered for, and nothing is written. A mirror of three does without one. */
++static void
++test_repair_without_a_member_to_spare_is_refused(void)
++{
++	static const struct {
++		enum spdk_bdev_raid_level level;
++		uint8_t		num_legs;
++		int		rc;
++	} cases[] = {
++		{ SPDK_BDEV_RAID_LEVEL_RAID1, 2, -ENODEV },
++		{ SPDK_BDEV_RAID_LEVEL_RAID5F, 3, -ENODEV },
++		{ SPDK_BDEV_RAID_LEVEL_RAID1, 3, 0 },
++	};
++	uint64_t writes;
++	bool refused;
++	size_t i;
++	int rc;
++
++	for (i = 0; i < SPDK_COUNTOF(cases); i++) {
++		refused = cases[i].rc != 0;
++		repair_setup(cases[i].level, cases[i].num_legs);
++		rc = 1;
++		CU_ASSERT(raid_bdev_remove_base_bdev(&g_legs[1]->bdev, NULL, status_cb, &rc) == 0);
++		poll_threads();
++		CU_ASSERT(rc == 0);
++		CU_ASSERT(g_raid->state == SPDK_BDEV_RAID_STATE_ONLINE);
++
++		writes = g_legs[0]->count[SPDK_BDEV_IO_TYPE_WRITE];
++		g_rpc_msg[0] = '\0';
++		CU_ASSERT(repair(0, 256) == cases[i].rc);
++		CU_ASSERT((g_legs[0]->count[SPDK_BDEV_IO_TYPE_WRITE] == writes) == refused);
++		CU_ASSERT((strstr(g_rpc_msg, "'r' is missing a member") != NULL) == refused);
++		CU_ASSERT(g_raid->num_repairs == 0);
++		repair_teardown();
++	}
++}
++
++/* The engine moves no separate metadata: rewriting blocks without theirs repairs nothing. */
++static void
++test_separate_metadata_is_refused(void)
++{
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
++	g_raid->bdev.md_len = 8;
++	CU_ASSERT(repair(100, 1) == -ENOTSUP);
++	g_raid->bdev.md_len = 0;
++	repair_teardown();
++}
++
++/* What no member holds cannot be rebuilt: the RPC says so, writes nothing there, and the raid
++ * keeps its members. */
++static void
++test_raid1_range_lost_everywhere(void)
++{
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
++	leg_loses(0, 100, 10);
++	leg_loses(1, 105, 10);
++
++	CU_ASSERT(repair(100, 20) == -EIO);
++	CU_ASSERT(ut_holds(g_legs[0], 100, 10, '?'));
++	CU_ASSERT(ut_holds(g_legs[1], 105, 10, '?'));
++	CU_ASSERT(no_member_left());
++	repair_teardown();
++}
++
++/* The member refuses the content too, and is ejected for it: its range is not repaired. */
++static void
++test_raid1_member_refuses_the_rebuilt_range(void)
++{
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
++	CU_ASSERT(raid_bdev_set_read_preference(g_raid, "leg0") == 0);
++	leg_loses(1, 100, 200);
++	g_legs[1]->fail[SPDK_BDEV_IO_TYPE_WRITE] = true;
++
++	CU_ASSERT(repair(100, 200) == -ENODEV);
++	CU_ASSERT(!g_raid->base_bdev_info[1].is_configured);
++	CU_ASSERT(ut_holds(g_legs[0], 0, NUM_BLOCKS, 'g'));
++	repair_teardown();
++}
++
++/* A rebuild of another member runs meanwhile: the write-back is cut where that one has got to, and
++ * each part reaches the members it is for, at its place. */
++static void
++test_raid1_repair_during_a_rebuild(void)
++{
++	const size_t size = NUM_BLOCKS * UT_BLOCKLEN;
++	struct spdk_thread *process_thread;
++	uint64_t lba;
++	int rc = 1;
++	uint8_t i;
++
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID1, 3);
++	/* no two blocks near each other alike */
++	for (lba = 0; lba < NUM_BLOCKS; lba++) {
++		ut_fill(g_legs[0], lba, 1, lba % 251);
++		ut_fill(g_legs[1], lba, 1, lba % 251);
++	}
++	CU_ASSERT(raid_bdev_remove_base_bdev(&g_legs[2]->bdev, NULL, status_cb, &rc) == 0);
++	poll_threads();
++	CU_ASSERT(rc == 0);
++	ut_fill(g_legs[2], 0, NUM_BLOCKS, '?');
++	leg_loses(1, 0, 3000);
++	CU_ASSERT(raid_bdev_add_base_bdev(g_raid, "leg2", false, false, NULL, NULL) == 0);
++	poll_threads();
++	SPDK_CU_ASSERT_FATAL(g_raid->process != NULL);
++	process_thread = g_raid->process->thread;
++	while (g_raid->process->window_offset == 0) {
++		spdk_thread_poll(process_thread, 0, 0);
++		poll_threads();
++	}
++	CU_ASSERT(g_raid->process->window_offset >= 100);
++	CU_ASSERT(g_raid->process->window_offset < 2048);
++	/* the one under rebuild loses some of what it was just given */
++	leg_loses(2, 0, 100);
++
++	repair_start(0, 3000);
++	while (!spdk_thread_is_exited(process_thread)) {
++		poll_threads();
++		spdk_thread_poll(process_thread, 0, 0);
++	}
++	spdk_thread_destroy(process_thread);
++	CU_ASSERT(g_rpc_rc == 0);
++	CU_ASSERT(g_raid->process == NULL);
++	CU_ASSERT(no_member_left());
++	for (lba = 0; lba < NUM_BLOCKS && ut_holds(g_legs[0], lba, 1, lba % 251); lba++) {
++	}
++	CU_ASSERT(lba == NUM_BLOCKS);
++	for (i = 1; i < 3; i++) {
++		CU_ASSERT(memcmp(g_legs[i]->data, g_legs[0]->data, size) == 0);
++	}
++	repair_teardown();
++}
++
++/* A raid5f rebuilds what a member lost, data or parity, from the others. Two members that lost
++ * the same stripe leave nothing to rebuild from. */
++static void
++test_raid5f_lost_range(void)
++{
++	const uint64_t strip = STRIP_KB * 1024 / UT_BLOCKLEN, stripe = 2 * strip;
++	uint8_t *before, i;
++
++	before = malloc(6 * strip * UT_BLOCKLEN);
++	SPDK_CU_ASSERT_FATAL(before != NULL);
++	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID5F, 3);
++
++	/* strips of distinct content: two equal ones have a parity of zeroes */
++	for (i = 0; i < 12; i++) {
++		memset(g_host.buf, 'a' + i, strip * UT_BLOCKLEN);
++		memset(g_host.buf + strip * UT_BLOCKLEN, 'A' + 3 * i, strip * UT_BLOCKLEN);
++		g_host.outstanding++;
++		CU_ASSERT(spdk_bdev_write_blocks(g_host.desc, g_host.ch, g_host.buf, i * stripe,
++						 stripe, ut_host_done, &g_host) == 0);
++		poll_threads();
++		CU_ASSERT(g_host.last_status == 0);
++	}
++
++	for (i = 0; i < 3; i++) {
++		memcpy(before, g_legs[i]->data + 3 * strip * UT_BLOCKLEN, 6 * strip * UT_BLOCKLEN);
++		leg_loses(i, 3 * strip, 6 * strip);
++		CU_ASSERT(repair(3 * stripe, 6 * stripe) == 0);
++		CU_ASSERT(memcmp(before, g_legs[i]->data + 3 * strip * UT_BLOCKLEN,
++				 6 * strip * UT_BLOCKLEN) == 0);
++		CU_ASSERT(memchr(g_lost[i], true, NUM_BLOCKS) == NULL);
++		CU_ASSERT(no_member_left());
++	}
++
++	leg_loses(0, 4 * strip, strip);
++	leg_loses(1, 4 * strip, strip);
++	CU_ASSERT(repair(4 * stripe, stripe) == -EIO);
++	CU_ASSERT(ut_holds(g_legs[0], 4 * strip, strip, '?'));
++	CU_ASSERT(ut_holds(g_legs[1], 4 * strip, strip, '?'));
++	CU_ASSERT(no_member_left());
++
++	free(before);
++	repair_teardown();
++}
++
++/* A concat has nothing to rebuild from. */
++static void
++test_concat_is_refused(void)
++{
++	repair_setup(SPDK_BDEV_RAID_LEVEL_CONCAT, 2);
++	CU_ASSERT(repair(0, 32) == -ENOTSUP);
++	repair_teardown();
++}
++
++int
++main(int argc, char **argv)
++{
++	CU_pSuite suite = NULL;
++	unsigned int num_failures;
++
++	CU_initialize_registry();
++
++	suite = CU_add_suite("raid_repair", NULL, NULL);
++	CU_ADD_TEST(suite, test_raid1_lost_range);
++	CU_ADD_TEST(suite, test_raid1_host_write_during_the_repair);
++	CU_ADD_TEST(suite, test_raid1_host_write_during_the_correction_of_a_read);
++	CU_ADD_TEST(suite, test_raid1_correction_reads_what_the_host_was_given);
++	CU_ADD_TEST(suite, test_raid1_source_leaves_before_the_correction);
++	CU_ADD_TEST(suite, test_raid1_one_correction_at_a_time);
++	CU_ADD_TEST(suite, test_raid1_member_refuses_the_correction);
++	CU_ADD_TEST(suite, test_raid1_member_leaves_during_its_correction);
++	CU_ADD_TEST(suite, test_raid1_deleted_during_a_correction);
++	CU_ADD_TEST(suite, test_raid1_deleted_before_a_correction);
++	CU_ADD_TEST(suite, test_raid1_rebuild_starts_during_a_correction);
++	CU_ADD_TEST(suite, test_raid1_host_connects_as_a_rebuild_starts);
++	CU_ADD_TEST(suite, test_raid1_host_connects_as_a_rebuild_fails_to_start);
++	CU_ADD_TEST(suite, test_repair_without_a_member_to_spare_is_refused);
++	CU_ADD_TEST(suite, test_separate_metadata_is_refused);
++	CU_ADD_TEST(suite, test_raid1_range_lost_everywhere);
++	CU_ADD_TEST(suite, test_raid1_member_refuses_the_rebuilt_range);
++	CU_ADD_TEST(suite, test_raid1_repair_during_a_rebuild);
++	CU_ADD_TEST(suite, test_raid5f_lost_range);
++	CU_ADD_TEST(suite, test_concat_is_refused);
++
++	num_failures = spdk_ut_run_tests(argc, argv, NULL);
++	CU_cleanup_registry();
++
++	return num_failures;
++}
+diff --git a/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c b/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
+index 06876db..315ad76 100644
+--- a/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
++++ b/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
+@@ -16,6 +16,24 @@ static enum spdk_bdev_io_status g_io_status;
+ static struct spdk_bdev_desc *g_last_io_desc;
+ static spdk_bdev_io_completion_cb g_last_io_cb;
+ 
++/* Evariops 0100: the corrections asked for, and the last one. */
++static struct {
++	struct raid_base_bdev_info *source;
++	uint32_t	count;
++	uint64_t	offset_blocks;
++	uint64_t	num_blocks;
++} g_correction;
++
++void
++raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_blocks,
++			uint64_t num_blocks)
++{
++	g_correction.source = source;
++	g_correction.count++;
++	g_correction.offset_blocks = offset_blocks;
++	g_correction.num_blocks = num_blocks;
++}
++
+ DEFINE_STUB_V(raid_bdev_module_list_add, (struct raid_bdev_module *raid_module));
+ DEFINE_STUB_V(raid_bdev_module_stop_done, (struct raid_bdev *raid_bdev));
+ DEFINE_STUB_V(spdk_bdev_free_io, (struct spdk_bdev_io *bdev_io));
+@@ -762,6 +780,26 @@ test_raid1_write_capacity_exceeded(void)
+ 	run_for_each_raid1_config(_test_raid1_write_capacity_exceeded);
+ }
+ 
++/* The other member gives the data: the read is over, with nothing sent to the member that failed
++ * it. Its correction is asked for, over the range of the read and from the member that gave it
++ * (Evariops 0100). */
++static void
++read_other_member(struct raid_bdev_io *raid_io, struct spdk_bdev_io *bdev_io)
++{
++	const uint64_t offset_blocks = raid_io->offset_blocks, num_blocks = raid_io->num_blocks;
++	const struct spdk_bdev_desc *source_desc = g_last_io_desc;
++
++	memset(&g_correction, 0, sizeof(g_correction));
++	g_last_io_desc = NULL;
++	raid1_read_other_completion(bdev_io, true, raid_io);
++	CU_ASSERT(g_last_io_desc == NULL);
++	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
++	SPDK_CU_ASSERT_FATAL(g_correction.count == 1);
++	CU_ASSERT(g_correction.source->desc == source_desc);
++	CU_ASSERT(g_correction.offset_blocks == offset_blocks);
++	CU_ASSERT(g_correction.num_blocks == num_blocks);
++}
++
+ static void
+ _test_raid1_read_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel *raid_ch)
+ {
+@@ -787,40 +825,9 @@ _test_raid1_read_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel
+ 
+ 	CU_ASSERT(g_last_io_desc == raid_bdev->base_bdev_info[1].desc);
+ 	CU_ASSERT(g_last_io_cb == raid1_read_other_completion);
+-	raid1_read_other_completion(&bdev_io, true, raid_io);
+-	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_PENDING);
+-
+-	CU_ASSERT(g_last_io_desc == base_info->desc);
+-	CU_ASSERT(g_last_io_cb == raid1_correct_read_error_completion);
+-	raid1_correct_read_error_completion(&bdev_io, true, raid_io);
+-	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
++	read_other_member(raid_io, &bdev_io);
+ 	CU_ASSERT(base_info->is_failed == false);
+ 
+-	/* rewrite fails */
+-	base_info->is_failed = false;
+-	g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
+-	raid_io = get_raid_io(r1_info, raid_ch, SPDK_BDEV_IO_TYPE_READ, 64);
+-	raid1_submit_read_request(raid_io);
+-	CU_ASSERT(raid_io->base_bdev_io_submitted == 0);
+-	CU_ASSERT(raid_io->base_bdev_io_remaining == 0);
+-
+-	CU_ASSERT(g_last_io_desc == base_info->desc);
+-	CU_ASSERT(g_last_io_cb == raid1_read_bdev_io_completion);
+-	raid1_read_bdev_io_completion(&bdev_io, false, raid_io);
+-	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_PENDING);
+-	CU_ASSERT((uint8_t)raid_io->base_bdev_io_remaining == (raid_bdev->num_base_bdevs - 1));
+-
+-	CU_ASSERT(g_last_io_desc == raid_bdev->base_bdev_info[1].desc);
+-	CU_ASSERT(g_last_io_cb == raid1_read_other_completion);
+-	raid1_read_other_completion(&bdev_io, true, raid_io);
+-	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_PENDING);
+-
+-	CU_ASSERT(g_last_io_desc == base_info->desc);
+-	CU_ASSERT(g_last_io_cb == raid1_correct_read_error_completion);
+-	raid1_correct_read_error_completion(&bdev_io, false, raid_io);
+-	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
+-	CU_ASSERT(base_info->is_failed == true);
+-
+ 	/* only the last read succeeds */
+ 	base_info->is_failed = false;
+ 	g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
+@@ -843,13 +850,7 @@ _test_raid1_read_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel
+ 
+ 	CU_ASSERT(g_last_io_desc == raid_bdev->base_bdev_info[raid_bdev->num_base_bdevs - 1].desc);
+ 	CU_ASSERT(g_last_io_cb == raid1_read_other_completion);
+-	raid1_read_other_completion(&bdev_io, true, raid_io);
+-	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_PENDING);
+-
+-	CU_ASSERT(g_last_io_desc == base_info->desc);
+-	CU_ASSERT(g_last_io_cb == raid1_correct_read_error_completion);
+-	raid1_correct_read_error_completion(&bdev_io, true, raid_io);
+-	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
++	read_other_member(raid_io, &bdev_io);
+ 	CU_ASSERT(base_info->is_failed == false);
+ 
+ 	/* all reads fail */
+@@ -897,13 +898,7 @@ _test_raid1_read_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel
+ 
+ 	CU_ASSERT(g_last_io_desc == raid_bdev->base_bdev_info[0].desc);
+ 	CU_ASSERT(g_last_io_cb == raid1_read_other_completion);
+-	raid1_read_other_completion(&bdev_io, true, raid_io);
+-	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_PENDING);
+-
+-	CU_ASSERT(g_last_io_desc == base_info->desc);
+-	CU_ASSERT(g_last_io_cb == raid1_correct_read_error_completion);
+-	raid1_correct_read_error_completion(&bdev_io, true, raid_io);
+-	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
++	read_other_member(raid_io, &bdev_io);
+ 	CU_ASSERT(base_info->is_failed == false);
+ 
+ 	/* base bdev #0 is failed, read from #1 fails, read from next succeeds if N > 2 */
+@@ -924,13 +919,7 @@ _test_raid1_read_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel
+ 
+ 		CU_ASSERT(g_last_io_desc == raid_bdev->base_bdev_info[2].desc);
+ 		CU_ASSERT(g_last_io_cb == raid1_read_other_completion);
+-		raid1_read_other_completion(&bdev_io, true, raid_io);
+-		CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_PENDING);
+-
+-		CU_ASSERT(g_last_io_desc == base_info->desc);
+-		CU_ASSERT(g_last_io_cb == raid1_correct_read_error_completion);
+-		raid1_correct_read_error_completion(&bdev_io, true, raid_io);
+-		CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
++		read_other_member(raid_io, &bdev_io);
+ 		CU_ASSERT(base_info->is_failed == false);
+ 	} else {
+ 		CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+@@ -945,41 +934,6 @@ test_raid1_read_error(void)
+ 	run_for_each_raid1_config(_test_raid1_read_error);
+ }
+ 
+-/* Evariops 0098: a member that could not be read, and whose thin pool has no room for the
+- * rewrite of what its peer read, is not a failed device: it stays, as for a write. */
+-static void
+-_test_raid1_read_rewrite_capacity_exceeded(struct raid_bdev *raid_bdev,
+-		struct raid_bdev_io_channel *raid_ch)
+-{
+-	struct raid1_info *r1_info = raid_bdev->module_private;
+-	struct raid_base_bdev_info *base_info = &raid_bdev->base_bdev_info[0];
+-	struct raid_bdev_io *raid_io;
+-	struct spdk_bdev_io bdev_io = {};
+-
+-	base_info->is_failed = false;
+-	g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
+-	raid_io = get_raid_io(r1_info, raid_ch, SPDK_BDEV_IO_TYPE_READ, 64);
+-	raid1_submit_read_request(raid_io);
+-	raid1_read_bdev_io_completion(&bdev_io, false, raid_io);
+-	CU_ASSERT(g_last_io_cb == raid1_read_other_completion);
+-	raid1_read_other_completion(&bdev_io, true, raid_io);
+-	CU_ASSERT(g_last_io_desc == base_info->desc);
+-	CU_ASSERT(g_last_io_cb == raid1_correct_read_error_completion);
+-
+-	g_failed_write_sc = SPDK_NVME_SC_CAPACITY_EXCEEDED;
+-	raid1_correct_read_error_completion(&bdev_io, false, raid_io);
+-	g_failed_write_sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
+-	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
+-	CU_ASSERT(base_info->is_failed == false);
+-	base_info->is_failed = false;
+-}
+-
+-static void
+-test_raid1_read_rewrite_capacity_exceeded(void)
+-{
+-	run_for_each_raid1_config(_test_raid1_read_rewrite_capacity_exceeded);
+-}
+-
+ /* Evariops 0098: a failed member stays in the channels until the raid is drained, without the
+  * write it failed, which its peers acknowledged: no read is served from it, nor a peer repaired
+  * with what it holds. */
+@@ -1007,9 +961,7 @@ _test_raid1_no_read_from_a_failed_member(struct raid_bdev *raid_bdev,
+ 	if (raid_bdev->num_base_bdevs > 2) {
+ 		CU_ASSERT(g_last_io_desc == raid_bdev->base_bdev_info[2].desc);
+ 		CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_PENDING);
+-		raid1_read_other_completion(&bdev_io, true, raid_io);
+-		raid1_correct_read_error_completion(&bdev_io, true, raid_io);
+-		CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
++		read_other_member(raid_io, &bdev_io);
+ 	} else {
+ 		CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_FAILED);
+ 	}
+@@ -1044,7 +996,6 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid1_write_taken_by_a_joiner_alone);
+ 	CU_ADD_TEST(suite, test_raid1_write_capacity_exceeded);
+ 	CU_ADD_TEST(suite, test_raid1_read_error);
+-	CU_ADD_TEST(suite, test_raid1_read_rewrite_capacity_exceeded);
+ 	CU_ADD_TEST(suite, test_raid1_no_read_from_a_failed_member);
+ 
+ 	allocate_threads(1);
+diff --git a/test/unit/unittest.sh b/test/unit/unittest.sh
+index 8ad11a5..6609b8a 100755
+--- a/test/unit/unittest.sh
++++ b/test/unit/unittest.sh
+@@ -207,6 +207,7 @@ fi
+ 
+ if [[ $CONFIG_RAID5F == y ]]; then
+ 	run_test "unittest_bdev_raid5f" $valgrind $testdir/lib/bdev/raid/raid5f.c/raid5f_ut
++	run_test "unittest_bdev_raid_repair" $valgrind $testdir/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut
+ fi
+ 
+ run_test "unittest_blob" unittest_blob
