@@ -8,9 +8,10 @@ import errno
 import random
 import threading
 import unittest
+import uuid
 
 from node import Node
-from nvmf_tcp import Host, NvmeError, Volume, export
+from nvmf_tcp import Host, NvmeError, Queue, Volume, export
 from stack import BLOCK, KIB, MIB, StackTest, bdev, free_port
 
 HOSTS = 3
@@ -214,6 +215,46 @@ class Reactors(StackTest):
             self.rpc("bdev_tier_retire_band", name="tier", band_id=2)
             load.go_on()
         node.check_accounting()
+
+    def test_hosts_leave_under_notices(self):
+        """Every reactor tells its hosts of a namespace that comes or goes, and of an access
+        state that changes, while other hosts connect and leave."""
+        self.plug(["a", "b"])
+        port, nqn = free_port(), "nqn.2026-12.io.evariops:notices"
+        listen = {"trtype": "TCP", "adrfam": "IPv4", "traddr": "127.0.0.1", "trsvcid": str(port)}
+        self.rpc("nvmf_create_transport", trtype="TCP")
+        self.rpc("nvmf_create_subsystem", nqn=nqn, allow_any_host=True, max_namespaces=2,
+                 ana_reporting=True)
+        self.rpc("nvmf_subsystem_add_ns", nqn=nqn, namespace={"bdev_name": "a", "nsid": 1})
+        self.rpc("nvmf_subsystem_add_listener", nqn=nqn, listen_address=listen)
+
+        stopping, failures, visits = threading.Event(), [], [0] * HOSTS
+
+        def visit(i):
+            try:
+                while not stopping.is_set():
+                    # an admin queue alone: the controller goes as soon as it does
+                    Queue(port, nqn, uuid.uuid4(), 0).close()
+                    visits[i] += 1
+            except Exception as e:  # pylint: disable=broad-except
+                failures.append(e)
+
+        threads = [threading.Thread(target=visit, args=(i,)) for i in range(HOSTS)]
+        for t in threads:
+            t.start()
+        try:
+            for _ in range(40):
+                self.rpc("nvmf_subsystem_add_ns", nqn=nqn, namespace={"bdev_name": "b", "nsid": 2})
+                self.rpc("nvmf_subsystem_remove_ns", nqn=nqn, nsid=2)
+                for state in ("inaccessible", "optimized"):
+                    self.rpc("nvmf_subsystem_listener_set_ana_state", nqn=nqn,
+                             listen_address=listen, ana_state=state)
+        finally:
+            stopping.set()
+            for t in threads:
+                t.join()
+        self.assertEqual(failures, [])
+        self.assertTrue(all(visits), visits)
 
 
 if __name__ == "__main__":
