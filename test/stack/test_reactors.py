@@ -215,6 +215,37 @@ class Reactors(StackTest):
             load.go_on()
         node.check_accounting()
 
+    def test_flush_under_a_snapshot(self):
+        """A snapshot changes its volume with the I/O held. A flush is not held: it goes to the
+        disk, whatever the volume is becoming."""
+        self.plug(["a"])
+        self.rpc("bdev_lvol_create_lvstore", bdev_name="a", lvs_name="lvs", cluster_sz=MIB)
+        self.rpc("bdev_lvol_create", lvs_name="lvs", lvol_name="vol", size_in_mib=8,
+                 thin_provision=True)
+        connect = self.connect("lvs/vol")
+        stopping, failures, flushes = threading.Event(), [], [0] * HOSTS
+
+        def flush(i, host):
+            try:
+                while not stopping.is_set():
+                    host.flush()
+                    flushes[i] += 1
+            except Exception as e:  # pylint: disable=broad-except
+                failures.append(e)
+
+        threads = [threading.Thread(target=flush, args=(i, connect())) for i in range(HOSTS)]
+        for t in threads:
+            t.start()
+        try:
+            for i in range(20):
+                self.rpc("bdev_lvol_snapshot", lvol_name="lvs/vol", snapshot_name=f"s{i}")
+        finally:
+            stopping.set()
+            for t in threads:
+                t.join()
+        self.assertEqual(failures, [])
+        self.assertTrue(all(flushes), flushes)
+
     def test_hosts_leave_under_notices(self):
         """Every reactor tells its hosts of a namespace that comes or goes, and of an access
         state that changes, while other hosts connect and leave."""
