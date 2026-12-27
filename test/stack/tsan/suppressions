@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Evariops.
+#
+# Races that this repository lives with, each by the function that makes the
+# access, and why it does no harm.
+
+# Assertions of the lock, read before it is taken: the thread that holds it.
+race_top:spdk_spin_lock
+race_top:spdk_spin_held
+# The state of the reactors, an int that each one polls until it says to exit.
+race_top:reactor_run
+# The state of a thread, that its reactor may read as soon as the thread is made: it is written
+# again with what it holds.
+race_top:spdk_thread_create
+# localtime(), for the time of a line of the log, uses a buffer that all threads share.
+race:get_timestamp_prefix
+# Counters of uses of what is deprecated, for a line of the log.
+race_top:spdk_log_deprecated
+# "This controller failed", a bool set once under the lock of the controller, that the path of
+# the I/O reads without it: it is seen a poll later.
+race_top:nvme_ctrlr_fail
+# The clusters of a blob, as an I/O reads them while the metadata thread gives a place to one that
+# had none. The I/O that finds no place yet asks for one: blob_insert_cluster_msg sees that there is
+# one, and it goes there.
+race_top:blob_insert_cluster
+# The page of an extent that comes into use, an aligned word written by the metadata thread. An
+# I/O that still reads zero claims a page for nothing, and blob_insert_cluster_msg gives it back.
+race_top:blob_insert_new_ep_cb
+# An assertion of the debug build, that a page is claimed, reads the bits of its neighbours.
+race_top:spdk_bit_array_get
+# What an I/O reads of its blob before it goes: whether it is frozen, or held by an operation. The
+# metadata thread changes that ahead of a message to every channel, or of a quiesce, that waits
+# for the I/O that read it before.
+race_top:blob_request_submit_op_single
+race_top:blob_request_submit_rw_iov
+# The heat of a raid, counted without synchronization on purpose: it is an estimate, and each I/O
+# pays for it.
+race_top:raid_tier_heat_record
+# How far a rebuild is, for bdev_get_bdevs, read while the thread of the rebuild moves it.
+race_top:raid_bdev_write_info_json
+# The lock of an NVMe controller is held all along its reset, that of the driver taken meanwhile,
+# and the reverse by a controller that is being attached: all of it by the app thread.
+deadlock:spdk_nvme_scan_attached
