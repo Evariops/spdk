@@ -1,0 +1,577 @@
+diff --git a/include/spdk/blob.h b/include/spdk/blob.h
+index 64bfb20..9c32314 100644
+--- a/include/spdk/blob.h
++++ b/include/spdk/blob.h
+@@ -1037,6 +1037,42 @@ void spdk_bs_inflate_blob(struct spdk_blob_store *bs, struct spdk_io_channel *ch
+ void spdk_bs_blob_decouple_parent(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
+ 				  spdk_blob_id blobid, spdk_blob_op_complete cb_fn, void *cb_arg);
+ 
++/* Evariops 0121: one step of an inflate, or of a decouple. */
++struct spdk_blob_inflate_step {
++	/** Decouple the blob from its parent, rather than inflate it. */
++	bool		decouple;
++
++	/** The most clusters this step copies, 1 at least. */
++	uint64_t	max_clusters;
++
++	/** Where the step before this one stopped, 0 for the first. On completion, where the next one starts. */
++	uint64_t	cluster;
++
++	/** On completion, the clusters this step copied. */
++	uint64_t	copied;
++
++	/** On completion, true when nothing is left: the blob no longer depends on the parent. */
++	bool		complete;
++};
++
++/**
++ * Evariops 0121: spdk_bs_inflate_blob() or spdk_bs_blob_decouple_parent(), some clusters at a time.
++ *
++ * Between two steps the blob is a clone some of whose clusters are its own, as writes leave it: it
++ * is served, snapshotted, resized or deleted like any other, and a copy given up there is taken
++ * again from the start, at no cost for what it copied.
++ *
++ * \param bs blobstore.
++ * \param channel IO channel used to copy the clusters.
++ * \param blobid The id of the blob.
++ * \param step What to do, and what was done. It is read and written until cb_fn is called.
++ * \param cb_fn Called when the step is complete.
++ * \param cb_arg Argument passed to function cb_fn.
++ */
++void spdk_bs_inflate_blob_step(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
++			       spdk_blob_id blobid, struct spdk_blob_inflate_step *step,
++			       spdk_blob_op_complete cb_fn, void *cb_arg);
++
+ /**
+  * Perform a shallow copy of a blob to a blobstore device.
+  *
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index b79ff64..25d0a81 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -7391,6 +7391,9 @@ struct spdk_clone_snapshot_ctx {
+ 	 * thin-provisioning. Otherwise only decouple parent and keep clone thin. */
+ 	bool allocate_all;
+ 
++	/* Evariops 0121: set when the inflation goes by steps. */
++	struct spdk_blob_inflate_step *step;
++
+ 	struct {
+ 		spdk_blob_id id;
+ 		struct spdk_blob *blob;
+@@ -8005,6 +8008,10 @@ bs_inflate_blob_done(struct spdk_clone_snapshot_ctx *ctx)
+ 	struct spdk_blob *_blob = ctx->original.blob;
+ 	struct spdk_blob *_parent;
+ 
++	if (ctx->step != NULL) {
++		ctx->step->complete = true;
++	}
++
+ 	if (ctx->allocate_all) {
+ 		/* remove thin provisioning */
+ 		bs_blob_list_remove(_blob);
+@@ -8069,6 +8076,18 @@ bs_cluster_needs_allocation(struct spdk_blob *blob, uint64_t cluster, bool alloc
+ 	return (allocate_all || b->blob->active.clusters[cluster] != 0);
+ }
+ 
++static void
++bs_inflate_blob_find_next(struct spdk_clone_snapshot_ctx *ctx)
++{
++	struct spdk_blob *_blob = ctx->original.blob;
++
++	for (; ctx->cluster < _blob->active.num_clusters; ctx->cluster++) {
++		if (bs_cluster_needs_allocation(_blob, ctx->cluster, ctx->allocate_all)) {
++			break;
++		}
++	}
++}
++
+ static void
+ bs_inflate_blob_touch_next(void *cb_arg, int bserrno)
+ {
+@@ -8083,13 +8102,25 @@ bs_inflate_blob_touch_next(void *cb_arg, int bserrno)
+ 		return;
+ 	}
+ 
+-	for (; ctx->cluster < _blob->active.num_clusters; ctx->cluster++) {
+-		if (bs_cluster_needs_allocation(_blob, ctx->cluster, ctx->allocate_all)) {
+-			break;
+-		}
++	bs_inflate_blob_find_next(ctx);
++	if (ctx->step != NULL && ctx->step->cluster > 0 && ctx->cluster == _blob->active.num_clusters) {
++		/* Evariops 0121: the steps before this one let discards and snapshots through. The
++		 * parent goes once one pass over the whole blob, in one step, finds nothing to copy. */
++		ctx->step->cluster = 0;
++		ctx->cluster = 0;
++		bs_inflate_blob_find_next(ctx);
+ 	}
+ 
+ 	if (ctx->cluster < _blob->active.num_clusters) {
++		if (ctx->step != NULL && ctx->step->copied == ctx->step->max_clusters) {
++			ctx->step->cluster = ctx->cluster;
++			bs_clone_snapshot_origblob_cleanup(ctx, 0);
++			return;
++		}
++		if (ctx->step != NULL) {
++			ctx->step->copied++;
++		}
++
+ 		offset = bs_cluster_to_lba(_blob->bs, ctx->cluster);
+ 
+ 		/* We may safely increment a cluster before copying */
+@@ -8167,10 +8198,20 @@ bs_inflate_blob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 
+ 	if (spdk_blob_is_thin_provisioned(_blob) == false) {
+ 		/* This is not thin provisioned blob. No need to inflate. */
++		if (ctx->step != NULL) {
++			ctx->step->complete = true;
++		}
+ 		bs_clone_snapshot_origblob_cleanup(ctx, 0);
+ 		return;
+ 	}
+ 
++	if (ctx->step != NULL && ctx->step->cluster > 0) {
++		/* Evariops 0121: the first step looked at the room there is. */
++		ctx->cluster = spdk_min(ctx->step->cluster, _blob->active.num_clusters);
++		bs_inflate_blob_touch_next(ctx, 0);
++		return;
++	}
++
+ 	/* Do two passes - one to verify that we can obtain enough clusters
+ 	 * and another to actually claim them.
+ 	 */
+@@ -8193,7 +8234,8 @@ bs_inflate_blob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 
+ static void
+ bs_inflate_blob(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
+-		spdk_blob_id blobid, bool allocate_all, spdk_blob_op_complete cb_fn, void *cb_arg)
++		spdk_blob_id blobid, bool allocate_all, struct spdk_blob_inflate_step *step,
++		spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+ 	struct spdk_clone_snapshot_ctx *ctx = calloc(1, sizeof(*ctx));
+ 
+@@ -8208,6 +8250,7 @@ bs_inflate_blob(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
+ 	ctx->original.id = blobid;
+ 	ctx->channel = channel;
+ 	ctx->allocate_all = allocate_all;
++	ctx->step = step;
+ 
+ 	spdk_bs_open_blob(bs, ctx->original.id, bs_inflate_blob_open_cpl, ctx);
+ }
+@@ -8216,14 +8259,28 @@ void
+ spdk_bs_inflate_blob(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
+ 		     spdk_blob_id blobid, spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+-	bs_inflate_blob(bs, channel, blobid, true, cb_fn, cb_arg);
++	bs_inflate_blob(bs, channel, blobid, true, NULL, cb_fn, cb_arg);
+ }
+ 
+ void
+ spdk_bs_blob_decouple_parent(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
+ 			     spdk_blob_id blobid, spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+-	bs_inflate_blob(bs, channel, blobid, false, cb_fn, cb_arg);
++	bs_inflate_blob(bs, channel, blobid, false, NULL, cb_fn, cb_arg);
++}
++
++void
++spdk_bs_inflate_blob_step(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
++			  spdk_blob_id blobid, struct spdk_blob_inflate_step *step,
++			  spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	step->copied = 0;
++	step->complete = false;
++	if (step->max_clusters == 0) {
++		cb_fn(cb_arg, -EINVAL);
++		return;
++	}
++	bs_inflate_blob(bs, channel, blobid, !step->decouple, step, cb_fn, cb_arg);
+ }
+ /* END spdk_bs_inflate_blob */
+ 
+diff --git a/lib/blob/spdk_blob.map b/lib/blob/spdk_blob.map
+index 0eec276..a57bd27 100644
+--- a/lib/blob/spdk_blob.map
++++ b/lib/blob/spdk_blob.map
+@@ -53,6 +53,7 @@
+ 	spdk_blob_is_esnap_clone;
+ 	spdk_bs_delete_blob;
+ 	spdk_bs_inflate_blob;
++	spdk_bs_inflate_blob_step;
+ 	spdk_bs_blob_decouple_parent;
+ 	spdk_bs_blob_shallow_copy;
+ 	spdk_bs_blob_set_parent;
+diff --git a/module/bdev/lvol/Makefile b/module/bdev/lvol/Makefile
+index 9283c00..1e4b59c 100644
+--- a/module/bdev/lvol/Makefile
++++ b/module/bdev/lvol/Makefile
+@@ -10,7 +10,7 @@ SO_VER := 8
+ SO_MINOR := 0
+ 
+ CFLAGS += -I$(SPDK_ROOT_DIR)/module/bdev/tier
+-C_SRCS = vbdev_lvol.c vbdev_lvol_rpc.c vbdev_lvol_ranges_rpc.c vbdev_lvol_tier_rpc.c vbdev_lvol_quiesce_rpc.c
++C_SRCS = vbdev_lvol.c vbdev_lvol_rpc.c vbdev_lvol_ranges_rpc.c vbdev_lvol_tier_rpc.c vbdev_lvol_quiesce_rpc.c vbdev_lvol_inflate_rpc.c
+ LIBNAME = bdev_lvol
+ 
+ SPDK_MAP_FILE = $(SPDK_ROOT_DIR)/mk/spdk_blank.map
+diff --git a/module/bdev/lvol/vbdev_lvol_inflate_rpc.c b/module/bdev/lvol/vbdev_lvol_inflate_rpc.c
+new file mode 100644
+index 0000000..a35eff3
+--- /dev/null
++++ b/module/bdev/lvol/vbdev_lvol_inflate_rpc.c
+@@ -0,0 +1,112 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Evariops.
++ *   All rights reserved.
++ *
++ *   Evariops 0121: bdev_lvol_inflate and bdev_lvol_decouple_parent answer once the last cluster is
++ *   copied, half an hour later for a large layer. A caller that keeps one change of a store in
++ *   flight can ask nothing else of it for as long. This copies some clusters and answers; the
++ *   caller asks again, from where it stopped, until the answer says that it is complete.
++ */
++
++#include "spdk/rpc.h"
++#include "spdk/util.h"
++#include "spdk/string.h"
++#include "spdk/blob.h"
++#include "spdk/bdev.h"
++#include "spdk/log.h"
++#include "vbdev_lvol.h"
++
++#define RPC_INFLATE_DEFAULT_MAX	32u
++#define RPC_INFLATE_HARD_MAX	4096u
++
++struct rpc_lvol_inflate_step {
++	char				*name;
++	uint32_t			max_clusters;
++	struct spdk_blob_inflate_step	step;
++	struct spdk_io_channel		*channel;
++	struct spdk_jsonrpc_request	*request;
++};
++
++static const struct spdk_json_object_decoder rpc_lvol_inflate_step_decoders[] = {
++	{"name", offsetof(struct rpc_lvol_inflate_step, name), spdk_json_decode_string},
++	{"decouple", offsetof(struct rpc_lvol_inflate_step, step.decouple), spdk_json_decode_bool, true},
++	{"start_cluster", offsetof(struct rpc_lvol_inflate_step, step.cluster), spdk_json_decode_uint64, true},
++	{"max_clusters", offsetof(struct rpc_lvol_inflate_step, max_clusters), spdk_json_decode_uint32, true},
++};
++
++static void
++inflate_step_free(struct rpc_lvol_inflate_step *req)
++{
++	free(req->name);
++	free(req);
++}
++
++static void
++inflate_step_done(void *cb_arg, int bserrno)
++{
++	struct rpc_lvol_inflate_step *req = cb_arg;
++	struct spdk_json_write_ctx *w;
++
++	spdk_bs_free_io_channel(req->channel);
++	if (bserrno != 0) {
++		spdk_jsonrpc_send_error_response(req->request, bserrno, spdk_strerror(-bserrno));
++		inflate_step_free(req);
++		return;
++	}
++
++	w = spdk_jsonrpc_begin_result(req->request);
++	spdk_json_write_object_begin(w);
++	spdk_json_write_named_bool(w, "complete", req->step.complete);
++	spdk_json_write_named_uint64(w, "next_cluster", req->step.complete ? 0 : req->step.cluster);
++	spdk_json_write_named_uint64(w, "copied_clusters", req->step.copied);
++	spdk_json_write_object_end(w);
++	spdk_jsonrpc_end_result(req->request, w);
++	inflate_step_free(req);
++}
++
++static void
++rpc_bdev_lvol_inflate_step(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
++{
++	struct rpc_lvol_inflate_step *req;
++	struct spdk_bdev *bdev;
++	struct spdk_lvol *lvol;
++
++	req = calloc(1, sizeof(*req));
++	if (req == NULL) {
++		spdk_jsonrpc_send_error_response(request, -ENOMEM, spdk_strerror(ENOMEM));
++		return;
++	}
++	req->request = request;
++	req->max_clusters = RPC_INFLATE_DEFAULT_MAX;
++	if (spdk_json_decode_object(params, rpc_lvol_inflate_step_decoders,
++				    SPDK_COUNTOF(rpc_lvol_inflate_step_decoders), req)) {
++		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
++						 "spdk_json_decode_object failed");
++		goto invalid;
++	}
++	if (req->max_clusters == 0) {
++		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
++						 "max_clusters must be 1 at least");
++		goto invalid;
++	}
++	req->step.max_clusters = spdk_min(req->max_clusters, RPC_INFLATE_HARD_MAX);
++
++	bdev = spdk_bdev_get_by_name(req->name);
++	if (bdev == NULL || (lvol = vbdev_lvol_get_from_bdev(bdev)) == NULL) {
++		spdk_jsonrpc_send_error_response(request, -ENODEV, spdk_strerror(ENODEV));
++		goto invalid;
++	}
++	req->channel = spdk_bs_alloc_io_channel(lvol->lvol_store->blobstore);
++	if (req->channel == NULL) {
++		spdk_jsonrpc_send_error_response(request, -ENOMEM, spdk_strerror(ENOMEM));
++		goto invalid;
++	}
++
++	spdk_bs_inflate_blob_step(lvol->lvol_store->blobstore, req->channel, spdk_blob_get_id(lvol->blob),
++				  &req->step, inflate_step_done, req);
++	return;
++
++invalid:
++	inflate_step_free(req);
++}
++SPDK_RPC_REGISTER("bdev_lvol_inflate_step", rpc_bdev_lvol_inflate_step, SPDK_RPC_RUNTIME)
+diff --git a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+index 3c49401..decd69b 100644
+--- a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+@@ -45,6 +45,7 @@ ut_blob_unfreeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *c
+ #include "bdev/lvol/vbdev_lvol_tier_rpc.c"
+ #undef spdk_blob_unfreeze_io
+ #include "bdev/lvol/vbdev_lvol_ranges_rpc.c"
++#include "bdev/lvol/vbdev_lvol_inflate_rpc.c"
+ 
+ DEFINE_STUB(spdk_memory_domain_memzero, int, (struct spdk_memory_domain *src_domain,
+ 		void *src_domain_ctx, struct iovec *iov, uint32_t iovcnt, void (*cpl_cb)(void *, int),
+@@ -1219,6 +1220,47 @@ map_is_read_in_bounded_steps(void)
+ 	g_lvol_bdev.blockcnt = UT_NUM_CLUSTERS * UT_CLUSTER_BLOCKS;
+ }
+ 
++/*
++ * Evariops 0121: a volume is detached from its snapshot by calls that each copy a few clusters. One
++ * call for the whole layer kept the operator's other changes of the store waiting to its end.
++ */
++static void
++inflate_answers_after_each_step(void)
++{
++	static struct spdk_jsonrpc_request req;
++	uint64_t next = 0, copied = 0;
++	uint32_t calls = 0;
++
++	CU_ASSERT(ut_host_write(0, 5 * UT_CLUSTER_BLOCKS, 'A') == 0);
++	spdk_bs_create_snapshot(g_bs, g_blobid, NULL, ut_blob_id_complete, &(spdk_blob_id) {0});
++	poll_threads();
++	SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
++
++	do {
++		ut_rpc(&req, rpc_bdev_lvol_inflate_step, "{\"name\":\"lvs/v\",\"decouple\":true,"
++		       "\"start_cluster\":%" PRIu64 ",\"max_clusters\":2}", next);
++		SPDK_CU_ASSERT_FATAL(req.done && req.error == 0);
++		next = ut_result_u64(&req, "next_cluster");
++		copied += ut_result_u64(&req, "copied_clusters");
++		calls++;
++		CU_ASSERT(ut_host_write(calls * UT_CLUSTER_BLOCKS, 8, 'B') == 0);
++	} while (strstr(req.result, "\"complete\":false") != NULL && calls < 10);
++	CU_ASSERT(calls == 3 && copied == 5 && next == 0);
++	CU_ASSERT(!spdk_blob_is_clone(g_blob));
++	CU_ASSERT(ut_host_verify(0, UT_CLUSTER_BLOCKS, 'A') == 0);
++	CU_ASSERT(ut_host_verify(4 * UT_CLUSTER_BLOCKS, UT_CLUSTER_BLOCKS, 'A') == 0);
++
++	ut_rpc(&req, rpc_bdev_lvol_inflate_step, "{\"name\":\"lvs/v\",\"decouple\":%s}", "true");
++	CU_ASSERT(req.done && req.error == -EINVAL);
++	ut_rpc(&req, rpc_bdev_lvol_inflate_step, "{\"name\":\"lvs/v\",\"max_clusters\":%u}", 0);
++	CU_ASSERT(req.done && req.error == SPDK_JSONRPC_ERROR_INVALID_PARAMS);
++	ut_rpc(&req, rpc_bdev_lvol_inflate_step, "{\"name\":\"%s\"}", "lvs/w");
++	CU_ASSERT(req.done && req.error == -ENODEV);
++	ut_rpc(&req, rpc_bdev_lvol_inflate_step, "{\"name\":\"%s\"}", "lvs/v");
++	CU_ASSERT(req.done && req.error == 0 && strstr(req.result, "\"complete\":true") != NULL);
++	CU_ASSERT(!spdk_blob_is_thin_provisioned(g_blob));
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -1240,6 +1282,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, map_is_read_in_bounded_steps);
+ 	CU_ADD_TEST(suite, relocate_without_memory_releases_the_volume);
+ 	CU_ADD_TEST(suite, remap_batch_refuses_a_cluster_named_twice);
++	CU_ADD_TEST(suite, inflate_answers_after_each_step);
+ 
+ 	allocate_threads(2);
+ 	set_thread(0);
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 84ce970..db127e3 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -8228,6 +8228,162 @@ blob_inflate_rw(void)
+ 	_blob_inflate_rw(true);
+ }
+ 
++/*
++ * Evariops 0121: an inflate or a decouple of N clusters at a time. It leaves the data and the map
++ * the whole call leaves, whatever the host and the snapshots did between two steps.
++ */
++static void
++_blob_inflate_by_steps(bool decouple)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	struct spdk_io_channel *channel;
++	struct spdk_blob_inflate_step step = { .decouple = decouple, .max_clusters = 2 };
++	spdk_blob_id blobid, snapshotid;
++	uint64_t per_cluster = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
++	uint64_t cluster_sz = spdk_bs_get_cluster_size(bs);
++	uint64_t steps = 0, copied = 0, free_clusters, i;
++	uint8_t *payload, *expected;
++
++	channel = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(channel != NULL);
++	payload = malloc(10 * cluster_sz);
++	expected = calloc(10, cluster_sz);
++	SPDK_CU_ASSERT_FATAL(payload != NULL && expected != NULL);
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.num_clusters = 10;
++	opts.thin_provision = true;
++	blob = ut_blob_create_and_open(bs, &opts);
++	blobid = spdk_blob_get_id(blob);
++
++	/* The parent holds clusters 0 to 5, the clone cluster 1. */
++	memset(expected, 0xA5, 6 * cluster_sz);
++	spdk_blob_io_write(blob, channel, expected, 0, 6 * per_cluster, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_bs_create_snapshot(bs, blobid, NULL, blob_op_with_id_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	snapshotid = g_blobid;
++	memset(expected + cluster_sz, 0x5A, cluster_sz);
++	spdk_blob_io_write(blob, channel, expected + cluster_sz, per_cluster, per_cluster,
++			   blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	free_clusters = spdk_bs_free_cluster_count(bs);
++
++	do {
++		spdk_bs_inflate_blob_step(bs, channel, blobid, &step, blob_op_complete, NULL);
++		poll_threads();
++		SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
++		CU_ASSERT(step.copied <= step.max_clusters);
++		copied += step.copied;
++		steps++;
++		CU_ASSERT(blob->locked_operation_in_progress == false);
++		if (step.complete) {
++			break;
++		}
++		/* Still a clone, and the host is served: a write to a cluster not copied yet. */
++		CU_ASSERT(blob->parent_id == snapshotid);
++		CU_ASSERT(step.copied == step.max_clusters);
++		if (steps == 1) {
++			CU_ASSERT(step.cluster == 3);
++			memset(expected + 5 * cluster_sz, 0x77, cluster_sz);
++			spdk_blob_io_write(blob, channel, expected + 5 * cluster_sz, 5 * per_cluster,
++					   per_cluster, blob_op_complete, NULL);
++			poll_threads();
++			CU_ASSERT(g_bserrno == 0);
++		}
++	} while (steps < 20);
++
++	/* 0, 2, 3 and 4 were copied, and 6 to 9 zeroed when the blob is inflated: the host wrote 5. */
++	CU_ASSERT(step.complete);
++	CU_ASSERT(copied == (decouple ? 4 : 8));
++	CU_ASSERT(steps == (decouple ? 2 : 4));
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - copied - 1);
++	CU_ASSERT(blob->parent_id == SPDK_BLOBID_INVALID);
++	CU_ASSERT(spdk_blob_is_thin_provisioned(blob) == decouple);
++
++	spdk_bs_delete_blob(bs, snapshotid, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_blob_io_read(blob, channel, payload, 0, 10 * per_cluster, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	for (i = 0; i < 10; i++) {
++		CU_ASSERT(memcmp(payload + i * cluster_sz, expected + i * cluster_sz, cluster_sz) == 0);
++	}
++
++	/* Nothing is left of it: an inflate says so, a decouple has no parent to leave. */
++	step.cluster = 0;
++	spdk_bs_inflate_blob_step(bs, channel, blobid, &step, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == (decouple ? -EINVAL : 0));
++	CU_ASSERT(step.copied == 0 && step.complete == !decouple);
++
++	step.max_clusters = 0;
++	spdk_bs_inflate_blob_step(bs, channel, blobid, &step, blob_op_complete, NULL);
++	CU_ASSERT(g_bserrno == -EINVAL);
++
++	free(payload);
++	free(expected);
++	spdk_bs_free_io_channel(channel);
++	poll_threads();
++	ut_blob_close_and_delete(bs, blob);
++}
++
++/* A discard gives back a cluster that an earlier step made: the blob would end thick with a hole. */
++static void
++_blob_inflate_steps_and_a_discard(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	struct spdk_io_channel *channel;
++	struct spdk_blob_inflate_step step = { .max_clusters = 9 };
++	spdk_blob_id blobid;
++	uint64_t per_cluster = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
++
++	channel = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(channel != NULL);
++	ut_spdk_blob_opts_init(&opts);
++	opts.num_clusters = 10;
++	opts.thin_provision = true;
++	blob = ut_blob_create_and_open(bs, &opts);
++	blobid = spdk_blob_get_id(blob);
++
++	spdk_bs_inflate_blob_step(bs, channel, blobid, &step, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(!step.complete && step.cluster == 9);
++
++	spdk_blob_io_unmap(blob, channel, 0, per_cluster, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 8);
++
++	spdk_bs_inflate_blob_step(bs, channel, blobid, &step, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(step.complete && step.copied == 2);
++	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 10);
++	CU_ASSERT(spdk_blob_is_thin_provisioned(blob) == false);
++
++	spdk_bs_free_io_channel(channel);
++	poll_threads();
++	ut_blob_close_and_delete(bs, blob);
++}
++
++static void
++blob_inflate_by_steps(void)
++{
++	_blob_inflate_by_steps(false);
++	_blob_inflate_by_steps(true);
++	_blob_inflate_steps_and_a_discard();
++}
++
+ static void
+ blob_inflate_unmap(void)
+ {
+@@ -12763,6 +12919,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite, blob_create_snapshot_power_failure);
+ 		CU_ADD_TEST(suite_bs, blob_inflate_rw);
+ 		CU_ADD_TEST(suite_bs, blob_inflate_unmap);
++		CU_ADD_TEST(suite_bs, blob_inflate_by_steps);
+ 		CU_ADD_TEST(suite_bs, blob_snapshot_freeze_io);
+ 		CU_ADD_TEST(suite_bs, blob_operation_split_rw);
+ 		CU_ADD_TEST(suite_bs, blob_operation_split_rw_iov);

@@ -1,0 +1,200 @@
+diff --git a/lib/ublk/ublk.c b/lib/ublk/ublk.c
+index 0a9a991..b31859c 100644
+--- a/lib/ublk/ublk.c
++++ b/lib/ublk/ublk.c
+@@ -2564,7 +2564,6 @@ ublk_submit_bdev_io(struct ublk_queue *q, struct ublk_io *io)
+  * user copy moves them, for a layer that needs the data in hand: the ublk-zc domain's pull,
+  * push and memzero. One vectored read or write of the char device per domain iovec, on the
+  * request's ring; answered once all have completed with all their bytes. */
+-#define UBLK_ZC_COPY_MAX_IOVS	64
+ #define UBLK_ZC_ZEROES_BYTES	(64 * 1024)
+ 
+ static uint8_t g_ublk_zeroes[UBLK_ZC_ZEROES_BYTES] __attribute__((aligned(4096)));
+@@ -2577,9 +2576,10 @@ struct ublk_zc_copy {
+ 	int				rc;
+ 	uint64_t			expected;
+ 	uint64_t			done;
+-	/* The local side of each domain iovec, sliced: segment i is iovs[start[i]..start[i+1]). */
+-	struct iovec			iovs[UBLK_ZC_COPY_MAX_IOVS];
+-	uint32_t			start[UBLK_ZC_COPY_MAX_IOVS + 1];
++	/* The local side of each domain iovec, sliced: segment i is iovs[start[i]..start[i+1]).
++	 * start follows iovs. */
++	uint32_t			*start;
++	struct iovec			iovs[];
+ };
+ 
+ static void
+@@ -2606,9 +2606,26 @@ ublk_zc_copy_done(struct spdk_ublk_zc_op *op, int32_t res)
+ 	cpl_cb(cpl_cb_arg, rc);
+ }
+ 
++/* How many slices the copy takes at most: a slice ends with a domain iovec or with a local one. */
++static size_t
++ublk_zc_copy_max_slices(const struct iovec *dom_iov, uint32_t dom_iovcnt,
++			const struct iovec *local_iov, uint32_t local_iovcnt)
++{
++	size_t slices = (size_t)dom_iovcnt + local_iovcnt;
++	uint32_t d;
++
++	for (d = 0; local_iov == NULL && d < dom_iovcnt; d++) {
++		slices += dom_iov[d].iov_len / UBLK_ZC_ZEROES_BYTES;
++	}
++
++	return slices;
++}
++
+ /* Slices the local iovecs (or, with local NULL, the zero buffer) along the domain iovecs, then
+  * prepares the reads (pages to local) or writes (local to pages) of the char device. Nothing is
+- * prepared unless all can be. */
++ * prepared unless all can be. Evariops 0120: -ENOMEM is what passes, room on the ring or memory:
++ * the bdev layer tries the I/O again until it does. More than 64 slices said so too, and the I/O
++ * never ended. */
+ static int
+ ublk_zc_copy(void *domain_ctx, bool to_pages, struct iovec *dom_iov, uint32_t dom_iovcnt,
+ 	     struct iovec *local_iov, uint32_t local_iovcnt, spdk_memory_domain_data_cpl_cb cpl_cb,
+@@ -2620,25 +2637,33 @@ ublk_zc_copy(void *domain_ctx, bool to_pages, struct iovec *dom_iov, uint32_t do
+ 	struct io_uring_sqe *sqe;
+ 	uint32_t d, used = 0, local_idx = 0;
+ 	uint64_t local_off = 0, len, n, avail, pos;
++	size_t slices;
+ 
+-	if (dom_iovcnt == 0 || dom_iovcnt > UBLK_ZC_COPY_MAX_IOVS ||
+-	    io_uring_sq_space_left(&q->ring) < dom_iovcnt) {
++	if (dom_iovcnt == 0 || dom_iovcnt > q->ring.sq.ring_entries) {
++		return -EINVAL;
++	}
++	if (io_uring_sq_space_left(&q->ring) < dom_iovcnt) {
+ 		return -ENOMEM;
+ 	}
+-	copy = calloc(1, sizeof(*copy));
++	slices = ublk_zc_copy_max_slices(dom_iov, dom_iovcnt, local_iov, local_iovcnt);
++	copy = calloc(1, sizeof(*copy) + slices * sizeof(copy->iovs[0]) +
++		      (dom_iovcnt + 1) * sizeof(copy->start[0]));
+ 	if (copy == NULL) {
+ 		return -ENOMEM;
+ 	}
++	copy->start = (uint32_t *)&copy->iovs[slices];
+ 
+ 	for (d = 0; d < dom_iovcnt; d++) {
+ 		copy->start[d] = used;
+ 		len = dom_iov[d].iov_len;
+ 		copy->expected += len;
+ 		while (len > 0) {
+-			if (used == UBLK_ZC_COPY_MAX_IOVS) {
++			/* what one readv or writev takes */
++			if (used - copy->start[d] == IOV_MAX) {
+ 				free(copy);
+-				return -ENOMEM;
++				return -EINVAL;
+ 			}
++			assert(used < slices);
+ 			if (local_iov == NULL) {
+ 				n = spdk_min(len, (uint64_t)UBLK_ZC_ZEROES_BYTES);
+ 				copy->iovs[used].iov_base = g_ublk_zeroes;
+diff --git a/test/unit/lib/ublk/ublk.c/ublk_drv_fake.c b/test/unit/lib/ublk/ublk.c/ublk_drv_fake.c
+index fa10adc..d90b4b4 100644
+--- a/test/unit/lib/ublk/ublk.c/ublk_drv_fake.c
++++ b/test/unit/lib/ublk/ublk.c/ublk_drv_fake.c
+@@ -89,7 +89,7 @@ struct fk_dev {
+ struct fk_copy {
+ 	struct fk_ring		*ring;
+ 	bool			to_kernel;
+-	struct iovec		iovs[8];
++	struct iovec		iovs[256];
+ 	int			iovcnt;
+ 	uint64_t		pos;
+ 	uint64_t		user_data;
+diff --git a/test/unit/lib/ublk/ublk.c/ublk_ut.c b/test/unit/lib/ublk/ublk.c/ublk_ut.c
+index 09f09d9..d951e55 100644
+--- a/test/unit/lib/ublk/ublk.c/ublk_ut.c
++++ b/test/unit/lib/ublk/ublk.c/ublk_ut.c
+@@ -787,6 +787,81 @@ test_quiesce_waits_for_user_copies(void)
+ 	ut_stop();
+ }
+ 
++static void
++ut_copied(void *arg, int rc)
++{
++	*(int *)arg = rc;
++}
++
++/* Evariops 0120: a request's pages are copied to and from local memory in as many parts as it is
++ * in. Refused as if memory lacked, a copy in more than 64 was tried again for ever. */
++static void
++test_copy_in_many_parts(void)
++{
++	const uint32_t bytes = 512 * 512, parts = 128;
++	struct iovec pages = { (void *)(uintptr_t)SPDK_UBLK_ZC_ADDR_BASE, bytes }, *local, many[64];
++	struct ublk_io *io;
++	struct fk_req *req;
++	uint8_t *buf;
++	uint32_t i;
++	int rc;
++
++	ut_start("{}");
++	ut_start_disk();
++	g_ut.hold = true;
++	req = fk_submit(1, 0, UBLK_IO_OP_WRITE, 0, bytes / 512);
++	for (i = 0; i < bytes; i++) {
++		req->data[i] = (uint8_t)(i * 7 + i / 512);
++	}
++	ut_run(5);
++	SPDK_CU_ASSERT_FATAL(!TAILQ_EMPTY(&g_ut.ios));
++	io = TAILQ_FIRST(&g_ut.ios)->cb_arg;
++
++	buf = calloc(1, bytes);
++	local = calloc(parts, sizeof(*local));
++	SPDK_CU_ASSERT_FATAL(buf != NULL && local != NULL);
++	for (i = 0; i < parts; i++) {
++		local[i].iov_base = buf + i * (bytes / parts);
++		local[i].iov_len = bytes / parts;
++	}
++	rc = -EINPROGRESS;
++	CU_ASSERT(ublk_zc_pull(NULL, &io->zc_ctx, &pages, 1, local, parts, ut_copied, &rc) == 0);
++	ut_run(5);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(memcmp(buf, req->data, bytes) == 0);
++
++	memset(buf, 0x5a, bytes);
++	rc = -EINPROGRESS;
++	CU_ASSERT(ublk_zc_push(NULL, &io->zc_ctx, &pages, 1, local, parts, ut_copied, &rc) == 0);
++	ut_run(5);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(memcmp(buf, req->data, bytes) == 0);
++
++	memset(buf, 0, bytes);
++	rc = -EINPROGRESS;
++	CU_ASSERT(ublk_zc_memzero(NULL, &io->zc_ctx, &pages, 1, ut_copied, &rc) == 0);
++	ut_run(5);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(memcmp(buf, req->data, bytes) == 0);
++
++	/* more pieces of the request than the ring holds: not for want of memory */
++	for (i = 0; i < SPDK_COUNTOF(many); i++) {
++		many[i].iov_base = (uint8_t *)pages.iov_base + i * 512;
++		many[i].iov_len = 512;
++	}
++	CU_ASSERT(ublk_zc_memzero(NULL, &io->zc_ctx, many, SPDK_COUNTOF(many), ut_copied,
++				  &rc) == -EINVAL);
++
++	g_ut.hold = false;
++	ut_complete_io(true);
++	ut_run(5);
++	CU_ASSERT(req->done);
++	free(local);
++	free(buf);
++	ut_stop_disk();
++	ut_stop();
++}
++
+ /* A recovery that fails, at any step, leaves the device and its requests to the next one: it is the
+  * only copy of what its consumers wrote and were not answered for. */
+ static void
+@@ -1208,6 +1283,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_recovery_refuses_another_offset);
+ 	CU_ADD_TEST(suite, test_resize);
+ 	CU_ADD_TEST(suite, test_quiesce_waits_for_user_copies);
++	CU_ADD_TEST(suite, test_copy_in_many_parts);
+ 	CU_ADD_TEST(suite, test_failed_recovery_leaves_the_device);
+ 	CU_ADD_TEST(suite, test_recovery_of_a_live_device);
+ 	CU_ADD_TEST(suite, test_recovery_interrupted);

@@ -1,0 +1,152 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index a9047e0..eebf456 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -3273,7 +3273,8 @@ blob_write_copy_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	uint32_t cluster_number;
+ 
+ 	if (bserrno) {
+-		/* The write failed, so jump to the final completion handler */
++		/* Evariops 0101: the cluster was never handed to the blob, it goes back to the pool. */
++		blob_insert_cluster_revert(ctx);
+ 		bs_sequence_finish(seq, bserrno);
+ 		return;
+ 	}
+@@ -3290,7 +3291,8 @@ blob_write_copy(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
+ 
+ 	if (bserrno != 0) {
+-		/* The read failed, so jump to the final completion handler */
++		/* Evariops 0101: a parent that cannot be read costs its clone no cluster per attempt. */
++		blob_insert_cluster_revert(ctx);
+ 		bs_sequence_finish(seq, bserrno);
+ 		return;
+ 	}
+@@ -3343,21 +3345,6 @@ blob_op_covers_cluster(struct spdk_blob *blob, spdk_bs_user_op_t *op, uint64_t c
+ 	       args->offset + args->length >= cluster_start_io_unit + bs_io_units_per_cluster(blob);
+ }
+ 
+-static void
+-blob_zero_fill_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+-{
+-	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
+-
+-	if (bserrno) {
+-		/* The cluster was never handed to the blob: it goes back to the pool. */
+-		blob_insert_cluster_revert(ctx);
+-		bs_sequence_finish(seq, bserrno);
+-		return;
+-	}
+-
+-	blob_write_copy_cpl(seq, cb_arg, 0);
+-}
+-
+ static void
+ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 			     struct spdk_io_channel *_ch,
+@@ -3445,9 +3432,7 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 
+ 	ctx->seq = bs_sequence_start_blob(_ch, &cpl, blob);
+ 	if (!ctx->seq) {
+-		spdk_spin_lock(&blob->bs->used_lock);
+-		bs_release_cluster(blob->bs, ctx->new_cluster);
+-		spdk_spin_unlock(&blob->bs->used_lock);
++		blob_insert_cluster_revert(ctx);
+ 		spdk_free(ctx->buf);
+ 		free(ctx);
+ 		bs_user_op_abort(op, -ENOMEM);
+@@ -3480,7 +3465,7 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 		 * wrote. The cluster is cleared before the blob sees it.
+ 		 */
+ 		bs_sequence_write_zeroes_dev(ctx->seq, bs_cluster_to_lba(blob->bs, ctx->new_cluster),
+-					     bs_cluster_to_lba(blob->bs, 1), blob_zero_fill_cpl, ctx);
++					     bs_cluster_to_lba(blob->bs, 1), blob_write_copy_cpl, ctx);
+ 	}
+ }
+ 
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 91b5d67..1c606ef 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -6354,6 +6354,73 @@ blob_relocate_frees_old_cluster_once_extent_is_durable(void)
+ 	g_ut_durable = NULL;
+ }
+ 
++/*
++ * Evariops 0101: a copy-on-write whose read of the parent fails, then whose write of the copy does,
++ * leaves the store as many free clusters as before: the host retries, and each attempt cost one.
++ */
++static void
++blob_failed_cow_costs_no_cluster(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob *blob;
++	struct spdk_io_channel *channel;
++	struct spdk_blob_opts opts;
++	struct spdk_power_failure_thresholds thresholds = {};
++	spdk_blob_id snapid;
++	uint64_t free_clusters;
++	uint8_t payload[4 * BLOCKLEN];
++
++	channel = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(channel != NULL);
++	ut_spdk_blob_opts_init(&opts);
++	opts.thin_provision = true;
++	opts.num_clusters = 5;
++	blob = ut_blob_create_and_open(bs, &opts);
++	memset(payload, 0xE5, sizeof(payload));
++	spdk_blob_io_write(blob, channel, payload, 0, 4, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_bs_create_snapshot(bs, spdk_blob_get_id(blob), NULL, blob_op_with_id_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	snapid = g_blobid;
++
++	/* What bdev_blob gives over a bdev that does not copy by itself: uring, aio. */
++	bs->dev->copy = NULL;
++	free_clusters = spdk_bs_free_cluster_count(bs);
++
++	thresholds.read_threshold = 1;
++	dev_set_power_failure_thresholds(thresholds);
++	spdk_blob_io_write(blob, channel, payload, 0, 1, blob_op_complete, NULL);
++	poll_threads();
++	dev_reset_power_failure_event();
++	CU_ASSERT(g_bserrno == -EIO);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++
++	thresholds.read_threshold = 0;
++	thresholds.write_threshold = 1;
++	dev_set_power_failure_thresholds(thresholds);
++	spdk_blob_io_write(blob, channel, payload, 0, 1, blob_op_complete, NULL);
++	poll_threads();
++	dev_reset_power_failure_event();
++	CU_ASSERT(g_bserrno == -EIO);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 0);
++
++	/* And the write goes through once the disk does. */
++	spdk_blob_io_write(blob, channel, payload, 0, 1, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 1);
++
++	spdk_bs_free_io_channel(channel);
++	poll_threads();
++	ut_blob_close_and_delete(bs, blob);
++	spdk_bs_delete_blob(bs, snapid, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++}
++
+ /* Evariops 0091: a device that writes one LBA, and reports a failure for it that many times. */
+ static uint32_t g_ut_failing_writes;
+ 
+@@ -12424,6 +12491,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_claim_window_is_checked);
+ 		CU_ADD_TEST(suite_bs, blob_relocate_commit_compares_and_swaps);
+ 		CU_ADD_TEST(suite_bs, blob_relocate_frees_old_cluster_once_extent_is_durable);
++		CU_ADD_TEST(suite_bs, blob_failed_cow_costs_no_cluster);
+ 		CU_ADD_TEST(suite_bs, blob_relocate_commit_failure_restores_the_extent);
+ 		CU_ADD_TEST(suite_bs, blob_delete_is_durable_before_its_clusters_are_reused);
+ 		CU_ADD_TEST(suite_bs, blob_lost_cluster_io);
