@@ -56,6 +56,7 @@ static struct shared {
 	int no_quiesce_answer;
 	int dies_on_write;
 	int driver_zero_copy, disk_zero_copy;
+	int cuts_escapes;	/* its answers come in two parts, cut inside an escape */
 } *S;
 
 static int g_checks, g_failures;
@@ -345,6 +346,8 @@ tgt_main(const char *mask, const char *sock)
 		_exit(3);
 	}
 	for (;;) {
+		char *cut;
+
 		fd = accept(lfd, NULL, NULL);
 		while ((got = read(fd, req, sizeof(req) - 1)) > 0) {
 			req[got] = '\0';
@@ -355,6 +358,16 @@ tgt_main(const char *mask, const char *sock)
 			} else {
 				snprintf(answer, sizeof(answer), "{\"jsonrpc\":\"2.0\",\"id\":%llu,\"error\":"
 					 "{\"code\":%d,\"message\":\"no\"}}", number(req, "\"id\""), rc);
+			}
+			if (S->cuts_escapes) {
+				answer[strlen(answer) - 1] = '\0';
+				strcat(answer, ",\"note\":\"a \\\" quoted\"}");
+				cut = strrchr(answer, '\\') + 1;
+				if (write(fd, answer, cut - answer) < 0) {
+					break;
+				}
+				usleep(5000);
+				memmove(answer, cut, strlen(cut) + 1);
 			}
 			if (write(fd, answer, strlen(answer)) < 0) {
 				break;
@@ -664,6 +677,17 @@ test_a_target_that_does_not_answer(void)
 	CHECK(!running(S->tgt));
 }
 
+/* An answer comes in as many reads as the socket makes of it. */
+static void
+test_an_answer_cut_inside_an_escape(void)
+{
+	setup();
+	S->cuts_escapes = 1;
+	CHECK(phase("create") == 0);
+	CHECK(phase("takeover") == 0);
+	CHECK(phase("return") == 0);
+}
+
 /* A reactor polls its core without a pause: not the first one, where an spdk_tgt in service has its
  * own by default, and behind whatever else runs there. */
 static void
@@ -701,6 +725,7 @@ main(void)
 		{ "the_proofs_own_disks", test_the_proofs_own_disks },
 		{ "a_target_that_dies_during_io", test_a_target_that_dies_during_io },
 		{ "a_target_that_does_not_answer", test_a_target_that_does_not_answer },
+		{ "an_answer_cut_inside_an_escape", test_an_answer_cut_inside_an_escape },
 		{ "the_core_it_takes", test_the_core_it_takes },
 	};
 	char cmd[128];
