@@ -41,6 +41,8 @@ ghcr.io/evariops/spdk:v26.09     ← floating, follows the latest patch
 ghcr.io/evariops/spdk:latest     ← floating, follows the latest release
 ```
 
+A version with a suffix (`v26.09.6-rc1`) moves neither of them.
+
 The version scheme is **`v<upstream>.<patch>`** where the patch number tracks our rebuilds (Dockerfile changes, dependency bumps) of the same upstream release.
 
 > Git tags follow the convention `spdk/v26.09.0`.
