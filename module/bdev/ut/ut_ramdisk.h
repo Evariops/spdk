@@ -136,14 +136,21 @@ ut_disk_io_type_supported(void *ctx, enum spdk_bdev_io_type type)
 static void
 ut_disk_execute(struct ut_disk *d, struct spdk_bdev_io *io)
 {
-	uint8_t *p = d->data + io->u.bdev.offset_blocks * UT_BLOCKLEN;
-	uint64_t len = io->u.bdev.num_blocks * UT_BLOCKLEN;
+	uint64_t len;
+	uint8_t *p;
 	int i;
 
 	if (d->fail[io->type]) {
 		spdk_bdev_io_complete(io, SPDK_BDEV_IO_STATUS_FAILED);
 		return;
 	}
+	if (io->type == SPDK_BDEV_IO_TYPE_RESET) {
+		/* it has no range */
+		spdk_bdev_io_complete(io, SPDK_BDEV_IO_STATUS_SUCCESS);
+		return;
+	}
+	p = d->data + io->u.bdev.offset_blocks * UT_BLOCKLEN;
+	len = io->u.bdev.num_blocks * UT_BLOCKLEN;
 
 	switch (io->type) {
 	case SPDK_BDEV_IO_TYPE_READ:
@@ -266,8 +273,9 @@ ut_disk_unplug(struct ut_disk *d)
 	poll_threads();
 }
 
+/* Grows the disk without polling the threads: whoever has it open is yet to hear of it. */
 static inline void
-ut_disk_grow(struct ut_disk *d, uint64_t num_blocks)
+ut_disk_grow_start(struct ut_disk *d, uint64_t num_blocks)
 {
 	uint64_t old = d->bdev.blockcnt;
 
@@ -278,6 +286,12 @@ ut_disk_grow(struct ut_disk *d, uint64_t num_blocks)
 	memset(d->data + old * UT_BLOCKLEN, 0, (num_blocks - old) * UT_BLOCKLEN);
 	memset(d->durable + old * UT_BLOCKLEN, 0, (num_blocks - old) * UT_BLOCKLEN);
 	CU_ASSERT(spdk_bdev_notify_blockcnt_change(&d->bdev, num_blocks) == 0);
+}
+
+static inline void
+ut_disk_grow(struct ut_disk *d, uint64_t num_blocks)
+{
+	ut_disk_grow_start(d, num_blocks);
 	poll_threads();
 }
 
