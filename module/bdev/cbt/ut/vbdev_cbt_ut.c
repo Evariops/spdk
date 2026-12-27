@@ -925,6 +925,31 @@ test_rebuild_guards_epoch(void)
 	cbt_teardown();
 }
 
+/* What the host wrote during the copy is left to the next one: the status says how much. */
+static void
+test_rebuild_status_says_what_is_left(void)
+{
+	struct cbt_rebuild_status st;
+	char id[CBT_REBUILD_ID_MAX];
+
+	cbt_setup();
+	freeze_delta(8, 40);
+	g_target->hold = true;
+	CU_ASSERT(bdev_cbt_start_rebuild("cbt0", "e1", "target", NULL, 0, 2, id) == 0);
+	poll_threads();
+	CU_ASSERT(ut_host_write(&g_host, 100 * CHUNK, 3 * CHUNK, 'n') == 0);
+	CU_ASSERT(bdev_cbt_get_rebuild_status(id, &st) == 0);
+	CU_ASSERT(st.state == CBT_REBUILD_RUNNING && st.residual_dirty_ratio == 0.0);
+	g_target->hold = false;
+	ut_disk_release(g_target, 0);
+	poll_threads();
+	CU_ASSERT(bdev_cbt_get_rebuild_status(id, &st) == 0);
+	CU_ASSERT(st.state == CBT_REBUILD_COMPLETED && st.chunks_copied == 40);
+	CU_ASSERT(st.residual_dirty_ratio == 3.0 / NUM_CHUNKS);
+	close_epoch("e1");
+	cbt_teardown();
+}
+
 /* An epoch without a dirty chunk ends within the start call: its id still answers. */
 static void
 test_rebuild_of_nothing(void)
@@ -1166,6 +1191,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_rebuild_submission_error);
 	CU_ADD_TEST(suite, test_rebuild_of_truncated_epoch);
 	CU_ADD_TEST(suite, test_rebuild_guards_epoch);
+	CU_ADD_TEST(suite, test_rebuild_status_says_what_is_left);
 	CU_ADD_TEST(suite, test_rebuild_of_nothing);
 	CU_ADD_TEST(suite, test_rebuild_bandwidth_limit);
 	CU_ADD_TEST(suite, test_rebuild_limit_added_later);

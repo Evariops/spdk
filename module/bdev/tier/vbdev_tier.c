@@ -1039,11 +1039,6 @@ vbdev_tier_destruct(void *ctx)
  * forever.
  * -------------------------------------------------------------------------- */
 
-struct tier_band_drain_ctx {
-	struct vbdev_tier	*t;
-	struct tier_band	*band;
-};
-
 /* Final step of a band drain — runs on the app thread once every reactor has put
  * its base channel (drain_refs == 0). The desc close itself is still gated on
  * desc_pins: a relocate/resync engine submitting on this desc defers it to the
@@ -1097,17 +1092,17 @@ tier_band_drain_release(struct tier_band *band)
 static void
 tier_band_drain_ch_iter(struct spdk_io_channel_iter *i)
 {
-	struct tier_band_drain_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
+	struct tier_band *band = spdk_io_channel_iter_get_ctx(i);
 	struct spdk_io_channel *_ch = spdk_io_channel_iter_get_channel(i);
 	struct tier_io_channel *tch = spdk_io_channel_get_ctx(_ch);
-	uint32_t id = ctx->band->band_id;
+	uint32_t id = band->band_id;
 
 	if (id < TIER_MAX_BANDS && tch->base_ch[id] != NULL) {
 		if (tch->inflight[id] > 0) {
 			/* Legs in flight on this reactor — putting the channel now would
 			 * destroy it with io_outstanding > 0. Defer the put to the last
 			 * leg completion. */
-			__atomic_fetch_add(&ctx->band->drain_refs, 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&band->drain_refs, 1, __ATOMIC_RELAXED);
 			tch->drain_deferred[id] = true;
 		} else {
 			spdk_put_io_channel(tch->base_ch[id]);
@@ -1120,22 +1115,18 @@ tier_band_drain_ch_iter(struct spdk_io_channel_iter *i)
 static void
 tier_band_drain_done(struct spdk_io_channel_iter *i, int status)
 {
-	struct tier_band_drain_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
-	struct tier_band *band = ctx->band;
-
 	(void)status;
-	free(ctx);
 	/* Release the fan-out's own reference; if no reactor deferred, this is
 	 * the last one and the close runs now (we are on the app thread). */
-	tier_band_drain_release(band);
+	tier_band_drain_release(spdk_io_channel_iter_get_ctx(i));
 }
 
+/* Needs no memory: a disk that is unplugged is let go of whatever the state of the process.
+ * Fails only for a caller with a cb, on a band whose drain runs already. */
 static int
 tier_band_drain_and_close(struct vbdev_tier *t, struct tier_band *band,
 			  void (*cb)(void *cb_arg, int rc), void *cb_arg)
 {
-	struct tier_band_drain_ctx *ctx;
-
 	if (band->draining) {
 		/* One drain at a time per band; initiations are app-thread-only. The
 		 * in-flight drain finishes the job, but a second explicit-cb caller must
@@ -1150,17 +1141,11 @@ tier_band_drain_and_close(struct vbdev_tier *t, struct tier_band *band,
 		tier_band_try_close(band);
 		return 0;
 	}
-	ctx = calloc(1, sizeof(*ctx));
-	if (ctx == NULL) {
-		return -ENOMEM;
-	}
-	ctx->t = t;
-	ctx->band = band;
 	band->draining = true;
 	band->drain_cb = cb;
 	band->drain_cb_arg = cb_arg;
 	__atomic_store_n(&band->drain_refs, 1, __ATOMIC_RELAXED);
-	spdk_for_each_channel(t, tier_band_drain_ch_iter, ctx, tier_band_drain_done);
+	spdk_for_each_channel(t, tier_band_drain_ch_iter, band, tier_band_drain_done);
 	return 0;
 }
 
@@ -1218,9 +1203,8 @@ tier_base_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void 
 	 * than break the channel-before-desc ownership contract. */
 	if (t->sb_write_inflight || t->sb_write_queued) {
 		band->close_pending = true;
-	} else if (tier_band_drain_and_close(t, band, NULL, NULL) != 0) {
-		SPDK_ERRLOG("tier: cannot drain band %u after hot-remove (out of memory); "
-			    "desc left open\n", band->band_id);
+	} else {
+		tier_band_drain_and_close(t, band, NULL, NULL);
 	}
 }
 
@@ -1752,14 +1736,16 @@ static void
 tier_retire_persisted(void *cb_arg, int rc)
 {
 	struct tier_retire_ctx *ctx = cb_arg;
+	int drain_rc;
 
 	ctx->persist_rc = rc;
 	/* Drain the band's per-reactor channels BEFORE closing its desc. On a persist
 	 * failure we still drain+close, but report the error so the caller retries the
 	 * idempotent retire until the SB is durable. */
-	if (tier_band_drain_and_close(ctx->t, ctx->band, tier_retire_drained, ctx) != 0) {
+	drain_rc = tier_band_drain_and_close(ctx->t, ctx->band, tier_retire_drained, ctx);
+	if (drain_rc != 0) {
 		if (ctx->cb) {
-			ctx->cb(ctx->cb_arg, rc != 0 ? rc : -ENOMEM);
+			ctx->cb(ctx->cb_arg, rc != 0 ? rc : drain_rc);
 		}
 		free(ctx);
 	}
@@ -1910,10 +1896,7 @@ vbdev_tier_sb_fanout_idle(struct vbdev_tier *t)
 			continue;
 		}
 		b->close_pending = false;
-		if (tier_band_drain_and_close(t, b, NULL, NULL) != 0) {
-			SPDK_ERRLOG("tier: deferred drain of band %u failed (out of memory); "
-				    "desc left open\n", b->band_id);
-		}
+		tier_band_drain_and_close(t, b, NULL, NULL);
 	}
 	return false;
 }

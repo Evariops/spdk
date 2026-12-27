@@ -99,18 +99,26 @@ cbt_popcount_bitmap(const struct vbdev_cbt *cbt)
 	uint64_t tail = cbt->bitmap_size_bytes % 8;
 	uint64_t count = 0;
 
+	/* The reactors mark it meanwhile */
 	for (uint64_t i = 0; i < n; i++) {
-		uint64_t word;
-		memcpy(&word, src + i * 8, sizeof(word));
-		count += (uint64_t)__builtin_popcountll(word);
+		count += (uint64_t)__builtin_popcountll(__atomic_load_n((const uint64_t *)src + i,
+				__ATOMIC_RELAXED));
 	}
 	if (tail > 0) {
 		const uint8_t *rest = src + n * 8;
 		for (uint64_t i = 0; i < tail; i++) {
-			count += (uint64_t)__builtin_popcount(rest[i]);
+			count += (uint64_t)__builtin_popcount(__atomic_load_n(&rest[i], __ATOMIC_RELAXED));
 		}
 	}
 	return count;
+}
+
+static void
+cbt_copy_live_bitmap(uint8_t *dst, const struct vbdev_cbt *cbt)
+{
+	for (uint64_t i = 0; i < cbt->bitmap_size_bytes; i++) {
+		dst[i] = __atomic_load_n(&cbt->bitmap[i], __ATOMIC_RELAXED);
+	}
 }
 
 struct vbdev_cbt *
@@ -237,12 +245,10 @@ cbt_mark_dirty_bits(struct vbdev_cbt *cbt, uint64_t offset_blocks, uint64_t num_
 		uint8_t first_mask = (uint8_t)(0xFF << (chunk_start & 7));
 		__atomic_fetch_or(&cbt->bitmap[byte_start], first_mask, __ATOMIC_RELAXED);
 
-		uint64_t full_start = byte_start + 1;
-		uint64_t full_end   = byte_end;  /* exclusive */
-		if (full_end > full_start) {
-			/* A plain 0xFF store is safe here even against concurrent atomic
-			 * ORs on the same byte: those can only add bits. */
-			memset(&cbt->bitmap[full_start], 0xFF, full_end - full_start);
+		/* A store is safe here even against concurrent ORs on the same byte: those
+		 * can only add bits. */
+		for (uint64_t i = byte_start + 1; i < byte_end; i++) {
+			__atomic_store_n(&cbt->bitmap[i], 0xFF, __ATOMIC_RELAXED);
 		}
 
 		uint8_t last_mask = (uint8_t)(0xFF >> (7 - (chunk_end & 7)));
@@ -1358,7 +1364,7 @@ bdev_cbt_epoch_freeze(const char *cbt_name, const char *epoch_id)
 	} else {
 		/* Another epoch still consumes the accumulated live view — snapshot only.
 		 * Convergence is degraded (residual includes prior deltas) but correct. */
-		memcpy(ep->bitmap_frozen, cbt->bitmap, cbt->bitmap_size_bytes);
+		cbt_copy_live_bitmap(ep->bitmap_frozen, cbt);
 		ep->frozen_live_consumed = false;	/* live bitmap untouched */
 		SPDK_NOTICELOG("CBT: epoch_freeze '%s' without clear (other active epochs)\n",
 			       epoch_id);
@@ -2039,6 +2045,12 @@ cbt_rebuild_submit_next(struct cbt_rebuild_ctx *ctx)
 				ctx->throttle_poller = SPDK_POLLER_REGISTER(
 						cbt_rebuild_throttle_poller_fn, ctx,
 						CBT_REBUILD_THROTTLE_PERIOD_US);
+				if (ctx->throttle_poller == NULL) {
+					/* Nothing would ever run it again, a cancel included. */
+					ctx->error = -ENOMEM;
+					ctx->aborted = true;
+					break;
+				}
 			}
 			ctx->submitting = false;
 			return;
@@ -2181,12 +2193,11 @@ cbt_rebuild_finalize(struct cbt_rebuild_ctx *ctx)
 
 	if (result.completed && ctx->cbt->bitmap_size_bits > 0) {
 		/* Every chunk of the exchanged delta is now proven copied. Clear the flag
-		 * before the memcpy below repurposes the buffer as a residual snapshot of
+		 * before the copy below repurposes the buffer as a residual snapshot of
 		 * the live bitmap, so a later discard does not merge stale bits back. */
 		ctx->epoch->frozen_live_consumed = false;
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		memcpy(ctx->epoch->bitmap_frozen, ctx->cbt->bitmap,
-		       ctx->cbt->bitmap_size_bytes);
+		cbt_copy_live_bitmap(ctx->epoch->bitmap_frozen, ctx->cbt);
 		new_dirty = cbt_count_dirty_bits(ctx->epoch->bitmap_frozen,
 						 ctx->cbt->bitmap_size_bytes);
 		result.residual_dirty_ratio = (double)new_dirty /
@@ -2590,8 +2601,10 @@ bdev_cbt_reset(const char *cbt_name)
 		return -EBUSY;
 	}
 
-	__atomic_thread_fence(__ATOMIC_ACQUIRE);
-	memset(cbt->bitmap, 0, cbt->bitmap_size_bytes);
+	/* A write under way marks its chunks again as it completes. */
+	for (uint64_t i = 0; i < cbt->bitmap_size_bytes; i++) {
+		__atomic_store_n(&cbt->bitmap[i], 0, __ATOMIC_RELAXED);
+	}
 	/* The caller vouches every backend in sync through now: the history window
 	 * goes with the rest. */
 	memset(cbt->bitmap_prev, 0, cbt->bitmap_size_bytes);
