@@ -202,7 +202,7 @@ test_divergence_at_its_stripe(void)
 static void
 test_strip_in_several_reads(void)
 {
-	const uint32_t strip = 2 * RAID_VERIFY_CHUNK_BLOCKS;
+	const uint32_t strip = 2 * RAID_BDEV_LOCKED_CHUNK_SIZE / UT_BLOCKLEN;
 	struct ut_disk *leg;
 
 	legs_setup(NUM_LEGS, 2 * strip);
@@ -211,23 +211,23 @@ test_strip_in_several_reads(void)
 	leg = g_legs[2];
 	leg->count[SPDK_BDEV_IO_TYPE_READ] = 0;
 	CU_ASSERT(verify() == 0);
-	CU_ASSERT(rpc_said(&g_rpc, CLEAN(16384)));
+	CU_ASSERT(rpc_said(&g_rpc, CLEAN(2048)));
 	CU_ASSERT(leg->count[SPDK_BDEV_IO_TYPE_READ] == 4);
 
 	/* the end of the second part, in the second stripe */
 	*leg_byte(1, 1, strip * UT_BLOCKLEN - 1) = 1;
 	leg->count[SPDK_BDEV_IO_TYPE_READ] = 0;
 	CU_ASSERT(verify() == 0);
-	CU_ASSERT(rpc_told(&g_rpc, "'verified_blocks':16384,'divergent_blocks':8192,"));
-	CU_ASSERT(rpc_told(&g_rpc, "'divergent_ranges':[{'start_lba':8192,'num_blocks':8192}]"));
+	CU_ASSERT(rpc_told(&g_rpc, "'verified_blocks':2048,'divergent_blocks':1024,"));
+	CU_ASSERT(rpc_told(&g_rpc, "'divergent_ranges':[{'start_lba':1024,'num_blocks':1024}]"));
 	CU_ASSERT(leg->count[SPDK_BDEV_IO_TYPE_READ] == 4);
 
 	/* both parts: the stripe is named once, and the rest of it not read */
 	*leg_byte(1, 1, 0) = 1;
 	leg->count[SPDK_BDEV_IO_TYPE_READ] = 0;
 	CU_ASSERT(verify() == 0);
-	CU_ASSERT(rpc_told(&g_rpc, "'verified_blocks':16384,'divergent_blocks':8192,"));
-	CU_ASSERT(rpc_told(&g_rpc, "'divergent_ranges':[{'start_lba':8192,'num_blocks':8192}]"));
+	CU_ASSERT(rpc_told(&g_rpc, "'verified_blocks':2048,'divergent_blocks':1024,"));
+	CU_ASSERT(rpc_told(&g_rpc, "'divergent_ranges':[{'start_lba':1024,'num_blocks':1024}]"));
 	CU_ASSERT(leg->count[SPDK_BDEV_IO_TYPE_READ] == 3);
 
 	CU_ASSERT(raid_delete() == 0);
@@ -663,7 +663,7 @@ test_member_caught_up_during_the_verify(void)
 	rpc_start(&r, rpc_bdev_raid_verify_ranges, "{'name':'r','token':'v'}");
 	settle_for(100 * 1000);
 	CU_ASSERT(r.answers == 0 && r.len == 0);
-	CU_ASSERT(raid_rebuild_outcome_find("v")->bytes == RAID_VERIFY_CHUNK_BLOCKS * UT_BLOCKLEN);
+	CU_ASSERT(raid_rebuild_outcome_find("v")->bytes == RAID_BDEV_LOCKED_CHUNK_SIZE);
 
 	version = g_raid->membership_version;
 	CU_ASSERT(rpc(rpc_bdev_raid_start_seeded_rebuild,

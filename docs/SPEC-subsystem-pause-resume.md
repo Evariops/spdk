@@ -4,7 +4,7 @@
 |:------|:-------|
 | **Target repository** | **`Evariops/spdk`** (SPDK container-image build: upstream-from-source + out-of-tree modules + patches). Companion fork-side spec, same family as `docs/SPEC-allocated-ranges.md` (SPEC-60A). |
 | **Companion of** | `spdk-csi` **SPEC-66** action **H10** (Phase 2 — fork barrier RPC) and SPEC-58 (amended: "one quiesce barrier" → capability-gated). Sole consumer: the spdk-csi controller (`GroupSnapshotSaga`, future restore/migration barriers). |
-| **Upstream base** | `spdk/spdk` v26.01 (per `images/spdk/Dockerfile` `ARG SPDK_VERSION=v26.01`) |
+| **Upstream base** | `spdk/spdk` v26.01 when written, and the line numbers below are its own; the pinned version is `ARG SPDK_VERSION` of `images/spdk/Dockerfile` |
 | **Delivery vehicle** | `patches/0003-nvmf-add-subsystem-pause-resume-rpc.patch` (same mechanism as `0001`/`0002`; the Dockerfile already applies `patches/*.patch` in a loop — no Dockerfile edit) |
 | **Priority** | Medium — unblocks SPEC-66 INV-41b (true cross-volume crash-consistent group snapshots); strictly optional behind a capability probe (vanilla path unchanged) |
 
@@ -189,11 +189,13 @@ patches/0003-nvmf-add-subsystem-pause-resume-rpc.patch
   └─ M lib/nvmf/Makefile           (append `nvmf_pause_rpc.c` to the C_SRCS list, lines 12–14)
 ```
 
-No Dockerfile change: the build already applies every patch in a loop (`for p in /build/patches/*.patch; do … git apply "${p}"; done`, `images/spdk/Dockerfile:59`). Use `vendor/spdk` as the dev/test bed (`git apply patches/0003-*.patch` there) before an image build.
+No Dockerfile change: the build applies every patch of `patches/` in order.
 
 ---
 
 ## 4. Tests
+
+The plan as written. What runs today is `nvmf_pause_rpc_ut`, and the pause cases of `images/spdk/local-functional.sh` and `images/spdk/multireactor-functional.sh`.
 
 | Layer | Test |
 |:------|:-----|
@@ -214,7 +216,7 @@ No Dockerfile change: the build already applies every patch in a loop (`for p in
 
 ## 5. Versioning & release
 
-- Ships as a patch-level image bump (`v26.01.x`, scheme `v<upstream>.<patch>`, immutable tags, cosign-signed, SBOM-attested — unchanged repo conventions).
+- Ships as a patch-level image bump (scheme `v<upstream>.<patch>`, immutable tags, cosign-signed, SBOM-attested — unchanged repo conventions).
 - **No lockstep with spdk-csi:** the controller probes `rpc_get_methods` / maps `IsMethodNotFound` to a per-node capability (spdk-csi SPEC-65 O7 pattern). Old image + new controller → graceful degradation to ANA-drain / honest refusal (SPEC-66 H9). New image + old controller → RPCs simply unused.
 - The RPC names are the API contract: never change `pause`/`resume` semantics under the same name; additive params only (consumers ignore unknown result fields).
 
@@ -229,7 +231,7 @@ No Dockerfile change: the build already applies every patch in a loop (`for p in
 
 ## 7. Definition of Done
 
-- Image `v26.01.x` exposes `nvmf_subsystem_pause` **and** `nvmf_subsystem_resume` per §2; schema + drain + TTL + idempotency + crash-safety tests green in CI.
+- The image exposes `nvmf_subsystem_pause` **and** `nvmf_subsystem_resume` per §2; schema + drain + TTL + idempotency + crash-safety tests green in CI.
 - `spdk-csi` contract test green against the built image; the capability probe flips `GroupSnapshotSaga` from H9 (ANA-drain, opt-in) to H10 (true barrier, no opt-in needed).
 - The controller consumes `barrier_intact`: a group snapshot whose `resume` reports `barrier_intact:false` for any member is **discarded and retried**, not accepted (closes R1/R3).
 - `spdk-csi` QA `QA_GroupSnapshot_CrossVolumeConsistent` green on a cluster running this image — the end-to-end proof of cross-volume crash consistency (INV-41b moves from `Backlog` to `Enforced` in `InvariantRegistry.cs`).

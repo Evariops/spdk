@@ -238,7 +238,7 @@ test_heat(void)
 static const struct r5_scenario {
 	void	(*prepare)(void);
 	int	(*act)(void);
-	/* what a pass that is done says */
+	/* what a pass that is done says; NULL: the host's read, whose correction says nothing */
 	const char *said;
 	/* 0x77 is left where the member lost its blocks */
 	bool	left;
@@ -247,7 +247,8 @@ static const struct r5_scenario {
 static bool
 r5_leg1_is_right(void)
 {
-	return !ut_holds(g_legs[1], DATA_OFFSET + 6, 2, 0x77);
+	return !ut_holds(g_legs[1], DATA_OFFSET + 6, 2, 0x77) &&
+	       !ut_holds(g_legs[1], DATA_OFFSET + 2, 2, 0x77);
 }
 
 static void
@@ -274,10 +275,16 @@ run_raid5f(void)
 	CU_ASSERT(rc == 0 || ut_fault_fired());
 	CU_ASSERT(g_raid->num_repairs == 0 && !g_raid->verify_active);
 	CU_ASSERT(g_raid->num_base_bdevs_operational == R5_LEGS);
-	if (rc != 0) {
+	if (g_r5->said == NULL) {
+		/* the correction may have been given up: the next read asks for one again */
+		CU_ASSERT(r5_leg1_is_right() || ut_fault_fired());
 		CU_ASSERT(g_r5->act() == 0);
+	} else {
+		if (rc != 0) {
+			CU_ASSERT(g_r5->act() == 0);
+		}
+		CU_ASSERT(rpc_told(&g_rpc, g_r5->said));
 	}
-	CU_ASSERT(rpc_told(&g_rpc, g_r5->said));
 	CU_ASSERT(r5_leg1_is_right() == !g_r5->left);
 	g_legs[1]->fail[SPDK_BDEV_IO_TYPE_READ] = false;
 
@@ -311,6 +318,26 @@ prepare_r5_unreadable(void)
 	g_legs[1]->fail[SPDK_BDEV_IO_TYPE_READ] = true;
 }
 
+/* In the first stripe, half of a strip of data */
+static void
+prepare_r5_unread(void)
+{
+	ut_fill(g_legs[1], DATA_OFFSET + 2, 2, 0x77);
+	g_legs[1]->fail[SPDK_BDEV_IO_TYPE_READ] = true;
+}
+
+/* The host gets it from the other members, and nobody waits for the correction. */
+static int
+act_r5_read(void)
+{
+	int rc = ut_host_read(&g_host, R5_STRIP + 2, 2);
+
+	settle();
+	CU_ASSERT(rc != 0 || (g_host.buf[0] == 0x11 &&
+			      memcmp(g_host.buf, g_host.buf + 1, 2 * UT_BLOCKLEN - 1) == 0));
+	return rc;
+}
+
 static void
 test_raid5f(void)
 {
@@ -321,6 +348,7 @@ test_raid5f(void)
 			"'divergent_ranges':[{'start_lba':8,'num_blocks':8}]", true
 		},
 		{ prepare_r5_unreadable, act_repair, "'ranges_repaired':2" },
+		{ prepare_r5_unread, act_r5_read, NULL },
 	};
 	size_t i;
 

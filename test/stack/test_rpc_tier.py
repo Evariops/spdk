@@ -248,6 +248,49 @@ class Tier(ContractTest):
         self.assertNotEqual(lba, {})
         vol.host.close()
 
+    def test_inflate_by_steps(self):
+        self.format()
+        self.rpc("bdev_lvol_create_lvstore", bdev_name="t", lvs_name="lvs", cluster_sz=MIB)
+        self.rpc("bdev_lvol_create", lvol_name="v", size_in_mib=8, lvs_name="lvs",
+                 thin_provision=True)
+        port = free_port()
+        export(self.tgt, port, "nqn.2026-12.io.evariops:v", "lvs/v")
+        vol = Volume(8 * MIB, self.rng)
+        vol.host = Host(port, "nqn.2026-12.io.evariops:v")
+        for c in range(5):
+            vol.write(c * CLUSTER_BLOCKS, 9)
+        self.rpc("bdev_lvol_snapshot", lvol_name="lvs/v", snapshot_name="s")
+
+        def volume():
+            return bdev(self.tgt, "lvs/v")["driver_specific"]["lvol"]
+
+        # ── Detached from its snapshot, and written meanwhile ──
+        name = {"name": "lvs/v"}
+        step = self.ask("bdev_lvol_inflate_step", name,
+                        {"decouple": True, "start_cluster": 0, "max_clusters": 2},
+                        [UNKNOWN, (errno.ENODEV, {"name": "d3"})])
+        self.assertEqual(step, {"complete": False, "next_cluster": 2, "copied_clusters": 2})
+        self.assertTrue(volume()["clone"])
+        vol.write(3 * CLUSTER_BLOCKS, 9)
+        copied = 0
+        while not step["complete"]:
+            step = self.rpc("bdev_lvol_inflate_step", decouple=True, max_clusters=1,
+                            start_cluster=step["next_cluster"], **name)
+            copied += step["copied_clusters"]
+        self.assertEqual((copied, step["next_cluster"]), (2, 0))
+        self.assertFalse(volume()["clone"])
+        self.assertTrue(volume()["thin_provision"])
+        self.refused(errno.EINVAL, self.tgt, "bdev_lvol_inflate_step", decouple=True, **name)
+        self.rpc("bdev_lvol_delete", name="lvs/s")
+        vol.check(self)
+
+        # ── Then given all its clusters, in one step ──
+        step = self.rpc("bdev_lvol_inflate_step", **name)
+        self.assertEqual(step, {"complete": True, "next_cluster": 0, "copied_clusters": 3})
+        self.assertFalse(volume()["thin_provision"])
+        vol.check(self)
+        vol.host.close()
+
 
 if __name__ == "__main__":
     unittest.main()

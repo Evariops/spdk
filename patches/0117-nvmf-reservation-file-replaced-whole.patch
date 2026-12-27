@@ -1,0 +1,540 @@
+diff --git a/lib/nvmf/subsystem.c b/lib/nvmf/subsystem.c
+index 4fa2843..3a2b586 100644
+--- a/lib/nvmf/subsystem.c
++++ b/lib/nvmf/subsystem.c
+@@ -21,6 +21,7 @@
+ #include "spdk/file.h"
+ #include "spdk/bit_array.h"
+ #include "spdk/bdev.h"
++#include "spdk/env.h"
+ 
+ #define __SPDK_BDEV_MODULE_ONLY
+ #include "spdk/bdev_module.h"
+@@ -3342,6 +3343,12 @@ nvmf_ns_reservation_load_json(const struct spdk_nvmf_ns *ns,
+ 		SPDK_ERRLOG("Load persist file %s failed\n", file);
+ 		return -ENOMEM;
+ 	}
++	/* Evariops 0117: emptied when the persistence ended, or left so by a crash, before 0117 */
++	if (json_size == 0) {
++		SPDK_WARNLOG("Persist file %s is empty: no reservation\n", file);
++		free(json);
++		return 0;
++	}
+ 
+ 	rc = spdk_json_parse(json, json_size, NULL, 0, &end, 0);
+ 	if (rc < 0) {
+@@ -3479,40 +3486,128 @@ nvmf_ns_reservation_restore(struct spdk_nvmf_ns *ns, struct spdk_nvmf_reservatio
+ 	return 0;
+ }
+ 
++/* Evariops 0117: what a persist file is to hold; nothing: the file goes. */
++struct nvmf_ns_ptpl_content {
++	char	*data;
++	size_t	len;
++};
++
+ static int
+ nvmf_ns_json_write_cb(void *cb_ctx, const void *data, size_t size)
+ {
+-	char *file = cb_ctx;
+-	size_t rc;
+-	FILE *fd;
++	struct nvmf_ns_ptpl_content *content = cb_ctx;
++	char *grown;
+ 
+-	fd = fopen(file, "w");
+-	if (!fd) {
+-		SPDK_ERRLOG("Can't open file %s for write\n", file);
+-		return -ENOENT;
++	grown = realloc(content->data, content->len + size);
++	if (grown == NULL) {
++		return -ENOMEM;
+ 	}
+-	rc = fwrite(data, 1, size, fd);
+-	fclose(fd);
++	memcpy(grown + content->len, data, size);
++	content->data = grown;
++	content->len += size;
+ 
+-	return rc == size ? 0 : -1;
++	return 0;
+ }
+ 
+ static int
+-nvmf_ns_reservation_store_json(const struct spdk_nvmf_ns *ns,
+-			       const struct spdk_nvmf_reservation_info *info)
++nvmf_ns_ptpl_write_fd(int fd, const struct nvmf_ns_ptpl_content *content)
+ {
+-	const char *file = ns->ptpl_file;
+-	struct spdk_json_write_ctx *w;
+-	uint32_t i;
+-	int rc = 0;
++	size_t done = 0;
++	ssize_t rc;
+ 
+-	w = spdk_json_write_begin(nvmf_ns_json_write_cb, (void *)file, 0);
+-	if (w == NULL) {
++	while (done < content->len) {
++		rc = write(fd, content->data + done, content->len - done);
++		if (rc < 0 && errno != EINTR) {
++			return -errno;
++		}
++		done += spdk_max(rc, 0);
++	}
++
++	return fsync(fd) == 0 ? 0 : -errno;
++}
++
++/* The name of a file, as it is or no more, outlives a power loss once its directory is written. */
++static int
++nvmf_ns_ptpl_sync_dir(const char *file)
++{
++	const char *slash = strrchr(file, '/');
++	char *dir;
++	int fd, rc;
++
++	dir = slash == NULL ? strdup(".") : strndup(file, spdk_max(slash - file, 1));
++	if (dir == NULL) {
++		return -ENOMEM;
++	}
++	fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++	free(dir);
++	if (fd < 0) {
++		return -errno;
++	}
++	rc = fsync(fd) == 0 ? 0 : -errno;
++	close(fd);
++
++	return rc;
++}
++
++/* Evariops 0117: the file is the one before or this one, whole, whenever the power goes. Written
++ * in place, it was left empty or cut, which no restart could load: the namespace stayed out. */
++static int
++nvmf_ns_ptpl_replace(const char *file, const struct nvmf_ns_ptpl_content *content)
++{
++	char *tmp = NULL;
++	int fd, rc;
++
++	if (content->len == 0) {
++		rc = unlink(file) == 0 || errno == ENOENT ? 0 : -errno;
++		goto out;
++	}
++	tmp = spdk_sprintf_alloc("%s.tmp", file);
++	if (tmp == NULL) {
+ 		return -ENOMEM;
+ 	}
++	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
++	if (fd < 0) {
++		rc = -errno;
++		goto out;
++	}
++	rc = nvmf_ns_ptpl_write_fd(fd, content);
++	if (close(fd) != 0 && rc == 0) {
++		rc = -errno;
++	}
++	if (rc == 0 && rename(tmp, file) != 0) {
++		rc = -errno;
++	}
++	if (rc != 0) {
++		unlink(tmp);
++	}
++out:
++	if (rc == 0) {
++		rc = nvmf_ns_ptpl_sync_dir(file);
++	}
++	if (rc != 0) {
++		SPDK_ERRLOG("Can't write persist file %s: %s\n", file, spdk_strerror(-rc));
++	}
++	free(tmp);
++
++	return rc;
++}
++
++/* The caller frees content->data, whatever this returns. */
++static int
++nvmf_ns_ptpl_format(const struct spdk_nvmf_reservation_info *info,
++		    struct nvmf_ns_ptpl_content *content)
++{
++	struct spdk_json_write_ctx *w;
++	uint32_t i;
++
+ 	/* clear the configuration file */
+ 	if (!info->ptpl_activated) {
+-		goto exit;
++		return 0;
++	}
++
++	w = spdk_json_write_begin(nvmf_ns_json_write_cb, content, 0);
++	if (w == NULL) {
++		return -ENOMEM;
+ 	}
+ 
+ 	spdk_json_write_object_begin(w);
+@@ -3532,38 +3627,51 @@ nvmf_ns_reservation_store_json(const struct spdk_nvmf_ns *ns,
+ 	spdk_json_write_array_end(w);
+ 	spdk_json_write_object_end(w);
+ 
+-exit:
+-	rc = spdk_json_write_end(w);
+-	return rc;
++	return spdk_json_write_end(w);
+ }
+ 
+ static int
+-nvmf_ns_reservation_ptpl_update(struct spdk_nvmf_ns *ns)
++nvmf_ns_reservation_store_json(const struct spdk_nvmf_ns *ns,
++			       const struct spdk_nvmf_reservation_info *info)
++{
++	struct nvmf_ns_ptpl_content content = {};
++	int rc;
++
++	rc = nvmf_ns_ptpl_format(info, &content);
++	if (rc == 0) {
++		rc = nvmf_ns_ptpl_replace(ns->ptpl_file, &content);
++	}
++	free(content.data);
++
++	return rc;
++}
++
++static void
++nvmf_ns_reservation_get_info(struct spdk_nvmf_ns *ns, struct spdk_nvmf_reservation_info *info)
+ {
+-	struct spdk_nvmf_reservation_info info;
+ 	struct spdk_nvmf_registrant *reg, *tmp;
+ 	uint32_t i = 0;
+ 
+ 	assert(ns != NULL);
+ 	assert(ns->bdev);
+ 
+-	memset(&info, 0, sizeof(info));
+-	spdk_uuid_fmt_lower(info.bdev_uuid, sizeof(info.bdev_uuid), spdk_bdev_get_uuid(ns->bdev));
++	memset(info, 0, sizeof(*info));
++	spdk_uuid_fmt_lower(info->bdev_uuid, sizeof(info->bdev_uuid), spdk_bdev_get_uuid(ns->bdev));
+ 
+ 	if (ns->rtype) {
+-		info.rtype = ns->rtype;
+-		info.crkey = ns->crkey;
++		info->rtype = ns->rtype;
++		info->crkey = ns->crkey;
+ 		if (!nvmf_ns_reservation_all_registrants_type(ns)) {
+ 			assert(ns->holder != NULL);
+-			spdk_uuid_fmt_lower(info.holder_uuid, sizeof(info.holder_uuid), &ns->holder->hostid);
++			spdk_uuid_fmt_lower(info->holder_uuid, sizeof(info->holder_uuid), &ns->holder->hostid);
+ 		}
+ 	}
+ 
+ 	TAILQ_FOREACH_SAFE(reg, &ns->registrants, link, tmp) {
+ 		if (i < SPDK_NVMF_MAX_NUM_REGISTRANTS) {
+-			spdk_uuid_fmt_lower(info.registrants[i].host_uuid, sizeof(info.registrants[i].host_uuid),
++			spdk_uuid_fmt_lower(info->registrants[i].host_uuid, sizeof(info->registrants[i].host_uuid),
+ 					    &reg->hostid);
+-			info.registrants[i++].rkey = reg->rkey;
++			info->registrants[i++].rkey = reg->rkey;
+ 		} else {
+ 			SPDK_ERRLOG("More registrants that can fit into reservation info, truncating\n");
+ 			/* This should never happen as we enforce SPDK_NVMF_MAX_NUM_REGISTRANTS
+@@ -3574,8 +3682,16 @@ nvmf_ns_reservation_ptpl_update(struct spdk_nvmf_ns *ns)
+ 		}
+ 	}
+ 
+-	info.num_regs = i;
+-	info.ptpl_activated = ns->ptpl_activated;
++	info->num_regs = i;
++	info->ptpl_activated = ns->ptpl_activated;
++}
++
++static int
++nvmf_ns_reservation_ptpl_update(struct spdk_nvmf_ns *ns)
++{
++	struct spdk_nvmf_reservation_info info;
++
++	nvmf_ns_reservation_get_info(ns, &info);
+ 
+ 	return nvmf_ns_reservation_ptpl_store(ns, &info);
+ }
+@@ -4579,6 +4695,84 @@ _nvmf_ns_reservation_update_done(struct spdk_nvmf_subsystem *subsystem,
+ 	spdk_thread_send_msg(group->thread, nvmf_ns_reservation_complete, req);
+ }
+ 
++static struct spdk_nvmf_ns_reservation_ops g_reservation_ops;
++
++/* Evariops 0117: the persist file of a reservation command, written apart from the reactors: the
++ * disk that holds it takes as long as it takes, and the I/O of every volume would wait. The
++ * command is the head of ns->reservations meanwhile, as it is while the poll groups learn of it. */
++struct nvmf_ns_ptpl_write {
++	struct spdk_nvmf_ns		*ns;
++	struct spdk_nvmf_request	*req;
++	struct nvmf_ns_ptpl_content	content;
++	int				rc;
++};
++
++static void
++nvmf_ns_reservation_persisted(struct spdk_nvmf_ns *ns, struct spdk_nvmf_request *req, int rc)
++{
++	if (rc != 0) {
++		req->rsp->nvme_cpl.status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++	}
++	spdk_for_each_channel(ns->subsystem->tgt,
++			      ns_reservation_pg_update,
++			      ns,
++			      ns_reservation_pg_update_done);
++}
++
++static void
++nvmf_ns_ptpl_written(void *ctx)
++{
++	struct nvmf_ns_ptpl_write *write = ctx;
++
++	nvmf_ns_reservation_persisted(write->ns, write->req, write->rc);
++	free(write->content.data);
++	free(write);
++}
++
++static void *
++nvmf_ns_ptpl_write_thread(void *ctx)
++{
++	struct nvmf_ns_ptpl_write *write = ctx;
++	struct spdk_thread *thread = write->ns->subsystem->thread;
++
++	/* it was born on the core of a reactor */
++	spdk_unaffinitize_thread();
++	write->rc = nvmf_ns_ptpl_replace(write->ns->ptpl_file, &write->content);
++	spdk_thread_send_msg(thread, nvmf_ns_ptpl_written, write);
++
++	return NULL;
++}
++
++static bool
++nvmf_ns_ptpl_write_start(struct spdk_nvmf_ns *ns, struct spdk_nvmf_request *req)
++{
++	struct spdk_nvmf_reservation_info info;
++	struct nvmf_ns_ptpl_write *write;
++	pthread_attr_t attr;
++	pthread_t tid;
++	int rc;
++
++	write = calloc(1, sizeof(*write));
++	if (write == NULL) {
++		return false;
++	}
++	write->ns = ns;
++	write->req = req;
++	nvmf_ns_reservation_get_info(ns, &info);
++	rc = nvmf_ns_ptpl_format(&info, &write->content);
++	if (rc == 0 && (rc = pthread_attr_init(&attr)) == 0) {
++		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++		rc = pthread_create(&tid, &attr, nvmf_ns_ptpl_write_thread, write);
++		pthread_attr_destroy(&attr);
++	}
++	if (rc != 0) {
++		free(write->content.data);
++		free(write);
++	}
++
++	return rc == 0;
++}
++
+ static void
+ nvmf_ns_reservation_update_state(struct spdk_nvmf_ns *ns,
+ 				 struct spdk_nvmf_ctrlr *ctrlr,
+@@ -4586,7 +4780,7 @@ nvmf_ns_reservation_update_state(struct spdk_nvmf_ns *ns,
+ 				 enum spdk_nvme_nvm_opcode opc)
+ {
+ 	bool update_sgroup = false;
+-	int status = 0;
++	int status = 0, rc = 0;
+ 
+ 	/* All reservation state modifications must be queued to serialize them */
+ 	if (!req->reservation_queued) {
+@@ -4617,14 +4811,13 @@ nvmf_ns_reservation_update_state(struct spdk_nvmf_ns *ns,
+ 		/* update PTPL if activated or if registration command disabled PTPL */
+ 		if (nvmf_ns_is_ptpl_capable(ns) &&
+ 		    (ns->ptpl_activated || opc == SPDK_NVME_OPC_RESERVATION_REGISTER)) {
+-			if (nvmf_ns_reservation_ptpl_update(ns) != 0) {
+-				req->rsp->nvme_cpl.status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++			if (g_reservation_ops.ptpl_store == nvmf_ns_reservation_store_json &&
++			    nvmf_ns_ptpl_write_start(ns, req)) {
++				return;
+ 			}
++			rc = nvmf_ns_reservation_ptpl_update(ns);
+ 		}
+-		spdk_for_each_channel(ns->subsystem->tgt,
+-				      ns_reservation_pg_update,
+-				      ns,
+-				      ns_reservation_pg_update_done);
++		nvmf_ns_reservation_persisted(ns, req, rc);
+ 		return;
+ 	}
+ 
+diff --git a/test/common/lib/test_env.c b/test/common/lib/test_env.c
+index 807a0bc..72dfec7 100644
+--- a/test/common/lib/test_env.c
++++ b/test/common/lib/test_env.c
+@@ -633,3 +633,5 @@ spdk_pci_addr_compare(const struct spdk_pci_addr *a1, const struct spdk_pci_addr
+ 
+ 	return 0;
+ }
++
++DEFINE_STUB_V(spdk_unaffinitize_thread, (void));
+diff --git a/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c b/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
+index 6f358b4..e72b824 100644
+--- a/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
++++ b/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
+@@ -1485,8 +1485,12 @@ test_reservation_register_with_ptpl(void)
+ 	SPDK_CU_ASSERT_FATAL(g_ns.ptpl_activated == false);
+ 	rc = nvmf_ns_reservation_ptpl_update(&g_ns);
+ 	SPDK_CU_ASSERT_FATAL(rc == 0);
++	/* Evariops 0117: nothing is left of it, which a restart takes for what it is */
++	memset(&info, 0, sizeof(info));
+ 	rc = nvmf_ns_reservation_ptpl_load(&g_ns, &info);
+-	SPDK_CU_ASSERT_FATAL(rc < 0);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(info.ptpl_activated == false);
++	CU_ASSERT(info.num_regs == 0);
+ 	unlink(g_ns.ptpl_file);
+ 
+ 	ut_reservation_free_req(req);
+@@ -2578,6 +2582,132 @@ reservations_get_count(const struct spdk_nvmf_ns *ns)
+ 	return count;
+ }
+ 
++/* Evariops 0117: the persist file is replaced, not rewritten: whenever the power goes, it is one
++ * or the other, whole. One left empty before 0117 is no reservation, and not a namespace that no
++ * restart gets back. */
++static void
++test_reservation_persist_file_is_replaced(void)
++{
++	const char *file = "/tmp/Ns1PR.cfg", *before = "/tmp/Ns1PR.before.cfg";
++	struct spdk_nvmf_reservation_info info;
++	struct spdk_nvmf_request *req;
++
++	ut_reservation_init();
++	req = ut_reservation_build_req(16);
++	SPDK_CU_ASSERT_FATAL(req != NULL);
++	unlink(before);
++
++	g_ns.ptpl_file = file;
++	ut_reservation_build_register_request(req, SPDK_NVME_RESERVE_REGISTER_KEY, 0,
++					      SPDK_NVME_RESERVE_PTPL_PERSIST_POWER_LOSS, 0, 0xa1);
++	CU_ASSERT(nvmf_ns_reservation_register(&g_ns, &g_ctrlr1_A, req));
++	CU_ASSERT(nvmf_ns_reservation_ptpl_update(&g_ns) == 0);
++
++	/* the same file under another name: it keeps what it held */
++	SPDK_CU_ASSERT_FATAL(link(file, before) == 0);
++	ut_reservation_build_register_request(req, SPDK_NVME_RESERVE_REGISTER_KEY, 0, 0, 0, 0xb1);
++	CU_ASSERT(nvmf_ns_reservation_register(&g_ns, &g_ctrlr_B, req));
++	CU_ASSERT(nvmf_ns_reservation_ptpl_update(&g_ns) == 0);
++	memset(&info, 0, sizeof(info));
++	CU_ASSERT(nvmf_ns_reservation_ptpl_load(&g_ns, &info) == 0);
++	CU_ASSERT(info.num_regs == 2);
++	g_ns.ptpl_file = before;
++	memset(&info, 0, sizeof(info));
++	CU_ASSERT(nvmf_ns_reservation_ptpl_load(&g_ns, &info) == 0);
++	CU_ASSERT(info.num_regs == 1);
++
++	SPDK_CU_ASSERT_FATAL(truncate(before, 0) == 0);
++	memset(&info, 0, sizeof(info));
++	CU_ASSERT(nvmf_ns_reservation_ptpl_load(&g_ns, &info) == 0);
++	CU_ASSERT(info.num_regs == 0);
++	CU_ASSERT(info.ptpl_activated == false);
++
++	/* one that cannot be written says so, and leaves nothing behind */
++	g_ns.ptpl_file = "/tmp/Ns1PR.nowhere/Ns1PR.cfg";
++	CU_ASSERT(nvmf_ns_reservation_ptpl_update(&g_ns) != 0);
++
++	unlink(before);
++	unlink(file);
++	ut_reservation_free_req(req);
++	ut_reservation_deinit();
++}
++
++static void
++ut_reservation_persisting_request(struct spdk_nvmf_request *req)
++{
++	int i;
++
++	req->rsp->nvme_cpl.status.sc = SPDK_NVME_SC_SUCCESS;
++	nvmf_ns_reservation_request(req);
++	/* the file is written on a thread that this one does not drive */
++	for (i = 0; i < 10000 && reservations_get_count(&g_ns) > 0; i++) {
++		poll_threads();
++		usleep(1000);
++	}
++	CU_ASSERT(reservations_get_count(&g_ns) == 0);
++}
++
++/* Evariops 0117: a command is answered once the persist file holds what it did, and fails when the
++ * file cannot be written. */
++static void
++test_reservation_command_waits_for_its_file(void)
++{
++	struct spdk_nvmf_reservation_info info;
++	struct spdk_nvmf_request *req;
++	struct spdk_nvmf_qpair qpair = {};
++	struct spdk_nvmf_tgt tgt = {};
++	struct spdk_io_channel *ch;
++
++	g_subsystem.thread = spdk_get_thread();
++	SPDK_CU_ASSERT_FATAL(g_subsystem.thread != NULL);
++	ut_reservation_init();
++	g_subsystem.tgt = &tgt;
++	spdk_io_device_register(&tgt, nvmf_tgt_reservation_create_poll_group,
++				nvmf_tgt_reservation_destroy_poll_group,
++				sizeof(struct spdk_nvmf_poll_group), NULL);
++	ch = spdk_get_io_channel(&tgt);
++	SPDK_CU_ASSERT_FATAL(ch != NULL);
++	qpair.group = spdk_io_channel_get_ctx(ch);
++	qpair.ctrlr = &g_ctrlr1_A;
++	req = ut_reservation_build_req(16);
++	SPDK_CU_ASSERT_FATAL(req != NULL);
++	req->qpair = &qpair;
++	req->cmd->nvme_cmd.nsid = g_ns.nsid;
++
++	g_ns.ptpl_file = "/tmp/Ns1PR.cfg";
++	ut_reservation_build_register_request(req, SPDK_NVME_RESERVE_REGISTER_KEY, 0,
++					      SPDK_NVME_RESERVE_PTPL_PERSIST_POWER_LOSS, 0, 0xa1);
++	ut_reservation_persisting_request(req);
++	CU_ASSERT(req->rsp->nvme_cpl.status.sc == SPDK_NVME_SC_SUCCESS);
++	memset(&info, 0, sizeof(info));
++	CU_ASSERT(nvmf_ns_reservation_ptpl_load(&g_ns, &info) == 0);
++	CU_ASSERT(info.num_regs == 1 && info.registrants[0].rkey == 0xa1);
++	CU_ASSERT(info.rtype == 0);
++
++	ut_reservation_build_acquire_request(req, SPDK_NVME_RESERVE_ACQUIRE, 0,
++					     SPDK_NVME_RESERVE_WRITE_EXCLUSIVE, 0xa1, 0x0);
++	ut_reservation_persisting_request(req);
++	CU_ASSERT(req->rsp->nvme_cpl.status.sc == SPDK_NVME_SC_SUCCESS);
++	memset(&info, 0, sizeof(info));
++	CU_ASSERT(nvmf_ns_reservation_ptpl_load(&g_ns, &info) == 0);
++	CU_ASSERT(info.rtype == SPDK_NVME_RESERVE_WRITE_EXCLUSIVE);
++
++	unlink(g_ns.ptpl_file);
++	g_ns.ptpl_file = "/tmp/Ns1PR.nowhere/Ns1PR.cfg";
++	ut_reservation_build_release_request(req, SPDK_NVME_RESERVE_RELEASE, 0,
++					     SPDK_NVME_RESERVE_WRITE_EXCLUSIVE, 0xa1);
++	ut_reservation_persisting_request(req);
++	CU_ASSERT(req->rsp->nvme_cpl.status.sc == SPDK_NVME_SC_INTERNAL_DEVICE_ERROR);
++
++	ut_reservation_free_req(req);
++	spdk_put_io_channel(ch);
++	spdk_io_device_unregister(&tgt, NULL);
++	poll_threads();
++	g_subsystem.tgt = NULL;
++	g_subsystem.thread = NULL;
++	ut_reservation_deinit();
++}
++
+ static void
+ test_reservation_request(void)
+ {
+@@ -4495,6 +4625,8 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_reservation_preempt_notification);
+ 	CU_ADD_TEST(suite, test_reservation_invalid_request);
+ 	CU_ADD_TEST(suite, test_reservation_request);
++	CU_ADD_TEST(suite, test_reservation_persist_file_is_replaced);
++	CU_ADD_TEST(suite, test_reservation_command_waits_for_its_file);
+ 	CU_ADD_TEST(suite, test_reservation_request_multi_pending);
+ 	CU_ADD_TEST(suite, test_reservation_request_preempt_abort_basic);
+ 	CU_ADD_TEST(suite, test_reservation_request_preempt_abort_timeout);

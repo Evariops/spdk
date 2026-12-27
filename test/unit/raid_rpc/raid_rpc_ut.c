@@ -701,7 +701,7 @@ test_rebuild_outcomes(void)
 	CU_ASSERT(g_legs[1]->held == 4);
 	CU_ASSERT(outcomes_say("{'token':'t'}",
 			       "[{'token':'t','raid_bdev':'r','base_bdev':'leg1','state':'running',"
-			       "'bytes':0,'verified':false,'finished_at':0}]"));
+			       "'bytes':0,'verified':false,'windows_repaired':0,'finished_at':0}]"));
 	CU_ASSERT(outcomes_say("{'token':'other'}", "[]"));
 
 	/* the copy, its flush, then the read of the verify */

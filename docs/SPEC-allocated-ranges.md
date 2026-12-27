@@ -2,9 +2,9 @@
 
 | Field | Value |
 |:------|:-------|
-| **Target repository** | **`Evariops/spdk`** (SPDK container-image build: upstream-from-source + out-of-tree modules + patches). This document is authored in `spdk-csi` for review and is to be ported to `Evariops/spdk` (e.g. `docs/SPEC-allocated-ranges.md`) when implemented. |
+| **Target repository** | **`Evariops/spdk`** (SPDK container-image build: upstream-from-source + out-of-tree modules + patches). Written in `spdk-csi`, implemented here. It keeps the reasoning of its time: the line numbers are v26.01's, and `docs/RPC-CONTRACT.md` says what the RPC does today. |
 | **Companion of** | `spdk-csi` **SPEC-60** (Snapshot Consumption & Backup Integration — Tier 2) — sole consumer initially |
-| **Upstream base** | `spdk/spdk` v26.01 (per `images/spdk/Dockerfile` `ARG SPDK_VERSION=v26.01`) |
+| **Upstream base** | `spdk/spdk` v26.01 when written; the pinned version is `ARG SPDK_VERSION` of `images/spdk/Dockerfile` |
 | **Delivery vehicle** | `patches/0002-bdev-lvol-add-get-allocated-ranges-rpc.patch` (same mechanism as `patches/0001-raid-add-skip_rebuild-parameter.patch`) |
 | **Priority** | Medium-High — blocks SPEC-60 T2-G1/T2-G2 (exact allocated layout, true snapshot deltas) |
 
@@ -53,7 +53,7 @@ SPDK's blobstore tracks, per blob and in memory, exactly which clusters are allo
 |:------|:-----|:--------:|:----------|
 | `name` | string | ✅ | lvol bdev name — alias (`lvs/name`) or UUID, resolved like every other lvol RPC (`spdk_bdev_get_by_name` → `vbdev_lvol_get_from_bdev`, cf. `vbdev_lvol_rpc.c:441-448`) |
 | `offset_bytes` | uint64 | ◻ (default 0) | resume point; rounded **down** to the containing io_unit by the implementation |
-| `max_ranges` | uint32 | ◻ (default 4096, max 65536) | bound on `ranges[]` entries in this response — caps both response size and time-on-thread |
+| `max_ranges` | uint32 | ◻ (default 4096, max 16384 since patch 0104) | bound on `ranges[]` entries in this response — caps both response size and time-on-thread |
 
 ### 2.2 Response
 
@@ -92,7 +92,7 @@ SPDK's blobstore tracks, per blob and in memory, exactly which clusters are allo
 | `name` missing / unparsable params | `-32602` (invalid params, decode failure — standard pattern) |
 | bdev not found, or bdev is not an lvol | `-ENODEV` (`spdk_strerror`, same as other lvol RPCs) |
 | `offset_bytes ≥ lvol_size_bytes` | success with empty `ranges`, `next_offset_bytes: 0` (simplifies resume loops; consumers treat past-end as exhausted) |
-| `max_ranges` > 65536 | clamped to 65536 (not an error) |
+| `max_ranges` > 16384 | clamped to 16384 (not an error; 65536 before patch 0104) |
 
 ### 2.4 Design decision — extents, not a bitmap (vs Longhorn `get_fragmap`)
 
@@ -227,7 +227,7 @@ Notes for the implementer:
 ### 3.3 Threading & safety
 
 - Runs on the RPC/app thread, exactly like the existing read-only lvol RPCs (`rpc_bdev_lvol_get_lvols` iterates lvol/blob state on the same thread, `vbdev_lvol_rpc.c:1190-1257`). The walk reads only the in-memory cluster map — **no blobstore md operation, no callback, no I/O submitted** → no completion context to manage, the RPC responds synchronously.
-- Bounded time-on-thread: ≤ `max_ranges` extent emissions per call (hard cap 65536); a fully fragmented 1 TiB / 1 MiB-cluster blob completes in ≤ 16 paginated calls.
+- Bounded time-on-thread: ≤ `max_ranges` extent emissions per call, 16,384 at most, and 262,144 clusters read (patch 0104). A fully fragmented 1 TiB / 1 MiB-cluster blob completes in about 32 paginated calls; a page may be empty with more to read.
 - Snapshot blobs are frozen → stable iteration. Writable head lvols: map may grow concurrently on other threads; the cluster-map reads are word-sized loads on a stable array for the blob's current size — same exposure as the existing `SEEK_DATA` path (`vbdev_lvol.c:892`), accepted upstream. Documented as point-in-time for non-snapshots (§2.2).
 
 ### 3.4 Patch & build integration
@@ -238,11 +238,13 @@ patches/0002-bdev-lvol-add-get-allocated-ranges-rpc.patch
   └─ M module/bdev/lvol/Makefile                  (C_SRCS += vbdev_lvol_ranges_rpc.c)
 ```
 
-`images/spdk/Dockerfile`: extend the existing apply step (`:59`) — `git apply /build/patches/0001-*.patch /build/patches/0002-*.patch` (or a `for p in` loop so future patches need no Dockerfile edits). The `vendor/spdk` checkout in this repo is the development/test bed for the patch before image builds.
+`images/spdk/Dockerfile` applies every patch of `patches/` in order: a new one needs no edit there.
 
 ---
 
 ## 4. Tests
+
+The plan as written. What runs today is `vbdev_lvol_tier_ut` (`map_is_read_in_bounded_steps`), and `RealSpdkContractTests` in `spdk-csi`.
 
 | Layer | Test |
 |:------|:-----|
@@ -256,7 +258,7 @@ patches/0002-bdev-lvol-add-get-allocated-ranges-rpc.patch
 
 ## 5. Versioning & release
 
-- Ships as a patch-level bump of the image: `v26.01.x` (scheme `v<upstream>.<patch>`, immutable tags, cosign-signed, SBOM-attested — unchanged repo conventions).
+- Ships as a patch-level bump of the image (scheme `v<upstream>.<patch>`, immutable tags, cosign-signed, SBOM-attested — unchanged repo conventions).
 - **No lockstep with spdk-csi**: the consumer probes `rpc_get_methods` (SPEC-60 R4). Old image + new CSI → graceful degradation (`FAILED_PRECONDITION` deltas); new image + old CSI → RPC simply unused.
 - The RPC name is the API contract: never change semantics under the same name; additive fields only (consumers must ignore unknown fields).
 
@@ -272,7 +274,7 @@ patches/0002-bdev-lvol-add-get-allocated-ranges-rpc.patch
 
 ## 7. Definition of Done
 
-- Image `v26.01.x` exposes `bdev_lvol_get_allocated_ranges` per §2; smoke + pagination tests green in CI.
+- The image exposes `bdev_lvol_get_allocated_ranges` per §2; smoke + pagination tests green in CI.
 - `spdk-csi` contract test green against the built image.
 - SPEC-60 QA (`QA_SMS_AllocatedMatchesWrittenLayout`, `QA_SMS_DeltaMatchesInterSnapshotWrites`) green on a cluster running this image — the end-to-end proof that the extents are exact.
 - Upstream submission opened (tracking issue linked in the repo README).

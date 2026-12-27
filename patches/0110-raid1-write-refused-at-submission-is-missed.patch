@@ -1,0 +1,274 @@
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 81d1c25..34dc40e 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -204,6 +204,9 @@ struct raid_bdev_io {
+ 	 * replica silently missed. */
+ 	bool				enospc;
+ 
++	/* Evariops 0110: a member took the write when it was submitted */
++	bool				taken;
++
+ 	/* Evariops 0098: while the write is held, the next one held and the thread to answer on */
+ 	struct raid_bdev_io		*held_next;
+ 	struct spdk_thread		*held_thread;
+diff --git a/module/bdev/raid/raid1.c b/module/bdev/raid/raid1.c
+index 76bde7c..db10cf9 100644
+--- a/module/bdev/raid/raid1.c
++++ b/module/bdev/raid/raid1.c
+@@ -114,6 +114,33 @@ raid1_write_completion_cb(const struct raid_base_bdev_info *base_info)
+ 	       raid1_write_bdev_io_completion : raid1_joiner_write_bdev_io_completion;
+ }
+ 
++/* Evariops 0110: the write was submitted to the member idx, which took it or refused it. One that
++ * refuses it misses it like one that fails it, and leaves the raid for that once another took it:
++ * acknowledged by the others, the write would be lost to the reads of that one. What they all
++ * refuse is not a fault of theirs. */
++static void
++raid1_write_submitted(struct raid_bdev_io *raid_io, uint8_t idx, bool taken)
++{
++	struct raid_bdev *raid_bdev = raid_io->raid_bdev;
++	uint8_t i;
++
++	raid_io->base_bdev_io_submitted++;
++	if (taken) {
++		for (i = 0; i < idx && !raid_io->taken; i++) {
++			if (raid_bdev_channel_get_base_channel(raid_io->raid_ch, i) != NULL) {
++				raid_bdev_fail_base_bdev(&raid_bdev->base_bdev_info[i]);
++			}
++		}
++		raid_io->taken = true;
++		return;
++	}
++
++	if (raid_io->taken) {
++		raid_bdev_fail_base_bdev(&raid_bdev->base_bdev_info[idx]);
++	}
++	raid_bdev_io_complete_part(raid_io, 1, SPDK_BDEV_IO_STATUS_FAILED);
++}
++
+ static void raid1_read_other_base_bdev(void *_raid_io);
+ 
+ static void
+@@ -293,12 +320,12 @@ raid1_submit_write_request(struct raid_bdev_io *raid_io)
+ 	struct raid_base_bdev_info *base_info;
+ 	struct spdk_io_channel *base_ch;
+ 	uint8_t idx;
+-	uint64_t base_bdev_io_not_submitted;
+ 	int ret = 0;
+ 
+ 	if (raid_io->base_bdev_io_submitted == 0) {
+ 		raid_io->base_bdev_io_remaining = raid_bdev->num_base_bdevs;
+ 		raid_bdev_io_set_default_status(raid_io, SPDK_BDEV_IO_STATUS_FAILED);
++		raid_io->taken = false;
+ 	}
+ 
+ 	raid1_init_ext_io_opts(&io_opts, raid_io);
+@@ -317,28 +344,16 @@ raid1_submit_write_request(struct raid_bdev_io *raid_io)
+ 						  raid_io->offset_blocks, raid_io->num_blocks,
+ 						  raid1_write_completion_cb(base_info), raid_io,
+ 						  &io_opts);
+-		if (spdk_unlikely(ret != 0)) {
+-			if (spdk_unlikely(ret == -ENOMEM)) {
+-				raid_bdev_queue_io_wait(raid_io, spdk_bdev_desc_get_bdev(base_info->desc),
+-							base_ch, _raid1_submit_rw_request);
+-				return 0;
+-			}
+-
+-			base_bdev_io_not_submitted = raid_bdev->num_base_bdevs -
+-						     raid_io->base_bdev_io_submitted;
+-			raid_bdev_io_complete_part(raid_io, base_bdev_io_not_submitted,
+-						   SPDK_BDEV_IO_STATUS_FAILED);
++		if (spdk_unlikely(ret == -ENOMEM)) {
++			raid_bdev_queue_io_wait(raid_io, spdk_bdev_desc_get_bdev(base_info->desc),
++						base_ch, _raid1_submit_rw_request);
+ 			return 0;
+ 		}
+ 
+-		raid_io->base_bdev_io_submitted++;
++		raid1_write_submitted(raid_io, idx, ret == 0);
+ 	}
+ 
+-	if (raid_io->base_bdev_io_submitted == 0) {
+-		ret = -ENODEV;
+-	}
+-
+-	return ret;
++	return 0;
+ }
+ 
+ static void
+@@ -381,12 +396,12 @@ raid1_submit_null_payload_request(struct raid_bdev_io *raid_io)
+ 	struct raid_base_bdev_info *base_info;
+ 	struct spdk_io_channel *base_ch;
+ 	uint8_t idx;
+-	uint64_t base_bdev_io_not_submitted;
+ 	int ret = 0;
+ 
+ 	if (raid_io->base_bdev_io_submitted == 0) {
+ 		raid_io->base_bdev_io_remaining = raid_bdev->num_base_bdevs;
+ 		raid_bdev_io_set_default_status(raid_io, SPDK_BDEV_IO_STATUS_FAILED);
++		raid_io->taken = false;
+ 	}
+ 
+ 	raid1_init_ext_io_opts(&io_opts, raid_io);
+@@ -420,24 +435,14 @@ raid1_submit_null_payload_request(struct raid_bdev_io *raid_io)
+ 			ret = -EIO;
+ 		}
+ 
+-		if (spdk_unlikely(ret != 0)) {
+-			if (spdk_unlikely(ret == -ENOMEM)) {
+-				raid_bdev_queue_io_wait(raid_io, spdk_bdev_desc_get_bdev(base_info->desc),
+-							base_ch, _raid1_submit_null_payload_request);
+-				return;
+-			}
+-
+-			base_bdev_io_not_submitted = raid_bdev->num_base_bdevs -
+-						     raid_io->base_bdev_io_submitted;
+-			raid_bdev_io_complete_part(raid_io, base_bdev_io_not_submitted,
+-						   SPDK_BDEV_IO_STATUS_FAILED);
++		if (spdk_unlikely(ret == -ENOMEM)) {
++			raid_bdev_queue_io_wait(raid_io, spdk_bdev_desc_get_bdev(base_info->desc),
++						base_ch, _raid1_submit_null_payload_request);
+ 			return;
+ 		}
+ 
+-		raid_io->base_bdev_io_submitted++;
++		raid1_write_submitted(raid_io, idx, ret == 0);
+ 	}
+-
+-	assert(raid_io->base_bdev_io_submitted != 0);
+ }
+ 
+ static void
+diff --git a/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c b/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
+index 315ad76..50c022a 100644
+--- a/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
++++ b/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
+@@ -47,9 +47,6 @@ DEFINE_STUB(spdk_bdev_notify_blockcnt_change, int, (struct spdk_bdev *bdev, uint
+ DEFINE_STUB(spdk_bdev_flush_blocks, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+ 		uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
+ 		void *cb_arg), 0);
+-DEFINE_STUB(spdk_bdev_unmap_blocks, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+-		uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
+-		void *cb_arg), 0);
+ 
+ /* Evariops 0047: the I/O the module submitted, in order, so a test reads back which
+  * member served a read and where a write landed, and completes each in turn. */
+@@ -80,6 +77,36 @@ ut_record_io(bool write, struct spdk_bdev_desc *desc, uint64_t offset_blocks, ui
+ 	}
+ }
+ 
++/* Evariops 0110: the members that refuse a write when it is submitted. */
++static const struct spdk_bdev_desc *g_refusing[3];
++
++static bool
++ut_member_refuses(const struct spdk_bdev_desc *desc)
++{
++	size_t i;
++
++	for (i = 0; i < SPDK_COUNTOF(g_refusing); i++) {
++		if (g_refusing[i] == desc) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
++int
++spdk_bdev_unmap_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		       uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
++		       void *cb_arg)
++{
++	if (ut_member_refuses(desc)) {
++		return -EINVAL;
++	}
++	ut_record_io(true, desc, offset_blocks, num_blocks, cb, cb_arg);
++
++	return 0;
++}
++
+ int
+ spdk_bdev_readv_blocks_ext(struct spdk_bdev_desc *desc,
+ 			   struct spdk_io_channel *ch,
+@@ -97,6 +124,9 @@ spdk_bdev_writev_blocks_ext(struct spdk_bdev_desc *desc,
+ 			    struct iovec *iov, int iovcnt, uint64_t offset_blocks, uint64_t num_blocks,
+ 			    spdk_bdev_io_completion_cb cb, void *cb_arg, struct spdk_bdev_ext_io_opts *opts)
+ {
++	if (ut_member_refuses(desc)) {
++		return -EINVAL;
++	}
+ 	ut_record_io(true, desc, offset_blocks, num_blocks, cb, cb_arg);
+ 
+ 	return 0;
+@@ -934,6 +964,61 @@ test_raid1_read_error(void)
+ 	run_for_each_raid1_config(_test_raid1_read_error);
+ }
+ 
++/* Evariops 0110: a member that refuses a write when it is submitted has missed it, as if it had
++ * failed it: it leaves the raid once another member took the write, and the write succeeds with
++ * that one. A write they all refuse fails, and costs the raid no member. */
++static void
++_test_raid1_write_refused(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel *raid_ch)
++{
++	struct raid1_info *r1_info = raid_bdev->module_private;
++	const uint8_t num = raid_bdev->num_base_bdevs;
++	const uint32_t all = SPDK_BIT(num) - 1;
++	struct raid_bdev_io *raid_io;
++	struct spdk_bdev_io bdev_io = {};
++	uint32_t refusing;
++	bool unmap;
++	int i;
++
++	for (refusing = 1; refusing <= 2 * all + 1; refusing++) {
++		unmap = refusing > all;
++		for (i = 0; i < num; i++) {
++			raid_bdev->base_bdev_info[i].is_failed = false;
++			g_refusing[i] = refusing & SPDK_BIT(i) ? raid_bdev->base_bdev_info[i].desc : NULL;
++		}
++		g_num_ios = 0;
++		g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
++		if (unmap) {
++			raid_io = get_raid_io(r1_info, raid_ch, SPDK_BDEV_IO_TYPE_UNMAP, 64);
++			raid1_submit_null_payload_request(raid_io);
++		} else {
++			raid_io = get_raid_io(r1_info, raid_ch, SPDK_BDEV_IO_TYPE_WRITE, 64);
++			raid1_submit_rw_request(raid_io);
++		}
++		for (i = 0; i < g_num_ios; i++) {
++			CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_PENDING);
++			g_ios[i].cb(&bdev_io, true, g_ios[i].cb_arg);
++		}
++
++		CU_ASSERT(g_io_status == ((refusing & all) == all ? SPDK_BDEV_IO_STATUS_FAILED :
++					  SPDK_BDEV_IO_STATUS_SUCCESS));
++		for (i = 0; i < num; i++) {
++			CU_ASSERT(raid_bdev->base_bdev_info[i].is_failed ==
++				  ((refusing & SPDK_BIT(i)) && (refusing & all) != all));
++		}
++	}
++
++	memset(g_refusing, 0, sizeof(g_refusing));
++	for (i = 0; i < num; i++) {
++		raid_bdev->base_bdev_info[i].is_failed = false;
++	}
++}
++
++static void
++test_raid1_write_refused(void)
++{
++	run_for_each_raid1_config(_test_raid1_write_refused);
++}
++
+ /* Evariops 0098: a failed member stays in the channels until the raid is drained, without the
+  * write it failed, which its peers acknowledged: no read is served from it, nor a peer repaired
+  * with what it holds. */
+@@ -993,6 +1078,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid1_process_window_in_parts);
+ 	CU_ADD_TEST(suite, test_raid1_process_zero_part_written_as_zeroes);
+ 	CU_ADD_TEST(suite, test_raid1_write_error);
++	CU_ADD_TEST(suite, test_raid1_write_refused);
+ 	CU_ADD_TEST(suite, test_raid1_write_taken_by_a_joiner_alone);
+ 	CU_ADD_TEST(suite, test_raid1_write_capacity_exceeded);
+ 	CU_ADD_TEST(suite, test_raid1_read_error);
