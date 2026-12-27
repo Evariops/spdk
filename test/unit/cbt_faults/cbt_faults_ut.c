@@ -83,17 +83,23 @@ cbt0(void)
 	return cbt_find_by_name("cbt0");
 }
 
+static bool
+is_set(const uint64_t *bitmap, uint64_t chunk)
+{
+	return (bitmap[chunk / 64] & (1ULL << (chunk % 64))) != 0;
+}
+
 /* The chunk is in the live bitmap, or in the delta an epoch holds. */
 static bool
 is_tracked(uint64_t chunk)
 {
 	struct cbt_epoch *ep;
 
-	if (cbt0()->bitmap[chunk / 8] & (1u << (chunk % 8))) {
+	if (is_set(cbt0()->bitmap, chunk)) {
 		return true;
 	}
 	TAILQ_FOREACH(ep, &cbt0()->epochs, link) {
-		if (ep->bitmap_frozen != NULL && (ep->bitmap_frozen[chunk / 8] & (1u << (chunk % 8)))) {
+		if (ep->bitmap_frozen != NULL && is_set(ep->bitmap_frozen, chunk)) {
 			return true;
 		}
 	}
@@ -393,6 +399,46 @@ test_epoch(void)
 	CU_ASSERT(ut_each_fault(run_epoch) > 0);
 }
 
+/* ── Growth ────────────────────────────────────────────────────────── */
+
+/* The base grows. Without memory for larger bitmaps the cbt keeps its size, what it knows, and
+ * tells an epoch that it does not cover the device; the next growth finds the memory. */
+static void
+run_growth(void)
+{
+	bool grown;
+
+	cbt_setup();
+	CU_ASSERT(ut_host_write(&g_host, 3 * CHUNK, 1, 'n') == 0);
+	ut_faults_on();
+	ut_disk_grow(g_base, 2 * NUM_BLOCKS);
+	poll_threads();
+	ut_faults_off();
+	grown = cbt0()->total_blocks == 2 * NUM_BLOCKS;
+	CU_ASSERT(grown || (cbt0()->total_blocks == NUM_BLOCKS && ut_fault_fired()));
+	CU_ASSERT(cbt0()->growth.bitmap == NULL && cbt0()->growth.bitmap_prev == NULL);
+	CU_ASSERT(spdk_bdev_get_num_blocks(&cbt0()->cbt_bdev) == cbt0()->total_blocks);
+	check_nothing_lost();
+	CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e1", "target", 1, NULL) == 0);
+	CU_ASSERT(cbt_find_epoch(cbt0(), "e1")->truncated == !grown);
+
+	ut_disk_grow(g_base, 3 * NUM_BLOCKS);
+	poll_threads();
+	CU_ASSERT(cbt0()->total_blocks == 3 * NUM_BLOCKS);
+	CU_ASSERT(ut_host_write(&g_host, 3 * NUM_BLOCKS - 1, 1, 'n') == 0);
+	CU_ASSERT(is_tracked((3 * NUM_BLOCKS - 1) / CHUNK));
+	CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "e1") == 0);
+	check_nothing_lost();
+	CU_ASSERT(bdev_cbt_epoch_close("cbt0", "e1", CBT_EPOCH_CLOSE_PRESERVE, NULL) == 0);
+	cbt_teardown();
+}
+
+static void
+test_growth(void)
+{
+	CU_ASSERT(ut_each_fault(run_growth) > 0);
+}
+
 /* ── Rebuild ───────────────────────────────────────────────────────── */
 
 static struct cbt_rebuild_result g_result;
@@ -514,6 +560,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_create_deferred);
 	CU_ADD_TEST(suite, test_host_io);
 	CU_ADD_TEST(suite, test_epoch);
+	CU_ADD_TEST(suite, test_growth);
 	CU_ADD_TEST(suite, test_rebuild);
 	CU_ADD_TEST(suite, test_no_site_missed);
 

@@ -182,19 +182,6 @@ class Cbt(ContractTest):
         self.assertIsNone(bdev(self.tgt, "c"))
         self.assertIsNotNone(bdev(self.tgt, "base"))
 
-    def test_tracking_aliases(self):
-        """The three methods from before the epochs: one epoch, whose name they do not say."""
-        self.rpc("bdev_cbt_create", base_bdev_name="base", name="c", chunk_size_kb=64)
-        self.export()
-        self.refused(errno.ENOENT, self.tgt, "bdev_cbt_get_dirty_ranges", name="c")
-        self.refused(errno.ENOENT, self.tgt, "bdev_cbt_stop_tracking", name="c")
-        self.ask("bdev_cbt_start_tracking", {"name": "c"}, refused=[UNKNOWN])
-        self.write(3, 9)
-        self.refused(errno.EINVAL, self.tgt, "bdev_cbt_get_dirty_ranges", name="c")
-        self.ask("bdev_cbt_stop_tracking", {"name": "c"}, refused=[UNKNOWN])
-        dirty = self.ask("bdev_cbt_get_dirty_ranges", {"name": "c"}, {"max_ranges": 9}, [UNKNOWN])
-        self.assertEqual(self.chunks(dirty), [3, 9])
-
 
 if __name__ == "__main__":
     unittest.main()

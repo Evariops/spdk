@@ -5,18 +5,26 @@
 
 #include "bdev/ut/ut_ramdisk.h"
 
-/* A test may make the module's next plain allocation fail. */
+/* A test may make the module's next allocation fail. */
 static bool g_fail_malloc;
 
 static void *
-ut_malloc(size_t size)
+ut_failable_malloc(size_t size)
 {
 	return g_fail_malloc ? NULL : malloc(size);
 }
 
-#define malloc(size) ut_malloc(size)
+static void *
+ut_failable_calloc(size_t num, size_t size)
+{
+	return g_fail_malloc ? NULL : calloc(num, size);
+}
+
+#define malloc(size) ut_failable_malloc(size)
+#define calloc(num, size) ut_failable_calloc(num, size)
 #include "bdev/cbt/vbdev_cbt.c"
 #undef malloc
+#undef calloc
 /* The proofs of epoch_close(consumed) are the raid module's own. */
 #include "bdev/raid/bdev_raid_outcomes.c"
 
@@ -102,7 +110,7 @@ cbt0(void)
 static bool
 live_dirty(uint64_t chunk)
 {
-	return cbt0()->bitmap[chunk / 8] & (1u << (chunk % 8));
+	return cbt0()->bitmap[chunk / 64] >> (chunk % 64) & 1;
 }
 
 static uint64_t
@@ -198,6 +206,31 @@ test_marks(void)
 	cbt_teardown();
 }
 
+/* A range of whole words of the bitmap, with a part of one at each end; then the bits around
+ * are still clear, and a mark inside changes nothing. */
+static void
+test_marks_a_long_range(void)
+{
+	const uint64_t want[][2] = { {60, 10}, {0, 64}, {64, 64}, {61, 134}, {63, 130} };
+	size_t i;
+
+	cbt_setup();
+	for (i = 0; i < SPDK_COUNTOF(want); i++) {
+		CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e1", "member", 1, NULL) == 0);
+		g_host.outstanding = 1;
+		CU_ASSERT(spdk_bdev_unmap_blocks(g_host.desc, g_host.ch, want[i][0] * CHUNK,
+						 want[i][1] * CHUNK, ut_host_done, &g_host) == 0);
+		poll_threads();
+		CU_ASSERT(ut_host_write(&g_host, (want[i][0] + 3) * CHUNK, CHUNK, 'a') == 0);
+		CU_ASSERT(live_count() == want[i][1]);
+		CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "e1") == 0);
+		check_ranges("e1", RANGES({want[i][0], want[i][1]}));
+		close_epoch("e1");
+		CU_ASSERT(bdev_cbt_reset("cbt0") == 0);
+	}
+	cbt_teardown();
+}
+
 /* An unmap and a write-zeroes change the content as a write does, and a write that
  * fails may have reached the medium in part. */
 static void
@@ -262,7 +295,7 @@ marker_run(void *arg)
 	for (round = 0; round < 20000; round++) {
 		first = rand_r(&m->seed) % NUM_CHUNKS;
 		num = 1 + rand_r(&m->seed) % spdk_min(24, NUM_CHUNKS - first);
-		cbt_mark_dirty_bits(m->cbt, first * CHUNK, num * CHUNK);
+		cbt_mark_dirty(m->cbt->bitmap, m->cbt->chunk_shift, first * CHUNK, num * CHUNK);
 		for (i = first; i < first + num; i++) {
 			m->want[i / 8] |= 1u << (i % 8);
 		}
@@ -341,6 +374,196 @@ test_dirty_ranges_limit(void)
 	free(q);
 	close_epoch("e1");
 	cbt_teardown();
+}
+
+/* ── Growth ────────────────────────────────────────────────────────── */
+
+#define GROWN_CHUNKS	(3 * NUM_CHUNKS)
+#define GROWN_BLOCKS	(GROWN_CHUNKS * CHUNK - 3)
+
+static uint64_t
+cbt_blocks(void)
+{
+	return spdk_bdev_get_num_blocks(&cbt0()->cbt_bdev);
+}
+
+/* The base grows: the cbt follows it, keeps the marks and the window it had, and the next
+ * member to leave is owed a delta again, in the new blocks too. */
+static void
+test_growth(void)
+{
+	struct vbdev_cbt_epoch_facts facts;
+	struct vbdev_cbt_range *q = NULL;
+	char id[CBT_EPOCH_ID_MAX];
+	uint32_t n = 0;
+
+	cbt_setup();
+	CU_ASSERT(ut_host_write(&g_host, 1 * CHUNK, 1, 'n') == 0);
+	spdk_delay_us(CBT_ROTATE_MIN_INTERVAL_US);
+	CU_ASSERT(bdev_cbt_rotate("cbt0") == 0);
+	CU_ASSERT(ut_host_write(&g_host, 5 * CHUNK, 1, 'n') == 0);
+	CU_ASSERT(ut_host_write(&g_host, NUM_BLOCKS - 1, 1, 'n') == 0);
+
+	ut_disk_grow(g_base, GROWN_BLOCKS);
+	ut_disk_grow(g_target, GROWN_BLOCKS);
+	SPDK_CU_ASSERT_FATAL(cbt_blocks() == GROWN_BLOCKS);
+	CU_ASSERT(live_dirty(5) && live_dirty(NUM_CHUNKS - 1));
+	CU_ASSERT(live_count() == 2);
+	CU_ASSERT(ut_host_write(&g_host, 2 * NUM_CHUNKS * CHUNK, 2 * CHUNK, 'n') == 0);
+	CU_ASSERT(ut_host_write(&g_host, GROWN_BLOCKS - 1, 1, 'n') == 0);
+
+	CU_ASSERT(vbdev_cbt_auto_epoch_open("base", "member") == 0);
+	CU_ASSERT(vbdev_cbt_query_latest_epoch("cbt0", &facts) == 0);
+	CU_ASSERT(!facts.truncated);
+	snprintf(id, sizeof(id), "%s", TAILQ_FIRST(&cbt0()->epochs)->epoch_id);
+	CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", id) == 0);
+	SPDK_CU_ASSERT_FATAL(vbdev_cbt_query_epoch_ranges("cbt0", id, 8, &q, &n) == 0);
+	SPDK_CU_ASSERT_FATAL(n == 5);
+	CU_ASSERT(q[0].offset_blocks == 1 * CHUNK && q[1].offset_blocks == 5 * CHUNK);
+	CU_ASSERT(q[2].offset_blocks == (NUM_CHUNKS - 1) * CHUNK && q[2].num_blocks == CHUNK);
+	CU_ASSERT(q[3].offset_blocks == 2 * NUM_CHUNKS * CHUNK && q[3].num_blocks == 2 * CHUNK);
+	/* the chunk the device ends in is a short one */
+	CU_ASSERT(q[4].offset_blocks + q[4].num_blocks == GROWN_BLOCKS);
+	CU_ASSERT(q[4].num_blocks == CHUNK - 3);
+	free(q);
+
+	CU_ASSERT(rebuild_start(id, 0, 4) == 0);
+	poll_threads();
+	CU_ASSERT(g_result.completed && g_result.chunks_copied == 6);
+	CU_ASSERT(ut_holds(g_target, 2 * NUM_CHUNKS * CHUNK, 2 * CHUNK, 'n'));
+	close_epoch(id);
+	cbt_teardown();
+}
+
+/* The I/O goes on while the channels move to the larger bitmap one after the other: whichever
+ * one a write marks, at its submission and at its completion, it is in the delta. */
+static void
+test_growth_during_writes(void)
+{
+	struct ut_host other;
+
+	cbt_setup();
+	set_thread(1);
+	ut_host_open(&other, "cbt0", true);
+	set_thread(0);
+
+	/* one write sent before, answered after */
+	g_base->hold = true;
+	ut_host_write_start(&g_host, 3 * CHUNK, 1, 'n');
+	ut_disk_grow_start(g_base, GROWN_BLOCKS);
+	poll_thread_times(0, 1);		/* the event */
+	SPDK_CU_ASSERT_FATAL(cbt0()->growth.bitmap != NULL);
+	CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e1", "member", 1, NULL) == 0);
+	CU_ASSERT(cbt_find_epoch(cbt0(), "e1")->truncated);
+	poll_thread_times(0, 1);		/* the channel of thread 0 moves */
+	g_base->hold = false;
+	ut_host_write_start(&g_host, 5 * CHUNK, 1, 'n');
+	set_thread(1);
+	ut_host_write_start(&other, 7 * CHUNK, 1, 'n');
+	set_thread(0);
+	CU_ASSERT(cbt_blocks() == NUM_BLOCKS);
+	CU_ASSERT(bdev_cbt_rotate("cbt0") == -EBUSY);
+	poll_threads();
+	CU_ASSERT(cbt_blocks() == GROWN_BLOCKS);
+	ut_disk_release(g_base, 0);
+	poll_threads();
+	CU_ASSERT(live_dirty(3) && live_dirty(5) && live_dirty(7));
+	CU_ASSERT(live_count() == 3);
+
+	set_thread(1);
+	ut_host_close(&other);
+	set_thread(0);
+	cbt_teardown();
+}
+
+/* A channel created behind the pass that moves the others marks the larger bitmap at once:
+ * the other one is about to be freed. */
+static void
+test_growth_new_channel(void)
+{
+	struct ut_host late;
+
+	cbt_setup();
+	ut_disk_grow_start(g_base, GROWN_BLOCKS);
+	poll_thread_times(0, 1);
+	poll_thread_times(0, 1);		/* the only channel has moved */
+	SPDK_CU_ASSERT_FATAL(cbt0()->growth.bitmap != NULL);
+	set_thread(1);
+	ut_host_open(&late, "cbt0", true);
+	set_thread(0);
+	poll_threads();
+	CU_ASSERT(cbt0()->growth.bitmap == NULL);
+	set_thread(1);
+	ut_host_write_start(&late, 9 * CHUNK, 1, 'n');
+	poll_threads();
+	CU_ASSERT(live_dirty(9));
+	ut_host_close(&late);
+	set_thread(0);
+	cbt_teardown();
+}
+
+/* A second growth during the first one is not lost. */
+static void
+test_growth_twice(void)
+{
+	cbt_setup();
+	ut_disk_grow_start(g_base, 2 * NUM_BLOCKS);
+	poll_thread_times(0, 1);
+	SPDK_CU_ASSERT_FATAL(cbt0()->growth.bitmap != NULL);
+	ut_disk_grow(g_base, GROWN_BLOCKS);
+	CU_ASSERT(cbt_blocks() == GROWN_BLOCKS);
+	CU_ASSERT(cbt0()->growth.bitmap == NULL);
+	cbt_teardown();
+}
+
+/* Without memory for a larger bitmap the cbt keeps its size, and says of its epochs what they
+ * are: short of the new blocks. The next resize catches up. */
+static void
+test_growth_no_memory(void)
+{
+	cbt_setup();
+	CU_ASSERT(ut_host_write(&g_host, 4 * CHUNK, 1, 'n') == 0);
+	g_fail_malloc = true;
+	ut_disk_grow(g_base, 2 * NUM_BLOCKS);
+	g_fail_malloc = false;
+	CU_ASSERT(cbt_blocks() == NUM_BLOCKS);
+	CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e1", "member", 1, NULL) == 0);
+	CU_ASSERT(cbt_find_epoch(cbt0(), "e1")->truncated);
+
+	ut_disk_grow(g_base, GROWN_BLOCKS);
+	CU_ASSERT(cbt_blocks() == GROWN_BLOCKS);
+	CU_ASSERT(live_dirty(4) && live_count() == 1);
+	cbt_teardown();
+}
+
+/* The cbt goes while a channel is still to move. */
+static void
+test_growth_then_delete(void)
+{
+	struct spdk_io_channel *ch;
+	int rc = -EINPROGRESS;
+
+	cbt_setup();
+	set_thread(1);
+	ch = spdk_get_io_channel(cbt0());
+	SPDK_CU_ASSERT_FATAL(ch != NULL);
+	set_thread(0);
+	ut_host_close(&g_host);
+	ut_disk_grow_start(g_base, GROWN_BLOCKS);
+	poll_thread_times(0, 1);
+	SPDK_CU_ASSERT_FATAL(cbt0()->growth.bitmap != NULL);
+	bdev_cbt_delete_disk("cbt0", cbt_deleted, &rc);
+	poll_thread_times(0, 20);
+	CU_ASSERT(cbt0() == NULL);
+	poll_threads();
+	set_thread(1);
+	spdk_put_io_channel(ch);
+	set_thread(0);
+	poll_threads();
+	CU_ASSERT(rc == 0);
+	ut_disk_free(g_base);
+	ut_disk_free(g_target);
+	ut_teardown();
 }
 
 /* The base grew under a live epoch: no bitmap covers the growth zone, so the epoch gives the
@@ -843,7 +1066,7 @@ test_rebuild_submission_error(void)
 	cbt_teardown();
 }
 
-/* The base bdev grew: no bitmap covers the growth, whatever was copied is not the
+/* The base bdev grew under an epoch: whatever was copied is not the
  * whole delta, and no rebuild of it may end completed. */
 static void
 test_rebuild_of_truncated_epoch(void)
@@ -876,10 +1099,10 @@ test_rebuild_of_truncated_epoch(void)
 	close_epoch("e1");
 	CU_ASSERT(live_count() == 40);
 
-	/* and an epoch opened after it is no better */
+	/* the cbt has followed: an epoch opened now covers the device */
 	CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e2", "member", 1, NULL) == 0);
 	CU_ASSERT(vbdev_cbt_query_latest_epoch("cbt0", &facts) == 0);
-	CU_ASSERT(facts.truncated);
+	CU_ASSERT(!facts.truncated);
 	cbt_teardown();
 }
 
@@ -1170,10 +1393,17 @@ main(int argc, char **argv)
 	CU_initialize_registry();
 	suite = CU_add_suite("vbdev_cbt", NULL, NULL);
 	CU_ADD_TEST(suite, test_marks);
+	CU_ADD_TEST(suite, test_marks_a_long_range);
 	CU_ADD_TEST(suite, test_marks_every_change);
 	CU_ADD_TEST(suite, test_marks_match_reference);
 	CU_ADD_TEST(suite, test_concurrent_marks_and_freezes);
 	CU_ADD_TEST(suite, test_dirty_ranges_limit);
+	CU_ADD_TEST(suite, test_growth);
+	CU_ADD_TEST(suite, test_growth_during_writes);
+	CU_ADD_TEST(suite, test_growth_new_channel);
+	CU_ADD_TEST(suite, test_growth_twice);
+	CU_ADD_TEST(suite, test_growth_no_memory);
+	CU_ADD_TEST(suite, test_growth_then_delete);
 	CU_ADD_TEST(suite, test_truncated_epoch_gives_no_seed);
 	CU_ADD_TEST(suite, test_epoch_covers_member);
 	CU_ADD_TEST(suite, test_freeze_during_write);

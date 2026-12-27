@@ -54,10 +54,11 @@ struct tier_bdev_io {
 	int			remaining;	/* legs in flight, plus one while the cursor moves */
 	uint64_t		pos;		/* next composite block without a leg */
 	uint8_t			md_leg;		/* next mirror for the metadata at pos: 0, 1 */
-	uint8_t			md_good;	/* mirrors that took the metadata part */
+	uint8_t			md_good;	/* the mirrors that took the metadata part: tier_md_bit() */
 	bool			md_retry_done;	/* at most one mirror-failover retry per md read */
 	uint32_t		md_read_band;	/* the mirror an md read went to */
 	bool			failed;		/* a part with no other copy failed */
+	bool			reset_sent;	/* a reset: to one disk at least */
 	struct spdk_bdev_io_wait_entry	io_wait;
 };
 
@@ -136,14 +137,15 @@ vbdev_tier_clear_usage_provider(struct vbdev_tier *t)
  * I/O completion
  * -------------------------------------------------------------------------- */
 
-/* Map a base bdev back to its band (leg completions only carry the base bdev_io). */
+/* Map a base bdev back to its band (leg completions only carry the base bdev_io). On any
+ * reactor, while the composite's thread may be closing the desc of another band. */
 static struct tier_band *
 tier_band_by_base_bdev(struct vbdev_tier *t, struct spdk_bdev *base)
 {
 	struct tier_band *b;
 
 	TAILQ_FOREACH(b, &t->bands, link) {
-		if (b->desc != NULL && spdk_bdev_desc_get_bdev(b->desc) == base) {
+		if (__atomic_load_n(&b->base_bdev, __ATOMIC_RELAXED) == base) {
 			return b;
 		}
 	}
@@ -301,29 +303,44 @@ tier_md_record_down(void *arg)
 	tier_md_down_recorded(orig_io, rc);
 }
 
+#define TIER_MD_BOTH 3
+
+/* The bit of a metadata mirror in tier_bdev_io.md_good. */
+static uint8_t
+tier_md_bit(const struct vbdev_tier *t, uint32_t band_id)
+{
+	return band_id == t->md_mirror_a ? 1 : 2;
+}
+
 /* Drop one reference of remaining; the last completes the original. */
 static void
 tier_io_put(struct spdk_bdev_io *orig_io)
 {
 	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)orig_io->driver_ctx;
 	struct vbdev_tier *t = SPDK_CONTAINEROF(orig_io->bdev, struct vbdev_tier, bdev);
+	uint32_t down;
+	uint8_t good = io_ctx->md_good;
 	bool ok;
 
 	if (--io_ctx->remaining > 0) {
 		return;
 	}
-	/* The metadata part succeeds when a mirror took it, raid1 semantics: the other was
-	 * degraded. Every other part must have succeeded. */
+	/* The metadata part succeeds when a mirror that serves took it, raid1 semantics. The
+	 * one that is down may have been taken down by another operation after it took this
+	 * one: nothing reads it any more. Every other part must have succeeded. */
+	down = __atomic_load_n(&t->md_down, __ATOMIC_ACQUIRE);
+	if (down != UINT32_MAX) {
+		good &= ~tier_md_bit(t, down);
+	}
 	ok = !io_ctx->failed;
 	if (orig_io->type != SPDK_BDEV_IO_TYPE_READ &&
-	    orig_io->u.bdev.offset_blocks < t->md_num_blocks && io_ctx->md_good == 0) {
+	    orig_io->u.bdev.offset_blocks < t->md_num_blocks && good == 0) {
 		ok = false;
 	}
 	/* The metadata is on one mirror only. Acknowledge it once a durable superblock says
 	 * which, writing one if none does yet: there may have been no other disk to write it
 	 * to so far. If it cannot be written, the operation is failed. */
-	if (ok && io_ctx->md_good == 1 &&
-	    __atomic_load_n(&t->md_down, __ATOMIC_ACQUIRE) != UINT32_MAX &&
+	if (ok && good != 0 && io_ctx->md_good != TIER_MD_BOTH && down != UINT32_MAX &&
 	    !__atomic_load_n(&t->md_down_durable, __ATOMIC_ACQUIRE)) {
 		spdk_thread_send_msg(t->thread, tier_md_record_down, orig_io);
 		return;
@@ -349,7 +366,7 @@ _tier_leg_complete(struct spdk_bdev_io *leg_io, bool success, void *cb_arg)
 	} else if (!leg_md) {
 		io_ctx->failed |= !success;
 	} else if (success) {
-		io_ctx->md_good++;
+		io_ctx->md_good |= tier_md_bit(t, band->band_id);
 	} else {
 		tier_degrade_md_leg(t, band);
 	}
@@ -654,10 +671,20 @@ tier_write_fits(struct vbdev_tier *t, const struct spdk_bdev_io *orig_io)
 	return band != NULL;
 }
 
-/* RESET fan-out: reset every distinct active base disk and complete the composite
- * reset only when all legs finish. Uses a dedicated completion (not
- * _tier_leg_complete) because a reset carries no LBA range — is_md_range() would
- * misclassify it and wrongly degrade an md leg on failure. */
+/* A reset goes to every ACTIVE band's disk and completes with the last of them. It has no LBA
+ * range: neither _tier_leg_complete, which would take one of its legs for a metadata leg, nor
+ * tier_io_put is for it. */
+static void
+tier_reset_put(struct spdk_bdev_io *orig_io)
+{
+	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)orig_io->driver_ctx;
+
+	if (--io_ctx->remaining == 0) {
+		spdk_bdev_io_complete(orig_io, io_ctx->failed || !io_ctx->reset_sent ?
+				      SPDK_BDEV_IO_STATUS_FAILED : SPDK_BDEV_IO_STATUS_SUCCESS);
+	}
+}
+
 static void
 _tier_reset_leg_complete(struct spdk_bdev_io *leg_io, bool success, void *cb_arg)
 {
@@ -666,56 +693,50 @@ _tier_reset_leg_complete(struct spdk_bdev_io *leg_io, bool success, void *cb_arg
 	struct vbdev_tier *t = SPDK_CONTAINEROF(orig_io->bdev, struct vbdev_tier, bdev);
 	struct spdk_bdev *leg_bdev = leg_io->bdev;
 
-	if (!success) {
-		io_ctx->failed = true;
-	}
+	io_ctx->failed |= !success;
 	spdk_bdev_free_io(leg_io);
 	tier_leg_channel_release(t, spdk_io_channel_get_ctx(io_ctx->ch), leg_bdev);
-	if (--io_ctx->remaining == 0) {
-		spdk_bdev_io_complete(orig_io, io_ctx->failed ? SPDK_BDEV_IO_STATUS_FAILED :
-				      SPDK_BDEV_IO_STATUS_SUCCESS);
-	}
+	tier_reset_put(orig_io);
 }
 
-static int
-tier_route_reset(struct vbdev_tier *t, struct tier_io_channel *tch, struct spdk_bdev_io *bdev_io)
+/* Reset the disks from the cursor on, a band slot here. A band another reactor degrades
+ * meanwhile gets no reset, and owes none. */
+static void
+tier_reset(void *arg)
 {
-	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)bdev_io->driver_ctx;
-	struct tier_band *b;
-	int nlegs = 0, submitted = 0, rc = -EIO;
+	struct spdk_bdev_io *orig_io = arg;
+	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)orig_io->driver_ctx;
+	struct vbdev_tier *t = SPDK_CONTAINEROF(orig_io->bdev, struct vbdev_tier, bdev);
+	struct tier_io_channel *tch = spdk_io_channel_get_ctx(io_ctx->ch);
+	struct tier_band *band;
+	int rc;
 
-	TAILQ_FOREACH(b, &t->bands, link) {
-		if (tier_band_state(b) == TIER_BAND_ACTIVE && b->desc != NULL &&
-		    b->band_id < TIER_MAX_BANDS && tch->base_ch[b->band_id] != NULL) {
-			nlegs++;
-		}
-	}
-	if (nlegs == 0) {
-		return -EIO;
-	}
-	io_ctx->remaining = nlegs;
-	TAILQ_FOREACH(b, &t->bands, link) {
-		struct spdk_io_channel *base_ch;
-
-		if (tier_band_state(b) != TIER_BAND_ACTIVE || b->desc == NULL ||
-		    b->band_id >= TIER_MAX_BANDS || tch->base_ch[b->band_id] == NULL) {
+	for (; io_ctx->pos < TIER_MAX_BANDS; io_ctx->pos++) {
+		if (tch->base_ch[io_ctx->pos] == NULL) {
 			continue;
 		}
-		base_ch = tch->base_ch[b->band_id];
-		rc = spdk_bdev_reset(b->desc, base_ch, _tier_reset_leg_complete, bdev_io);
+		band = vbdev_tier_band_by_id(t, io_ctx->pos);
+		if (band == NULL || tier_band_state(band) != TIER_BAND_ACTIVE) {
+			continue;
+		}
+		rc = spdk_bdev_reset(band->desc, tch->base_ch[io_ctx->pos],
+				     _tier_reset_leg_complete, orig_io);
+		if (rc == -ENOMEM) {
+			rc = tier_wait_for_bdev_io(tch, orig_io, band, tier_reset);
+			if (rc == 0) {
+				return;
+			}
+		}
 		if (rc != 0) {
 			io_ctx->failed = true;
-			io_ctx->remaining--;
-		} else {
-			/* Gate this reactor's channel put on the leg's completion. */
-			tch->inflight[b->band_id]++;
-			submitted++;
+			continue;
 		}
+		io_ctx->remaining++;
+		io_ctx->reset_sent = true;
+		/* Gate this reactor's channel put on the leg's completion. */
+		tch->inflight[io_ctx->pos]++;
 	}
-	if (submitted == 0) {
-		return rc;
-	}
-	return 0;
+	tier_reset_put(orig_io);
 }
 
 static void
@@ -732,9 +753,7 @@ static void
 vbdev_tier_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
 {
 	struct vbdev_tier *t = SPDK_CONTAINEROF(bdev_io->bdev, struct vbdev_tier, bdev);
-	struct tier_io_channel *tch = spdk_io_channel_get_ctx(ch);
 	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)bdev_io->driver_ctx;
-	int rc = 0;
 
 	io_ctx->ch = ch;
 	io_ctx->remaining = 1;
@@ -761,18 +780,13 @@ vbdev_tier_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_
 		tier_fan_out(bdev_io);
 		return;
 	case SPDK_BDEV_IO_TYPE_RESET:
-		rc = tier_route_reset(t, tch, bdev_io);
-		break;
+		io_ctx->pos = 0;
+		io_ctx->reset_sent = false;
+		tier_reset(bdev_io);
+		return;
 	default:
 		SPDK_ERRLOG("tier: unsupported I/O type %d\n", bdev_io->type);
 		spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_FAILED);
-		return;
-	}
-
-	if (rc != 0) {
-		/* Propagate -ENOMEM as NOMEM (bdev-core retry); everything else fails. */
-		spdk_bdev_io_complete(bdev_io, rc == -ENOMEM ? SPDK_BDEV_IO_STATUS_NOMEM :
-				      SPDK_BDEV_IO_STATUS_FAILED);
 	}
 }
 
@@ -1053,6 +1067,7 @@ tier_band_try_close(struct tier_band *band)
 	}
 	if (band->desc != NULL) {
 		spdk_bdev_module_release_bdev(spdk_bdev_desc_get_bdev(band->desc));
+		__atomic_store_n(&band->base_bdev, NULL, __ATOMIC_RELAXED);
 		spdk_bdev_close(band->desc);
 		band->desc = NULL;
 	}
@@ -1348,6 +1363,7 @@ vbdev_tier_add_band(struct vbdev_tier *t, const char *base_bdev_name, enum tier_
 		return rc;
 	}
 	base_bdev = spdk_bdev_desc_get_bdev(band->desc);
+	band->base_bdev = base_bdev;
 
 	/* All bands must share the block size (mixing 512/4096 corrupts geometry).
 	 * Validated in a LOCAL and committed with the rest: assigning t->blocklen
@@ -1619,6 +1635,7 @@ vbdev_tier_assemble_band(struct vbdev_tier *t, const char *base_bdev_name, uint3
 		return rc;
 	}
 	base_bdev = spdk_bdev_desc_get_bdev(band->desc);
+	band->base_bdev = base_bdev;
 	/* Validated in a LOCAL and committed only after every check (see
 	 * vbdev_tier_add_band): a refused band must leave the composite untouched,
 	 * blocklen and sb_blocks included. */
@@ -2450,14 +2467,33 @@ struct tier_copy_ctx {
 	struct spdk_io_channel	*dst_ch;
 	void			*buf;		/* source data (also the write buffer) */
 	void			*vbuf;		/* read-back verify buffer */
+	uint64_t		src_phys;
 	uint64_t		dst_phys;
 	uint64_t		num_blocks;
 	uint32_t		blocklen;
 	uint32_t		src_crc;	/* CRC32c of buf, computed after the source read */
 	bool			verify;		/* run the read-back + CRC check (per disk class) */
+	struct spdk_bdev_io_wait_entry	io_wait;
 	tier_relocate_cb	cb_fn;
 	void			*cb_arg;
 };
+
+/* A step of a copy found no bdev_io: run it again when there is one. Being short of them says
+ * nothing of the disks. On the copy's thread, which the channel is of. */
+static int
+tier_step_wait(struct spdk_bdev_io_wait_entry *entry, struct tier_band *band,
+	       struct spdk_io_channel *ch, spdk_bdev_io_wait_cb step, void *ctx)
+{
+	entry->bdev = spdk_bdev_desc_get_bdev(band->desc);
+	entry->cb_fn = step;
+	entry->cb_arg = ctx;
+	return spdk_bdev_queue_io_wait(entry->bdev, ch, entry);
+}
+
+static void tier_copy_read(void *arg);
+static void tier_copy_write(void *arg);
+static void tier_copy_flush(void *arg);
+static void tier_copy_read_back(void *arg);
 
 static void
 tier_copy_finish(struct tier_copy_ctx *c, int rc)
@@ -2496,26 +2532,34 @@ tier_copy_dst_alive(const struct tier_copy_ctx *c)
 	return c->dst_band->desc != NULL && tier_band_state(c->dst_band) == TIER_BAND_ACTIVE;
 }
 
+/* The outcome of submitting a step to a band. */
+static void
+tier_copy_submitted(struct tier_copy_ctx *c, int rc, struct tier_band *band,
+		    struct spdk_io_channel *ch, spdk_bdev_io_wait_cb step)
+{
+	if (rc == -ENOMEM) {
+		rc = tier_step_wait(&c->io_wait, band, ch, step, c);
+	}
+	if (rc != 0) {
+		tier_copy_finish(c, rc);
+	}
+}
+
 /* Write-then-flush durability step. A base WITHOUT FLUSH support has no volatile
  * write cache to drain — the completed write IS durable, so short-circuit to the
  * callback instead of submitting a flush that spdk_bdev_flush_blocks fails
  * synchronously. The callback must accept bdev_io == NULL on that short-circuit. */
-static void
+static int
 tier_flush_or_durable(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
 		      uint64_t offset_blocks, uint64_t num_blocks,
 		      spdk_bdev_io_completion_cb cb, void *cb_arg)
 {
-	int rc;
-
 	if (!spdk_bdev_io_type_supported(spdk_bdev_desc_get_bdev(desc),
 					 SPDK_BDEV_IO_TYPE_FLUSH)) {
 		cb(NULL, true, cb_arg);
-		return;
+		return 0;
 	}
-	rc = spdk_bdev_flush_blocks(desc, ch, offset_blocks, num_blocks, cb, cb_arg);
-	if (rc != 0) {
-		cb(NULL, false, cb_arg);
-	}
+	return spdk_bdev_flush_blocks(desc, ch, offset_blocks, num_blocks, cb, cb_arg);
 }
 
 /* Destination read-back complete — CRC32c-compare with the source. */
@@ -2547,7 +2591,6 @@ static void
 tier_copy_flush_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 {
 	struct tier_copy_ctx *c = cb_arg;
-	int rc;
 
 	if (bdev_io != NULL) {	/* NULL on the no-FLUSH-support short-circuit */
 		spdk_bdev_free_io(bdev_io);
@@ -2569,15 +2612,22 @@ tier_copy_flush_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 		tier_copy_finish(c, -ENOMEM);
 		return;
 	}
+	tier_copy_read_back(c);
+}
+
+static void
+tier_copy_read_back(void *arg)
+{
+	struct tier_copy_ctx *c = arg;
+	int rc;
+
 	if (!tier_copy_dst_alive(c)) {
 		tier_copy_finish(c, -EIO);	/* destination hot-removed mid-copy */
 		return;
 	}
 	rc = spdk_bdev_read_blocks(c->dst_band->desc, c->dst_ch, c->vbuf, c->dst_phys,
 				   c->num_blocks, tier_copy_verify_done, c);
-	if (rc != 0) {
-		tier_copy_finish(c, rc);
-	}
+	tier_copy_submitted(c, rc, c->dst_band, c->dst_ch, tier_copy_read_back);
 }
 
 static void
@@ -2590,6 +2640,15 @@ tier_copy_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 		tier_copy_finish(c, -EIO);
 		return;
 	}
+	tier_copy_flush(c);
+}
+
+static void
+tier_copy_flush(void *arg)
+{
+	struct tier_copy_ctx *c = arg;
+	int rc;
+
 	if (!tier_copy_dst_alive(c)) {
 		tier_copy_finish(c, -EIO);	/* destination hot-removed mid-copy */
 		return;
@@ -2598,15 +2657,17 @@ tier_copy_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	 * the L2P and frees the SOURCE cluster the moment this relocate ACKs, so data
 	 * still sitting in the destination's volatile write cache is LOST on a power cut.
 	 * Flush-before-commit is unconditional; the read-back and CRC stay opt-in. */
-	tier_flush_or_durable(c->dst_band->desc, c->dst_ch, c->dst_phys, c->num_blocks,
-			      tier_copy_flush_done, c);
+	rc = tier_flush_or_durable(c->dst_band->desc, c->dst_ch, c->dst_phys, c->num_blocks,
+				   tier_copy_flush_done, c);
+	if (rc != 0) {
+		tier_copy_submitted(c, rc, c->dst_band, c->dst_ch, tier_copy_flush);
+	}
 }
 
 static void
 tier_copy_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 {
 	struct tier_copy_ctx *c = cb_arg;
-	int rc;
 
 	spdk_bdev_free_io(bdev_io);
 	if (!success) {
@@ -2619,15 +2680,33 @@ tier_copy_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	if (c->verify) {
 		c->src_crc = spdk_crc32c_update(c->buf, c->num_blocks * (uint64_t)c->blocklen, ~0u);
 	}
+	tier_copy_write(c);
+}
+
+static void
+tier_copy_write(void *arg)
+{
+	struct tier_copy_ctx *c = arg;
+	int rc;
+
 	if (!tier_copy_dst_alive(c)) {
 		tier_copy_finish(c, -EIO);	/* destination hot-removed mid-copy */
 		return;
 	}
 	rc = spdk_bdev_write_blocks(c->dst_band->desc, c->dst_ch, c->buf, c->dst_phys,
 				    c->num_blocks, tier_copy_write_done, c);
-	if (rc != 0) {
-		tier_copy_finish(c, rc);
-	}
+	tier_copy_submitted(c, rc, c->dst_band, c->dst_ch, tier_copy_write);
+}
+
+static void
+tier_copy_read(void *arg)
+{
+	struct tier_copy_ctx *c = arg;
+	int rc;
+
+	rc = spdk_bdev_read_blocks(c->src_band->desc, c->src_ch, c->buf, c->src_phys,
+				   c->num_blocks, tier_copy_read_done, c);
+	tier_copy_submitted(c, rc, c->src_band, c->src_ch, tier_copy_read);
 }
 
 /* The caller must run this ENTIRE copy under an LVOL-BDEV quiesce (spdk_bdev_quiesce:
@@ -2645,7 +2724,6 @@ vbdev_tier_relocate_copy(struct vbdev_tier *t, uint64_t src_lba, uint64_t dst_lb
 	struct tier_copy_ctx *c;
 	struct tier_band *sb, *db;
 	uint64_t src_off, dst_off;
-	int rc;
 
 	sb = vbdev_tier_band_of_lba(t, src_lba, &src_off);
 	db = vbdev_tier_band_of_lba(t, dst_lba, &dst_off);
@@ -2674,6 +2752,7 @@ vbdev_tier_relocate_copy(struct vbdev_tier *t, uint64_t src_lba, uint64_t dst_lb
 	tier_band_desc_pin(db);
 	c->num_blocks = num_blocks;
 	c->blocklen = t->blocklen;
+	c->src_phys = sb->phys_offset + src_off;
 	c->dst_phys = db->phys_offset + dst_off;
 	c->verify = verify;
 	c->cb_fn = cb_fn;
@@ -2685,12 +2764,7 @@ vbdev_tier_relocate_copy(struct vbdev_tier *t, uint64_t src_lba, uint64_t dst_lb
 		tier_copy_finish(c, -ENOMEM);
 		return 0;
 	}
-
-	rc = spdk_bdev_read_blocks(sb->desc, c->src_ch, c->buf, sb->phys_offset + src_off,
-				   num_blocks, tier_copy_read_done, c);
-	if (rc != 0) {
-		tier_copy_finish(c, rc);
-	}
+	tier_copy_read(c);
 	return 0;
 }
 
@@ -2717,11 +2791,13 @@ struct tier_md_resync_ctx {
 	uint64_t		io_blocks;	/* size of the in-flight chunk */
 	int			rc;
 	bool			quiesced;
+	struct spdk_bdev_io_wait_entry	io_wait;
 	void			(*cb)(void *cb_arg, int rc);
 	void			*cb_arg;
 };
 
-static void tier_md_resync_next(struct tier_md_resync_ctx *c);
+static void tier_md_resync_next(void *arg);
+static void tier_md_resync_write(void *arg);
 
 /* The healthy source leg must stay ACTIVE; the target is DEGRADED by design and is
  * activated at the end, so only its desc matters. The desc pins keep both open under
@@ -2752,6 +2828,7 @@ tier_md_resync_unquiesced(void *cb_arg, int status)
 	if (c->buf) {
 		spdk_dma_free(c->buf);
 	}
+	t->md_resyncing = false;
 	c->cb(c->cb_arg, c->rc);
 	free(c);
 	/* Release the composite async ref LAST — it may run a deferred bdev_tier_delete,
@@ -2771,6 +2848,19 @@ tier_md_resync_finish(struct tier_md_resync_ctx *c, int rc)
 		SPDK_ERRLOG("tier '%s': md resync unquiesce dispatch failed\n", c->t->bdev.name);
 	}
 	tier_md_resync_unquiesced(c, 0);
+}
+
+/* The outcome of submitting a step to a mirror. */
+static void
+tier_md_resync_submitted(struct tier_md_resync_ctx *c, int rc, struct tier_band *band,
+			 struct spdk_io_channel *ch, spdk_bdev_io_wait_cb step)
+{
+	if (rc == -ENOMEM) {
+		rc = tier_step_wait(&c->io_wait, band, ch, step, c);
+	}
+	if (rc != 0) {
+		tier_md_resync_finish(c, rc);
+	}
 }
 
 static void
@@ -2878,13 +2968,21 @@ static void
 tier_md_resync_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 {
 	struct tier_md_resync_ctx *c = cb_arg;
-	int rc;
 
 	spdk_bdev_free_io(bdev_io);
 	if (!success) {
 		tier_md_resync_finish(c, -EIO);
 		return;
 	}
+	tier_md_resync_write(c);
+}
+
+static void
+tier_md_resync_write(void *arg)
+{
+	struct tier_md_resync_ctx *c = arg;
+	int rc;
+
 	if (!tier_md_resync_legs_alive(c)) {
 		tier_md_resync_finish(c, -ENODEV);	/* leg hot-removed mid-resync */
 		return;
@@ -2892,14 +2990,14 @@ tier_md_resync_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_ar
 	rc = spdk_bdev_write_blocks(c->dst->desc, c->dst_ch, c->buf,
 				    c->t->sb_blocks + c->off, c->io_blocks,
 				    tier_md_resync_write_done, c);
-	if (rc != 0) {
-		tier_md_resync_finish(c, rc);
-	}
+	tier_md_resync_submitted(c, rc, c->dst, c->dst_ch, tier_md_resync_write);
 }
 
+/* Read the next chunk, or flush the copy when there is none left. */
 static void
-tier_md_resync_next(struct tier_md_resync_ctx *c)
+tier_md_resync_next(void *arg)
 {
+	struct tier_md_resync_ctx *c = arg;
 	int rc;
 
 	if (!tier_md_resync_legs_alive(c)) {
@@ -2908,17 +3006,18 @@ tier_md_resync_next(struct tier_md_resync_ctx *c)
 	}
 	if (c->off >= c->t->md_num_blocks) {
 		/* Bases without FLUSH support short-circuit to the callback. */
-		tier_flush_or_durable(c->dst->desc, c->dst_ch, c->t->sb_blocks,
-				      c->t->md_num_blocks, tier_md_resync_flush_done, c);
+		rc = tier_flush_or_durable(c->dst->desc, c->dst_ch, c->t->sb_blocks,
+					   c->t->md_num_blocks, tier_md_resync_flush_done, c);
+		if (rc != 0) {
+			tier_md_resync_submitted(c, rc, c->dst, c->dst_ch, tier_md_resync_next);
+		}
 		return;
 	}
 	c->io_blocks = spdk_min(c->chunk_blocks, c->t->md_num_blocks - c->off);
 	rc = spdk_bdev_read_blocks(c->src->desc, c->src_ch, c->buf,
 				   c->t->sb_blocks + c->off, c->io_blocks,
 				   tier_md_resync_read_done, c);
-	if (rc != 0) {
-		tier_md_resync_finish(c, rc);
-	}
+	tier_md_resync_submitted(c, rc, c->src, c->src_ch, tier_md_resync_next);
 }
 
 static void
@@ -2953,6 +3052,9 @@ vbdev_tier_resync_md(struct vbdev_tier *t, uint32_t target_band_id,
 	if (target_band_id != t->md_mirror_a && target_band_id != t->md_mirror_b) {
 		return -EINVAL;	/* only md legs carry the mirrored region */
 	}
+	if (t->md_resyncing) {
+		return -EBUSY;
+	}
 	if (tier_band_state(dst) == TIER_BAND_ACTIVE) {
 		/* In sync already; its superblock may not say so yet. */
 		return tier_sb_write_all(t, cb, cb_arg);
@@ -2968,6 +3070,7 @@ vbdev_tier_resync_md(struct vbdev_tier *t, uint32_t target_band_id,
 	}
 	chunk_blocks = spdk_max(1, (1024u * 1024u) / t->blocklen);	/* 1 MiB chunks */
 	c->t = t;
+	t->md_resyncing = true;
 	tier_async_op_begin(t);	/* defer any bdev_tier_delete until this resync drains */
 	c->src = src;
 	c->dst = dst;
