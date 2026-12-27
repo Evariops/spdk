@@ -7,7 +7,7 @@ import errno
 import unittest
 
 from nvmf_tcp import NvmeError, Host, Volume, export
-from stack import BLOCK, KIB, MIB, StackTest, bdev, free_port
+from stack import BLOCK, KIB, MIB, StackTest, bdev, free_port, rebuilt
 
 STRIP = 64 * KIB
 MEMBERS = 4
@@ -96,7 +96,7 @@ class Parity(StackTest):
 
         self.rpc("bdev_raid_add_base_bdev", raid_bdev="r", base_bdev="d2")
         self.until("the member is rebuilt", lambda: "d2" in self.members() and
-                   not self.raid().get("process"))
+                   rebuilt(self.tgt, "r"))
         self.assertEqual(self.divergent(), [])
         # what was rebuilt serves in its turn
         self.rpc("bdev_raid_remove_base_bdev", name="d0")

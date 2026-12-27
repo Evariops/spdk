@@ -284,6 +284,13 @@ class StackTest(unittest.TestCase):
             time.sleep(0.05)
 
 
+def rebuilt(tgt, name):
+    """No rebuild of the raid is under way, nor about to be. The raid alone does not say so: a
+    member is in its place before its rebuild shows, but not before its outcome is open."""
+    return (all(o["finished_at"] for o in tgt.rpc("bdev_raid_get_rebuild_outcomes")) and
+            "process" not in bdev(tgt, name)["driver_specific"]["raid"])
+
+
 def bdev(tgt, name):
     """The bdev, or None."""
     try:
