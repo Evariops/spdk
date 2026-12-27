@@ -12,7 +12,7 @@ import uuid
 
 from node import Node
 from nvmf_tcp import Host, NvmeError, Queue, Volume, export
-from stack import BLOCK, KIB, MIB, StackTest, bdev, free_port
+from stack import BLOCK, KIB, MIB, StackTest, bdev, free_port, rebuilt
 
 HOSTS = 3
 PER_CLUSTER = MIB // BLOCK
@@ -144,8 +144,8 @@ class Reactors(StackTest):
             self.rpc("bdev_raid_remove_base_bdev", name="c")
             load.go_on()
             self.rpc("bdev_raid_add_base_bdev", raid_bdev="r", base_bdev="c")
-            self.until("the member is back", lambda: self.states().get("c") == "configured" and "process" not in
-                       bdev(self.tgt, "r")["driver_specific"]["raid"], 60)
+            self.until("the member is back", lambda: self.states().get("c") == "configured" and
+                       rebuilt(self.tgt, "r"), 60)
             self.agree(size // BLOCK, "v3")
             self.rpc("bdev_raid_rebuild_ranges", name="r", ranges=[{"start_lba": 0, "num_blocks": 256}])
             self.rpc("vbdev_nexus_disable_heat", name="r")
@@ -180,9 +180,8 @@ class Reactors(StackTest):
             self.rpc("bdev_raid_remove_base_bdev", name="b")
             load.go_on()
             self.rpc("bdev_raid_add_base_bdev", raid_bdev="r", base_bdev="b")
-            self.until("the member is back", lambda: bdev(self.tgt, "r")["driver_specific"]["raid"][
-                "num_base_bdevs_operational"] == 4 and "process" not in
-                bdev(self.tgt, "r")["driver_specific"]["raid"], 60)
+            self.until("the member is back", lambda: self.states().get("b") == "configured" and
+                       rebuilt(self.tgt, "r"), 60)
             self.agree(size // BLOCK, "v2")
 
     def test_tier_and_lvol(self):
