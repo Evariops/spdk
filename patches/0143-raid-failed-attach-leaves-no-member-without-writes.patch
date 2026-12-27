@@ -1,0 +1,28 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index d7ef326..7db7b3d 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3532,9 +3532,10 @@ raid_bdev_process_finish_write_sb(void *ctx)
+ 			/* A write_only member whose seeded rebuild has not completed must
+ 			 * NOT be promoted by another process's completion: its data region
+ 			 * may still be stale. Its own completion clears write_only_pending
+-			 * first, and only then may the superblock slot flip. */
++			 * first, and only then may the superblock slot flip. Nor one that is a
++			 * target still: its attach failed, and it could not be removed. */
+ 			if (base_info->is_configured && !base_info->write_only_pending &&
+-			    !base_info->missed_write) {
++			    !base_info->is_process_target && !base_info->missed_write) {
+ 				sb_base_bdev->state = RAID_SB_BASE_BDEV_CONFIGURED;
+ 				sb_base_bdev->data_offset = base_info->data_offset;
+ 				spdk_uuid_copy(&sb_base_bdev->uuid, &base_info->uuid);
+@@ -5299,6 +5300,10 @@ raid_bdev_skip_rebuild_ch_done(struct spdk_io_channel_iter *i, int status)
+ 		SPDK_ERRLOG("skip_rebuild: channel promotion failed (%s) — unwinding\n",
+ 			    spdk_strerror(-status));
+ 		sr_ctx->err = status;
++		/* No channel has it from here on, and its removal may fail: until it is out, it
++		 * is a target that got nothing, neither read nor waiting for its seeds. */
++		sr_ctx->base_info->is_process_target = true;
++		sr_ctx->base_info->write_only_pending = false;
+ 		spdk_for_each_channel(raid_bdev, raid_bdev_skip_rebuild_unwind_ch_iter,
+ 				      sr_ctx, raid_bdev_skip_rebuild_unwind_ch_done);
+ 		return;

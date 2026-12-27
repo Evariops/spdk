@@ -1,0 +1,24 @@
+diff --git a/module/bdev/raid/bdev_raid_outcomes.c b/module/bdev/raid/bdev_raid_outcomes.c
+index 48d4523..5c62869 100644
+--- a/module/bdev/raid/bdev_raid_outcomes.c
++++ b/module/bdev/raid/bdev_raid_outcomes.c
+@@ -123,8 +123,18 @@ raid_rebuild_outcome_open(const char *token, const char *raid_name,
+ 
+ 	outcome->raid_name = strdup(raid_name != NULL ? raid_name : "");
+ 	outcome->base_bdev_name = strdup(base_bdev_name != NULL ? base_bdev_name : "");
+-	spdk_uuid_copy(&outcome->raid_uuid, raid_uuid);
+ 	outcome->members = NULL;
++	if (outcome->raid_name == NULL || outcome->base_bdev_name == NULL) {
++		/* Evariops 0100: every entry is listed with its names. No entry, then, nor that of
++		 * the attempt before, which would pass for this one's. */
++		TAILQ_REMOVE(&g_raid_rebuild_outcomes, outcome, link);
++		raid_rebuild_outcome_free(outcome);
++		spdk_spin_unlock(&g_raid_rebuild_outcomes_lock);
++		SPDK_ERRLOG("Failed to allocate the names of the rebuild outcome for token '%s' — "
++			    "the attempt will be unobservable in the registry\n", token);
++		return -ENOMEM;
++	}
++	spdk_uuid_copy(&outcome->raid_uuid, raid_uuid);
+ 	outcome->num_members = 0;
+ 	outcome->start_ticks = spdk_get_ticks();
+ 	outcome->state = RAID_REBUILD_OUTCOME_RUNNING;

@@ -1,0 +1,33 @@
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index 0239fca..14c75c8 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -572,7 +572,8 @@ raid_verify_pace_poll(void *arg)
+ }
+ 
+ /* Token bucket on the verify envelope. Returns true when the next chunk may
+- * run now; otherwise arms a poller and returns false. */
++ * run now; otherwise arms a poller and returns false. Without the poller nothing
++ * would take the next chunk: the pass ends here, and c is no more. */
+ static bool
+ raid_verify_pace_admit(struct raid_verify_ctx *c, uint64_t chunk_bytes)
+ {
+@@ -593,6 +594,9 @@ raid_verify_pace_admit(struct raid_verify_ctx *c, uint64_t chunk_bytes)
+ 	}
+ 
+ 	c->pace_poller = SPDK_POLLER_REGISTER(raid_verify_pace_poll, c, 10000);
++	if (c->pace_poller == NULL) {
++		raid_verify_finish(c, -ENOMEM);
++	}
+ 	return false;
+ }
+ 
+@@ -643,7 +647,7 @@ raid_verify_next(struct raid_verify_ctx *c)
+ 		}
+ 
+ 		if (!raid_verify_pace_admit(c, pace_bytes)) {
+-			return;	/* poller re-enters raid_verify_next */
++			return;	/* the poller re-enters raid_verify_next, or it is over */
+ 		}
+ 
+ 		rc = spdk_bdev_lock_lba_range(c->desc, c->ch, c->io_lba, c->io_blocks,

@@ -1,0 +1,30 @@
+diff --git a/module/bdev/raid/raid1.c b/module/bdev/raid/raid1.c
+index 76bde7c..719b2c6 100644
+--- a/module/bdev/raid/raid1.c
++++ b/module/bdev/raid/raid1.c
+@@ -528,7 +528,9 @@ static void raid1_process_submit_write(struct raid_bdev_process_request *process
+ static void
+ _raid1_process_submit_write(void *ctx)
+ {
+-	struct raid_bdev_process_request *process_req = ctx;
++	/* raid_bdev_queue_io_wait() gives back the raid_io */
++	struct raid_bdev_process_request *process_req = SPDK_CONTAINEROF(ctx,
++			struct raid_bdev_process_request, raid_io);
+ 
+ 	raid1_process_submit_write(process_req);
+ }
+diff --git a/module/bdev/raid/raid5f.c b/module/bdev/raid/raid5f.c
+index bbb9cd9..10e0bc2 100644
+--- a/module/bdev/raid/raid5f.c
++++ b/module/bdev/raid/raid5f.c
+@@ -1208,7 +1208,9 @@ static void raid5f_process_submit_write(struct raid_bdev_process_request *proces
+ static void
+ _raid5f_process_submit_write(void *ctx)
+ {
+-	struct raid_bdev_process_request *process_req = ctx;
++	/* raid_bdev_queue_io_wait() gives back the raid_io */
++	struct raid_bdev_process_request *process_req = SPDK_CONTAINEROF(ctx,
++			struct raid_bdev_process_request, raid_io);
+ 
+ 	raid5f_process_submit_write(process_req);
+ }

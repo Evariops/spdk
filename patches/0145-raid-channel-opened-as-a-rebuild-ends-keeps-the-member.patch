@@ -1,0 +1,18 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 7db7b3d..8ceb217 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3719,9 +3719,12 @@ raid_bdev_channel_process_finish(struct spdk_io_channel_iter *i)
+ 			 * target_ch here would leak the attach-time reference; the
+ 			 * duplicate is dropped by the cleanup below. */
+ 			assert(raid_ch->base_channel[slot] != NULL);
+-		} else {
++		} else if (raid_ch->process.target_ch != NULL) {
+ 			raid_ch->base_channel[slot] = raid_ch->process.target_ch;
+ 			raid_ch->process.target_ch = NULL;
++		} else {
++			/* Opened since raid_bdev_process_finish_quiesced(): it took the member as one */
++			assert(raid_ch->base_channel[slot] != NULL);
+ 		}
+ 	}
+ 

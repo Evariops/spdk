@@ -4,7 +4,7 @@ Out-of-tree patches applied on top of upstream SPDK during the container build (
 
 ## Application order
 
-Patches are applied in **lexicographic order of filename** (`0001` … `0141`) — the Dockerfile globs `patches/*.patch` and `git apply`s each. The numeric prefix IS the contract; do not rely on any other ordering. Order matters:
+Patches are applied in **lexicographic order of filename** (`0001` … `0146`) — the Dockerfile globs `patches/*.patch` and `git apply`s each. The numeric prefix IS the contract; do not rely on any other ordering. Order matters:
 
 | # | Patch | Touches | Depends on |
 |--:|:------|:--------|:-----------|
@@ -114,12 +114,22 @@ Patches are applied in **lexicographic order of filename** (`0001` … `0141`) �
 | 0105 | a relocation asks again for the unfreeze that memory refused. The volume's I/O stayed held until a restart. `vbdev_lvol_tier_ut` | vbdev_lvol_tier_rpc | 0005, 0093 |
 | 0106 | a remap batch that names a cluster twice is refused, `-EINVAL`: the second move claimed a destination for nothing. `vbdev_lvol_tier_ut` | vbdev_lvol_tier_rpc | 0092 |
 | 0107 | an examine that had no memory answers `-ENOMEM`, not success: the lvolstore was taken for absent. `vbdev_lvol_ut` | vbdev_lvol | — |
+| 0122 | a raid is not destroyed under a quiesce. The end of a member's removal, or of a rebuild, came back to a raid already freed: a target that stopped while a member left crashed. `bdev_raid_ut`, `test/stack` | bdev_raid | 0098 |
 | 0123 | a new thin cluster is durable before the extent that gives it to the volume. A first write that failed, or a power cut, left the volume reading what an earlier one had written there. A write of a whole cluster is done before the extent. With an extent table, one flush per new cluster. `blob_faults`, `blob_ut` | blobstore | 0091 |
 | 0124 | a move whose extent is in doubt costs no acknowledged write. When neither the move nor its undoing could be written, the volume went on at the old place, and the next load could find the new one. For want of memory it tries again; when the disk refuses, the volume takes no more writes until the next load. `blob_faults` | blobstore | 0091 |
 | 0125 | the metadata pages and the clusters that a failed metadata write leaves to nobody come back at the next load. A clean stop recorded them as used, for ever. `blob_faults` | blobstore | 0091 |
 | 0126 | `bdev_lvol_quiesce` without the memory for its deadline is refused, `-ENOMEM`. It was granted, with nothing to end it if its caller died. `lvol_faults` | vbdev_lvol_quiesce_rpc | 0103 |
 | 0127 | a volume whose deletion waits for its hosts is neither relocated nor quiesced, `-ENODEV`, and a deletion that comes later waits for both. The bdev was freed with its range still held. `lvol_faults`, `vbdev_lvol_quiesce_ut` | vbdev_lvol_tier_rpc, vbdev_lvol_quiesce_rpc | 0093, 0103 |
+| 0136 | a verify pass and a repair stop at the next chunk when their raid leaves or the target stops, `-ENODEV`. A delete waited for the end of the pass, hours on a large raid. `raid_ranges_faults` | bdev_raid | 0008, 0022 |
+| 0137 | a raid that leaves waits for its superblock writes without memory of its own. Short of memory it was freed under them. `raid_faults` | bdev_raid_sb | 0098 |
+| 0138 | a rebuild outcome whose names had no memory is no entry. The next `bdev_raid_get_rebuild_outcomes` crashed the target. `raid_faults` | bdev_raid_outcomes | 0015, 0097 |
+| 0139 | a paced verify without the memory for its poller ends, `-ENOMEM`. It was never answered, and every other one refused. `raid_verify` | bdev_raid_verify_ranges | 0022 |
+| 0140 | `bdev_raid_get_rebuild_outcomes` frees the token of a request it refuses. `raid_rpc` | bdev_raid_rpc | 0015 |
 | 0141 | an I/O finds its cluster while the metadata thread changes the array of them. On arm64 it could read the new array before its content. And it read the place twice: with a discard in between, it went to LBA 0, over the super block. `stack-races` | blobstore | — |
+| 0143 | a member whose attach failed is read by nobody until it is out, nor recorded as in sync by the rebuild of another. If its removal failed too, it stayed, and got no write. `raid_faults` | bdev_raid | 0001, 0099 |
+| 0144 | a rebuild asks again for the write that found no memory. raid1 and raid5f took one structure for another: the target crashed. SPDK's own. `raid_members` | raid1, raid5f | — |
+| 0145 | a channel opened while a rebuild ends keeps the member. It lost it, and wrote to it no more, while its content was served. SPDK's own. `raid_process` | bdev_raid | 0099 |
+| 0146 | the target of a rebuild that failed is read by nobody until it is out. SPDK's own. `raid_faults` | bdev_raid | 0122 |
 
 0005 `#include`s `vbdev_tier.h` and adds `-I module/bdev/tier` to the lvol module CFLAGS via its own Makefile hunk; the Dockerfile injects the module dirs before applying patches (copy-before-apply ordering matters).
 

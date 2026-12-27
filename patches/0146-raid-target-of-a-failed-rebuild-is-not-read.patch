@@ -1,0 +1,17 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 8ceb217..359a27f 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3748,7 +3748,11 @@ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ 	raid_bdev_hold(raid_bdev);
+ 	raid_bdev->process = NULL;
+ 	__atomic_store_n(&raid_bdev->channel_process, NULL, __ATOMIC_RELEASE);
+-	process->target->is_process_target = false;
++	/* A target that was not given all the data stays one until it is out: the channels opened
++	 * until then must not read from it. */
++	if (process->status == 0) {
++		process->target->is_process_target = false;
++	}
+ 	if (process->seeded && process->status == 0) {
+ 		/* Promote read-eligibility under the whole-raid quiesce, so no read is
+ 		 * in flight across the transition. Clearing write_only_pending is what

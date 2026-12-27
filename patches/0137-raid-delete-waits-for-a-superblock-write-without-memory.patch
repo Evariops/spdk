@@ -1,0 +1,99 @@
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 91541ab..625192a 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -349,6 +349,9 @@ struct raid_bdev {
+ 	uint32_t			sb_io_md_buf_size;
+ 	/* Evariops 0098: the write of the superblock under way, those waiting behind it. */
+ 	struct raid_bdev_write_sb_ctx	*sb_write;
++	/* Evariops 0100: for the delete and the destruct to wait for them, had with the first
++	 * write: neither can fail. */
++	struct raid_bdev_write_sb_ctx	*sb_drains[2];
+ 
+ 	/* Evariops 0098: the members that missed a write which the superblock does not record yet,
+ 	 * and the writes to answer once it does (app thread only). */
+diff --git a/module/bdev/raid/bdev_raid_sb.c b/module/bdev/raid/bdev_raid_sb.c
+index c028f5d..7168f0d 100644
+--- a/module/bdev/raid/bdev_raid_sb.c
++++ b/module/bdev/raid/bdev_raid_sb.c
+@@ -73,6 +73,12 @@ raid_bdev_alloc_superblock(struct raid_bdev *raid_bdev, uint32_t block_size)
+ void
+ raid_bdev_free_superblock(struct raid_bdev *raid_bdev)
+ {
++	size_t i;
++
++	for (i = 0; i < SPDK_COUNTOF(raid_bdev->sb_drains); i++) {
++		free(raid_bdev->sb_drains[i]);
++		raid_bdev->sb_drains[i] = NULL;
++	}
+ 	spdk_dma_free(raid_bdev->sb_io_buf);
+ 	raid_bdev->sb_io_buf = NULL;
+ 	spdk_dma_free(raid_bdev->sb_io_md_buf);
+@@ -140,6 +146,16 @@ static int
+ raid_bdev_alloc_sb_io_buf(struct raid_bdev *raid_bdev)
+ {
+ 	struct raid_bdev_superblock *sb = raid_bdev->sb;
++	size_t i;
++
++	for (i = 0; i < SPDK_COUNTOF(raid_bdev->sb_drains); i++) {
++		if (raid_bdev->sb_drains[i] == NULL) {
++			raid_bdev->sb_drains[i] = calloc(1, sizeof(*raid_bdev->sb_drains[i]));
++			if (raid_bdev->sb_drains[i] == NULL) {
++				return -ENOMEM;
++			}
++		}
++	}
+ 
+ 	if (spdk_bdev_is_md_interleaved(&raid_bdev->bdev)) {
+ 		raid_bdev->sb_io_buf_size = spdk_divide_round_up(sb->length,
+@@ -470,7 +486,10 @@ raid_bdev_write_sb_fail_members(struct raid_bdev_write_sb_ctx *ctx)
+ static void
+ raid_bdev_write_sb_base_bdev_done(int status, struct raid_bdev_write_sb_ctx *ctx)
+ {
++	struct raid_bdev *raid_bdev = ctx->raid_bdev;
+ 	struct raid_bdev_write_sb_ctx *next;
++	raid_bdev_write_sb_cb cb = ctx->cb;
++	void *cb_ctx = ctx->cb_ctx;
+ 
+ 	if (status != 0) {
+ 		ctx->status = status;
+@@ -486,11 +505,17 @@ raid_bdev_write_sb_base_bdev_done(int status, struct raid_bdev_write_sb_ctx *ctx
+ 			raid_bdev_write_sb_fail_members(ctx);
+ 		}
+ 
++		status = ctx->status;
+ 		next = ctx->next;
+-		ctx->raid_bdev->sb_write = next;
++		raid_bdev->sb_write = next;
++		if (ctx->drain) {
++			/* the raid's, for the next that waits */
++			ctx->cb = NULL;
++		} else {
++			free(ctx);
++		}
+ 		/* The raid may be freed here, unless another write waits */
+-		ctx->cb(ctx->status, ctx->raid_bdev, ctx->cb_ctx);
+-		free(ctx);
++		cb(status, raid_bdev, cb_ctx);
+ 		if (next != NULL) {
+ 			raid_bdev_write_sb_start(next);
+ 		}
+@@ -648,14 +673,11 @@ raid_bdev_drain_sb_writes(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb,
+ 		return;
+ 	}
+ 
+-	ctx = calloc(1, sizeof(*ctx));
+-	if (ctx == NULL) {
+-		SPDK_ERRLOG("raid bdev %s: no memory to wait for its superblock writes\n",
+-			    raid_bdev->bdev.name);
+-		cb(-ENOMEM, raid_bdev, cb_ctx);
+-		return;
+-	}
++	/* Evariops 0100: a raid is deleted once, and destructed once at a time */
++	ctx = raid_bdev->sb_drains[0]->cb == NULL ? raid_bdev->sb_drains[0] : raid_bdev->sb_drains[1];
++	assert(ctx->cb == NULL);
+ 
++	memset(ctx, 0, sizeof(*ctx));
+ 	ctx->raid_bdev = raid_bdev;
+ 	ctx->drain = true;
+ 	ctx->cb = cb;

@@ -1,0 +1,12 @@
+diff --git a/module/bdev/raid/bdev_raid_rpc.c b/module/bdev/raid/bdev_raid_rpc.c
+index 1555214..092014b 100644
+--- a/module/bdev/raid/bdev_raid_rpc.c
++++ b/module/bdev/raid/bdev_raid_rpc.c
+@@ -1382,6 +1382,7 @@ rpc_bdev_raid_get_rebuild_outcomes(struct spdk_jsonrpc_request *request,
+ 				    &req)) {
+ 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_PARSE_ERROR,
+ 						 "spdk_json_decode_object failed");
++		free(req.token);
+ 		return;
+ 	}
+ 
