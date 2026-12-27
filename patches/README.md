@@ -120,10 +120,14 @@ Patches are applied in **lexicographic order of filename** (`0001` â€¦ `0147`) â
 | 0125 | the metadata pages and the clusters that a failed metadata write leaves to nobody come back at the next load. A clean stop recorded them as used, for ever. `blob_faults` | blobstore | 0091 |
 | 0126 | `bdev_lvol_quiesce` without the memory for its deadline is refused, `-ENOMEM`. It was granted, with nothing to end it if its caller died. `lvol_faults` | vbdev_lvol_quiesce_rpc | 0103 |
 | 0127 | a volume whose deletion waits for its hosts is neither relocated nor quiesced, `-ENODEV`, and a deletion that comes later waits for both. The bdev was freed with its range still held. `lvol_faults`, `vbdev_lvol_quiesce_ut` | vbdev_lvol_tier_rpc, vbdev_lvol_quiesce_rpc | 0093, 0103 |
+| 0128 | a request that waits for a buffer needs no memory to be served. The poller that serves it was registered by the first request that waited: without memory, that one could wait for ever. `iobuf_ut`, `bdev_iobuf_faults` | lib/thread/iobuf | 0077 |
 | 0129 | a pause without the memory for its deadline is refused, and a resume that fails keeps the deadline. The subsystem could stay paused for ever. `nvmf_pause_faults` | lib/nvmf/nvmf_pause_rpc | 0089 |
 | 0130 | a connection lost while the accel framework computes a digest ends in its poll group too. Its request was never completed, and the reset of the controller never ended. `nvme_tcp_disconnect` | lib/nvme/nvme_tcp | 0027 |
 | 0131 | a change of namespaces is followed up without memory of its own. It was dropped, and the host kept the old size until the next change. `nvme_events_faults` | lib/nvme/nvme_ctrlr | 0072 |
 | 0132 | the check of a failover path always answers. Without memory for its poller, `bdev_nvme_attach_controller` never did. `nvme_bdev_faults` | bdev_nvme | 0090 |
+| 0133 | a new size of a ublk disk is asked again without memory. The kernel kept the old one. `ublk_faults` | lib/ublk | 0060 |
+| 0134 | `ublk_quiesce_disk` without the memory for its deadline is refused, `-ENOMEM`; a stop of the target asks again. `ublk_faults` | lib/ublk | 0069 |
+| 0135 | the audit line of a call over TCP names no user. It named pid 0 and uid -1 as if they were the caller's. `rpc_socket` | lib/jsonrpc | 0011 |
 | 0136 | a verify pass and a repair stop at the next chunk when their raid leaves or the target stops, `-ENODEV`. A delete waited for the end of the pass, hours on a large raid. `raid_ranges_faults` | bdev_raid | 0008, 0022 |
 | 0137 | a raid that leaves waits for its superblock writes without memory of its own. Short of memory it was freed under them. `raid_faults` | bdev_raid_sb | 0098 |
 | 0138 | a rebuild outcome whose names had no memory is no entry. The next `bdev_raid_get_rebuild_outcomes` crashed the target. `raid_faults` | bdev_raid_outcomes | 0015, 0097 |

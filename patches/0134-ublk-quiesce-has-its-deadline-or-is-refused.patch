@@ -1,0 +1,39 @@
+diff --git a/lib/ublk/ublk.c b/lib/ublk/ublk.c
+index b70799f..673909f 100644
+--- a/lib/ublk/ublk.c
++++ b/lib/ublk/ublk.c
+@@ -1303,8 +1303,8 @@ ublk_fini_release_or_close(struct spdk_ublk_dev *ublk)
+ 				       "(Evariops 0069)\n", ublk->ublk_id);
+ 			return;
+ 		}
+-		if (rc == -EBUSY) {
+-			/* A command in flight: the next pass asks again. */
++		if (rc == -EBUSY || rc == -ENOMEM) {
++			/* A command in flight, or no memory now: the next pass asks again. */
+ 			return;
+ 		}
+ 	}
+@@ -1974,15 +1974,19 @@ ublk_quiesce_disk(uint32_t ublk_id, uint64_t timeout_ms, ublk_ctrl_cb ctrl_cb, v
+ 		return -EBUSY;
+ 	}
+ 
++	if (timeout_ms > 0) {
++		ublk->quiesce_poller = SPDK_POLLER_REGISTER(ublk_quiesce_deadline, ublk,
++				       spdk_min(timeout_ms, (uint64_t)UINT32_MAX) * 1000);
++		if (ublk->quiesce_poller == NULL) {
++			/* A quiesce without its deadline could last for ever. */
++			return -ENOMEM;
++		}
++	}
+ 	ublk->ctrl_cb = ctrl_cb;
+ 	ublk->cb_arg = cb_arg;
+ 	ublk->is_closing = true;
+ 	ublk->is_quiescing = true;
+ 	ublk->queues_drained = 0;
+-	if (timeout_ms > 0) {
+-		ublk->quiesce_poller = SPDK_POLLER_REGISTER(ublk_quiesce_deadline, ublk,
+-				       spdk_min(timeout_ms, (uint64_t)UINT32_MAX) * 1000);
+-	}
+ 	for (q_idx = 0; q_idx < ublk->num_queues; q_idx++) {
+ 		spdk_thread_send_msg(ublk->queues[q_idx].poll_group->ublk_thread, ublk_queue_hold,
+ 				     &ublk->queues[q_idx]);
