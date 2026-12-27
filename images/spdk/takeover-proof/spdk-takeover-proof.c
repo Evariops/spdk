@@ -379,7 +379,8 @@ rpc(const char *method, const char *params)
 {
 	char req[4096];
 	size_t len = 0;
-	int depth = 0, in_string = 0, started = 0, n;
+	/* an answer comes in several reads: all of these outlive one */
+	int depth = 0, in_string = 0, escaped = 0, started = 0, n;
 	const char *error;
 	struct pollfd answer = { .fd = g_sock, .events = POLLIN };
 	long long deadline = now_ms() + RPC_TIMEOUT_MS, left;
@@ -410,9 +411,11 @@ rpc(const char *method, const char *params)
 		for (i = 0; i < got; i++) {
 			char c = g_resp[len + i];
 
-			if (in_string) {
+			if (escaped) {
+				escaped = 0;
+			} else if (in_string) {
 				if (c == '\\') {
-					i++;
+					escaped = 1;
 				} else if (c == '"') {
 					in_string = 0;
 				}
