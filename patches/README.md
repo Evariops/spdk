@@ -224,6 +224,8 @@ scripts/red-green.sh /path/to/spdk-worktree <base>..HEAD
 |:------|:-------|:--------|
 | `test/unit/` of the patched tree | the code the series patches, upstream's tests and ours | `unit-tests` stage of `images/spdk/Dockerfile` |
 | `module/bdev/{cbt,tier}/ut/` | the two modules, over the real `lib/bdev` and `lib/thread` and the RAM disks of `module/bdev/ut/ut_ramdisk.h`, whose reads, writes and flushes can be failed, held or starved | same stage |
+| `test/unit/` of this repository ([test/README.md](../test/README.md)) | each allocation, submission and disk I/O on a line of the fork, failed in turn; code that no upstream suite compiles | same stage |
+| `test/stack/` | the whole target: volumes over NVMe/TCP, crashes, rebuilds, the contract of every RPC; once more on two reactors with ThreadSanitizer | `stack-tests` stage, jobs `unit-tests` and `stack-races` |
 | `module/bdev/tier/test/` | the tier superblock format, on mock headers: seconds, no SPDK build | `lint` job, `make -C module/bdev/tier/test` |
 | `.github/scripts/test-enrich-sbom.sh` | the SBOM the release attests | `lint` job |
 
@@ -231,7 +233,8 @@ scripts/red-green.sh /path/to/spdk-worktree <base>..HEAD
 
 - **On every pull request, with AddressSanitizer and UndefinedBehaviorSanitizer** (job `unit-tests`): no label, no secret, nothing pushed. The images are built after it, for a PR that carries the `build-images` label.
 - **In the debug build, on each arch**, on the image's own tree: the stage comes after the builder and compiles the suites against the libraries the builder made. The collector (release image) and the debug image both derive from it. Asserts are on, which is the configuration upstream runs its suites in. The release build passes through at no cost.
-- `ci-gate` requires both, and takes a skipped job for a success only where the trigger calls for it.
+- **The whole stack on every pull request**: on the same tree, then in the job `stack-races` on a tree of its own.
+- `ci-gate` requires them all, and takes a skipped job for a success only where the trigger calls for it.
 
 ### What the stage refuses
 

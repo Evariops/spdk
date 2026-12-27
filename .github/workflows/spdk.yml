@@ -20,11 +20,12 @@ on:
       - "module/**"
       - "patches/**"
       - "scripts/**"
+      - "test/**"
       - ".github/scripts/**"
       - ".github/workflows/spdk.yml"
   pull_request:
-    # lint and the unit tests run on EVERY PR from the first push; image builds
-    # stay gated by the authorize job (label + allowlist).
+    # lint, the unit tests and the whole stack run on EVERY PR from the first push; image
+    # builds stay gated by the authorize job (label + allowlist).
     types: [opened, reopened, labeled, synchronize]
     # On every PR, whatever it touches: `ci-gate` is required, and only this workflow
     # answers for it.
@@ -77,7 +78,7 @@ jobs:
 
       - name: Lint shell scripts
         # SC2154: a loop variable of a single-quoted trap, read as unassigned.
-        run: shellcheck -S warning -e SC2154 images/spdk/*.sh scripts/*.sh .github/scripts/*.sh
+        run: shellcheck -S warning -e SC2154 images/spdk/*.sh scripts/*.sh .github/scripts/*.sh $(find test -name '*.sh')
 
       - name: Every patch has its row in patches/README.md
         run: scripts/patches.sh index
@@ -126,11 +127,60 @@ jobs:
           # depends on the build arguments.
           cache-from: type=gha,scope=spdk-debug-amd64
 
+      # On the tree of the step above, which the builder still holds.
+      - name: Run the whole stack
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: images/spdk/Dockerfile
+          target: stack-tests
+          platforms: linux/amd64
+          build-args: |
+            BUILD_TYPE=debug
+            SANITIZE=yes
+          push: false
+          cache-from: type=gha,scope=spdk-debug-amd64
+
+  # The whole stack again, on two reactors and with ThreadSanitizer, which takes a tree of
+  # its own.
+  stack-races:
+    needs: [lint]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ThreadSanitizer wants its addresses free: with more random bits it starts itself again
+      # without any, which the sandbox of the build refuses.
+      - name: Give the sanitizer its addresses
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the tree and run the stack
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: images/spdk/Dockerfile
+          target: stack-tests
+          platforms: linux/amd64
+          build-args: |
+            BUILD_TYPE=debug
+            SANITIZE=thread
+          push: false
+          cache-from: type=gha,scope=spdk-debug-amd64
+
   # ────────────────────────────────────────────────────────────────
   # 2. Compute image tag (single source of truth)
   # ────────────────────────────────────────────────────────────────
   compute-tag:
-    needs: [authorize, lint, unit-tests]
+    needs: [authorize, lint, unit-tests, stack-races]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -565,13 +615,13 @@ jobs:
   # que sur tag ou après autorisation.
   #
   # `skipped` n'est pas un succès. Un job n'a le droit d'être sauté que si le
-  # déclencheur le prévoit : lint et les tests unitaires tournent toujours ;
-  # sans autorisation (PR sans label), aucune image n'est construite, et les
-  # jobs qui en dépendent sont sautés ; sur main, l'image n'est pas poussée, et
+  # déclencheur le prévoit : lint, les tests unitaires et la pile
+  # complète tournent toujours ; sans autorisation (PR sans label), aucune image
+  # n'est construite, et les jobs qui en dépendent sont sautés ; sur main, l'image n'est pas poussée, et
   # les tests fonctionnels qui la tirent non plus.
   ci-gate:
     name: ci-gate
-    needs: [authorize, lint, unit-tests, build, ublk-functional, local-functional]
+    needs: [authorize, lint, unit-tests, stack-races, build, ublk-functional, local-functional]
     if: always()
     runs-on: ubuntu-26.04
     steps:
@@ -580,6 +630,7 @@ jobs:
           AUTHORIZE: ${{ needs.authorize.result }}
           LINT: ${{ needs.lint.result }}
           UNIT_TESTS: ${{ needs.unit-tests.result }}
+          STACK_RACES: ${{ needs.stack-races.result }}
           BUILD: ${{ needs.build.result }}
           UBLK_FUNCTIONAL: ${{ needs.ublk-functional.result }}
           LOCAL_FUNCTIONAL: ${{ needs.local-functional.result }}
@@ -594,6 +645,7 @@ jobs:
           }
           require lint "${LINT}"
           require unit-tests "${UNIT_TESTS}"
+          require stack-races "${STACK_RACES}"
           if [[ "${AUTHORIZE}" == skipped ]]; then
             echo "::warning::PR sans label build-images : aucune image construite, aucun test fonctionnel."
             require build "${BUILD}" skipped

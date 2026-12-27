@@ -84,7 +84,7 @@ ENV PATH="/var/spdk/dependencies/pip/bin:${PATH}"
 # Ensure io_uring and AIO dependencies are present (pkgdep.sh may not install them)
 # and the sanitizers' runtimes for SANITIZE=yes.
 RUN dnf install -y --setopt=install_weak_deps=False --nodocs liburing-devel libaio-devel glibc-static \
-        libasan libubsan && \
+        libasan libubsan libtsan && \
     dnf clean all && rm -rf /var/cache/dnf
 
 # ── Inject CBT + tier modules and patches ──
@@ -139,12 +139,15 @@ RUN sed -i '/^DIRS-y += delay/s/$/ cbt tier/' module/bdev/Makefile && \
 # after it, and the dependency layers above are the same for every build.
 ARG TARGETARCH
 ARG BUILD_TYPE=release
-# "yes" builds with AddressSanitizer and UndefinedBehaviorSanitizer: the tree the
-# unit tests of a PR run on. Never for an image.
+# "yes" builds with AddressSanitizer and UndefinedBehaviorSanitizer, "thread" with
+# ThreadSanitizer: the trees the tests of a PR run on. Never for an image.
 ARG SANITIZE=no
 RUN SPDK_ARCH=$([ "${TARGETARCH}" = "arm64" ] && echo "armv8-a" || echo "nehalem") && \
     DEBUG_FLAG=$([ "${BUILD_TYPE}" = "debug" ] && echo "--enable-debug" || true) && \
-    SANITIZE_FLAGS=$([ "${SANITIZE}" = "yes" ] && echo "--enable-asan --enable-ubsan" || true) && \
+    SANITIZE_FLAGS=$(case "${SANITIZE}" in \
+        yes) echo "--enable-asan --enable-ubsan" ;; \
+        thread) echo "--enable-tsan" ;; \
+    esac) && \
     ./configure \
         ${DEBUG_FLAG} \
         ${SANITIZE_FLAGS} \
@@ -230,11 +233,30 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG BUILD_TYPE=release
 
 COPY images/spdk/unit-tests.sh images/spdk/unit-tests.map /build/unit-tests/
+COPY test/ test/evariops/
 RUN if [ "${BUILD_TYPE}" = "debug" ]; then \
       /build/unit-tests/unit-tests.sh /build/patches /build/unit-tests/unit-tests.map; \
     else \
       echo "Unit tests run in the debug build of this pipeline (asserts on)."; \
     fi
+
+
+# ============================================================================
+# Stage 1c: The whole stack, on real targets
+# ============================================================================
+# The spdk_tgt just built, several of them, that serve files over NVMe/TCP and LOCAL to a
+# host written for this: no hugepage, no privilege, no kernel module, so that every PR runs
+# it (test/stack/run.py). With SANITIZE=thread, on two reactors, for the races between them.
+# No image derives from this stage.
+FROM builder AS stack-tests
+
+ARG SANITIZE=no
+
+COPY test/ test/evariops/
+RUN if [ "${SANITIZE}" = "thread" ]; then \
+      test/evariops/stack/tsan/build.sh && export STACK_CORES=0x3; \
+    fi && \
+    test/evariops/stack/run.py .
 
 
 # ============================================================================
