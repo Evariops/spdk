@@ -1,0 +1,82 @@
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index 5be217b..598f849 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -6933,22 +6933,6 @@ connect_attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+ }
+ 
+ 
+-static int
+-bdev_nvme_failover_detach_poll(void *arg)
+-{
+-	struct nvme_async_probe_ctx *ctx = arg;
+-
+-	if (spdk_nvme_detach_poll_async(ctx->detach_ctx) == -EAGAIN) {
+-		return SPDK_POLLER_BUSY;
+-	}
+-
+-	spdk_poller_unregister(&ctx->detach_poller);
+-	ctx->reported_bdevs = 0;
+-	populate_namespaces_cb(ctx, ctx->failover_rc);
+-
+-	return SPDK_POLLER_BUSY;
+-}
+-
+ static void
+ connect_set_failover_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+ 			struct spdk_nvme_ctrlr *ctrlr,
+@@ -6970,12 +6954,10 @@ connect_set_failover_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+ 	}
+ 
+ 	/* Evariops 0090: not spdk_nvme_detach(), which spins until the controller has shut down: a
+-	 * target that runs on this reactor (LOCAL) would never answer. The path is reported once
+-	 * the controller is gone, as before. */
++	 * target that runs on this reactor (LOCAL) would never answer. bdev_nvme_async_poll()
++	 * reports the path once the controller is gone, as before. */
+ 	rc = spdk_nvme_detach_async(ctrlr, &ctx->detach_ctx);
+ 	if (rc == 0 && ctx->detach_ctx != NULL) {
+-		ctx->detach_poller = SPDK_POLLER_REGISTER(bdev_nvme_failover_detach_poll, ctx,
+-							  1000);
+ 		return;
+ 	}
+ 	if (rc != 0) {
+@@ -6993,9 +6975,27 @@ bdev_nvme_async_poll(void *arg)
+ 	struct nvme_async_probe_ctx	*ctx = arg;
+ 	int				rc;
+ 
++	if (ctx->probe_done) {
++		/* Evariops 0090: the controller that only checked a failover path leaves. */
++		if (spdk_nvme_detach_poll_async(ctx->detach_ctx) == -EAGAIN) {
++			return SPDK_POLLER_BUSY;
++		}
++
++		spdk_poller_unregister(&ctx->poller);
++		ctx->reported_bdevs = 0;
++		populate_namespaces_cb(ctx, ctx->failover_rc);
++		return SPDK_POLLER_BUSY;
++	}
++
+ 	rc = spdk_nvme_probe_poll_async(ctx->probe_ctx);
+ 	if (spdk_unlikely(rc != -EAGAIN)) {
+ 		ctx->probe_done = true;
++		if (ctx->detach_ctx != NULL) {
++			/* This poller goes on with it: nothing to allocate, which could fail and
++			 * leave the caller without an answer. */
++			return SPDK_POLLER_BUSY;
++		}
++
+ 		spdk_poller_unregister(&ctx->poller);
+ 		if (!ctx->ctrlr_attached) {
+ 			/* The probe is done, but no controller was attached.
+diff --git a/module/bdev/nvme/bdev_nvme.h b/module/bdev/nvme/bdev_nvme.h
+index f13c548..a62cf2a 100644
+--- a/module/bdev/nvme/bdev_nvme.h
++++ b/module/bdev/nvme/bdev_nvme.h
+@@ -42,7 +42,6 @@ struct nvme_async_probe_ctx {
+ 	bool namespaces_populated;
+ 	/* Evariops 0090: the controller that only checked a failover path, and the result */
+ 	struct spdk_nvme_detach_ctx *detach_ctx;
+-	struct spdk_poller *detach_poller;
+ 	int failover_rc;
+ };
+ 

@@ -1,0 +1,79 @@
+diff --git a/lib/nvmf/local.c b/lib/nvmf/local.c
+index 447238a..da57723 100644
+--- a/lib/nvmf/local.c
++++ b/lib/nvmf/local.c
+@@ -260,7 +260,23 @@ static void
+ nvmf_local_stop_listen(struct spdk_nvmf_transport *transport,
+ 		       const struct spdk_nvme_transport_id *trid)
+ {
++	struct nvmf_local_transport *ltransport = nvmf_local_transport(transport);
++	struct nvmf_local_qpair *lqpair, *tmp;
++
+ 	spdk_nvme_local_stop_listen(trid);
++
++	/* A connection taken there and not given to the target yet is closed: a target that stops
++	 * destroys its poll groups next, and the poller would give it to one of them. */
++	pthread_mutex_lock(&ltransport->lock);
++	TAILQ_FOREACH_SAFE(lqpair, &ltransport->pending, link, tmp) {
++		if (strcasecmp(lqpair->trid.traddr, trid->traddr) == 0 &&
++		    strcasecmp(lqpair->trid.trsvcid, trid->trsvcid) == 0) {
++			TAILQ_REMOVE(&ltransport->pending, lqpair, link);
++			nvmf_local_conn_close(lqpair);
++			nvmf_local_qpair_free(lqpair);
++		}
++	}
++	pthread_mutex_unlock(&ltransport->lock);
+ }
+ 
+ static void
+diff --git a/test/unit/lib/nvmf/local.c/local_ut.c b/test/unit/lib/nvmf/local.c/local_ut.c
+index 76e9cc7..0cd62c6 100644
+--- a/test/unit/lib/nvmf/local.c/local_ut.c
++++ b/test/unit/lib/nvmf/local.c/local_ut.c
+@@ -636,6 +636,38 @@ test_an_initiator_that_leaves_has_its_io_aborted(void)
+ 	ut_teardown();
+ }
+ 
++/* Given to the target later, it went to a poll group that the target had destroyed. */
++static void
++test_stop_listen_closes_what_was_not_given_yet(void)
++{
++	struct spdk_nvme_transport_id trid = {};
++	struct nvme_local_conn *conn, *elsewhere;
++
++	ut_setup();
++	snprintf(trid.traddr, sizeof(trid.traddr), "node0");
++	CU_ASSERT(nvmf_local_listen(&g_ltransport->transport, &trid, NULL) == 0);
++	conn = ut_conn(4);
++	CU_ASSERT(g_accept(g_accept_ctx, conn) == 0);
++	elsewhere = ut_conn(4);
++	snprintf(elsewhere->trid.trsvcid, sizeof(elsewhere->trid.trsvcid), "other");
++	CU_ASSERT(g_accept(g_accept_ctx, elsewhere) == 0);
++
++	nvmf_local_stop_listen(&g_ltransport->transport, &trid);
++	CU_ASSERT(__atomic_load_n(&conn->target_closed, __ATOMIC_ACQUIRE));
++	CU_ASSERT(conn->refs == 1);
++
++	/* The other address is still listened on */
++	CU_ASSERT(!__atomic_load_n(&elsewhere->target_closed, __ATOMIC_ACQUIRE));
++	CU_ASSERT(nvmf_local_accept(g_ltransport) == SPDK_POLLER_BUSY);
++	SPDK_CU_ASSERT_FATAL(g_new_qpair != NULL);
++	CU_ASSERT(nvmf_local_qpair(g_new_qpair)->conn == elsewhere);
++
++	nvmf_local_qpair_fini(g_new_qpair, NULL, NULL);
++	ut_initiator_leaves(elsewhere);
++	ut_initiator_leaves(conn);
++	ut_teardown();
++}
++
+ static void
+ test_destroy_closes_what_was_never_given(void)
+ {
+@@ -681,6 +713,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_a_qpair_finished_in_a_batch_takes_no_more);
+ 	CU_ADD_TEST(suite, test_an_abort_reaches_the_request_that_runs);
+ 	CU_ADD_TEST(suite, test_an_initiator_that_leaves_has_its_io_aborted);
++	CU_ADD_TEST(suite, test_stop_listen_closes_what_was_not_given_yet);
+ 	CU_ADD_TEST(suite, test_destroy_closes_what_was_never_given);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);

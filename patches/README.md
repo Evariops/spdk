@@ -4,7 +4,7 @@ Out-of-tree patches applied on top of upstream SPDK during the container build (
 
 ## Application order
 
-Patches are applied in **lexicographic order of filename** (`0001` … `0146`) — the Dockerfile globs `patches/*.patch` and `git apply`s each. The numeric prefix IS the contract; do not rely on any other ordering. Order matters:
+Patches are applied in **lexicographic order of filename** (`0001` … `0147`) — the Dockerfile globs `patches/*.patch` and `git apply`s each. The numeric prefix IS the contract; do not rely on any other ordering. Order matters:
 
 | # | Patch | Touches | Depends on |
 |--:|:------|:--------|:-----------|
@@ -120,16 +120,22 @@ Patches are applied in **lexicographic order of filename** (`0001` … `0146`) �
 | 0125 | the metadata pages and the clusters that a failed metadata write leaves to nobody come back at the next load. A clean stop recorded them as used, for ever. `blob_faults` | blobstore | 0091 |
 | 0126 | `bdev_lvol_quiesce` without the memory for its deadline is refused, `-ENOMEM`. It was granted, with nothing to end it if its caller died. `lvol_faults` | vbdev_lvol_quiesce_rpc | 0103 |
 | 0127 | a volume whose deletion waits for its hosts is neither relocated nor quiesced, `-ENODEV`, and a deletion that comes later waits for both. The bdev was freed with its range still held. `lvol_faults`, `vbdev_lvol_quiesce_ut` | vbdev_lvol_tier_rpc, vbdev_lvol_quiesce_rpc | 0093, 0103 |
+| 0129 | a pause without the memory for its deadline is refused, and a resume that fails keeps the deadline. The subsystem could stay paused for ever. `nvmf_pause_faults` | lib/nvmf/nvmf_pause_rpc | 0089 |
+| 0130 | a connection lost while the accel framework computes a digest ends in its poll group too. Its request was never completed, and the reset of the controller never ended. `nvme_tcp_disconnect` | lib/nvme/nvme_tcp | 0027 |
+| 0131 | a change of namespaces is followed up without memory of its own. It was dropped, and the host kept the old size until the next change. `nvme_events_faults` | lib/nvme/nvme_ctrlr | 0072 |
+| 0132 | the check of a failover path always answers. Without memory for its poller, `bdev_nvme_attach_controller` never did. `nvme_bdev_faults` | bdev_nvme | 0090 |
 | 0136 | a verify pass and a repair stop at the next chunk when their raid leaves or the target stops, `-ENODEV`. A delete waited for the end of the pass, hours on a large raid. `raid_ranges_faults` | bdev_raid | 0008, 0022 |
 | 0137 | a raid that leaves waits for its superblock writes without memory of its own. Short of memory it was freed under them. `raid_faults` | bdev_raid_sb | 0098 |
 | 0138 | a rebuild outcome whose names had no memory is no entry. The next `bdev_raid_get_rebuild_outcomes` crashed the target. `raid_faults` | bdev_raid_outcomes | 0015, 0097 |
 | 0139 | a paced verify without the memory for its poller ends, `-ENOMEM`. It was never answered, and every other one refused. `raid_verify` | bdev_raid_verify_ranges | 0022 |
 | 0140 | `bdev_raid_get_rebuild_outcomes` frees the token of a request it refuses. `raid_rpc` | bdev_raid_rpc | 0015 |
 | 0141 | an I/O finds its cluster while the metadata thread changes the array of them. On arm64 it could read the new array before its content. And it read the place twice: with a discard in between, it went to LBA 0, over the super block. `stack-races` | blobstore | — |
+| 0142 | the end of a LOCAL listener closes the connections it took and that no poll group has yet. A target that stopped gave them to a group it had destroyed, and crashed. `local_ut`, `stack-races` | lib/nvmf/local | 0076 |
 | 0143 | a member whose attach failed is read by nobody until it is out, nor recorded as in sync by the rebuild of another. If its removal failed too, it stayed, and got no write. `raid_faults` | bdev_raid | 0001, 0099 |
 | 0144 | a rebuild asks again for the write that found no memory. raid1 and raid5f took one structure for another: the target crashed. SPDK's own. `raid_members` | raid1, raid5f | — |
 | 0145 | a channel opened while a rebuild ends keeps the member. It lost it, and wrote to it no more, while its content was served. SPDK's own. `raid_process` | bdev_raid | 0099 |
 | 0146 | the target of a rebuild that failed is read by nobody until it is out. SPDK's own. `raid_faults` | bdev_raid | 0122 |
+| 0147 | a connect finds its subsystem while another is deleted. The two ran on different reactors without a lock, over a tree under change and a subsystem that could be freed. SPDK's own. `nvmf_ut`, `subsystem_ut`, `stack-races` | lib/nvmf | — |
 
 0005 `#include`s `vbdev_tier.h` and adds `-I module/bdev/tier` to the lvol module CFLAGS via its own Makefile hunk; the Dockerfile injects the module dirs before applying patches (copy-before-apply ordering matters).
 
