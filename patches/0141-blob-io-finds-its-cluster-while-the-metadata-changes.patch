@@ -1,0 +1,70 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index e794b47..a0894c0 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -1097,8 +1097,10 @@ blob_mark_clean(struct spdk_blob *blob)
+ 	blob->clean.num_pages = blob->active.num_pages;
+ 	blob->clean.pages = blob->active.pages;
+ 
+-	blob->active.extent_pages = extent_pages;
+-	blob->active.clusters = clusters;
++	/* Evariops 0141: the I/O of every thread reads the first two meanwhile, and has to find in
++	 * them what was copied above. */
++	__atomic_store_n(&blob->active.extent_pages, extent_pages, __ATOMIC_RELEASE);
++	__atomic_store_n(&blob->active.clusters, clusters, __ATOMIC_RELEASE);
+ 	blob->active.pages = pages;
+ 
+ 	/* If the metadata was dirtied again while the metadata was being written to disk,
+@@ -3719,15 +3721,17 @@ blob_calculate_lba_and_lba_count(struct spdk_blob *blob, uint64_t io_unit, uint6
+ {
+ 	*lba_count = length;
+ 
+-	if (!bs_io_unit_is_allocated(blob, io_unit)) {
++	/* Evariops 0141: read once. A discard on another thread may take the cluster away between two
++	 * reads, and the I/O would go to LBA 0, over the super block. */
++	*lba = bs_blob_io_unit_to_lba(blob, io_unit);
++	if (*lba == 0) {
++		assert(spdk_blob_is_thin_provisioned(blob));
+ 		assert(blob->back_bs_dev != NULL);
+ 		*lba = bs_io_unit_to_back_dev_lba(blob, io_unit);
+ 		*lba_count = bs_io_unit_to_back_dev_lba(blob, *lba_count);
+ 		return false;
+-	} else {
+-		*lba = bs_blob_io_unit_to_lba(blob, io_unit);
+-		return true;
+ 	}
++	return true;
+ }
+ 
+ struct op_split_ctx {
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index c2b6385..aee929f 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -587,7 +587,7 @@ bs_cluster_to_extent_page(struct spdk_blob *blob, uint64_t cluster_num)
+ 	assert(blob->use_extent_table);
+ 	assert(extent_table_id < blob->active.extent_pages_array_size);
+ 
+-	return &blob->active.extent_pages[extent_table_id];
++	return &__atomic_load_n(&blob->active.extent_pages, __ATOMIC_ACQUIRE)[extent_table_id];
+ }
+ 
+ static inline uint64_t
+@@ -626,13 +626,15 @@ bs_blob_io_unit_to_lba(struct spdk_blob *blob, uint64_t io_unit)
+ 	uint64_t	lba;
+ 	uint8_t		shift;
+ 	uint64_t	io_units_per_cluster = blob->bs->io_units_per_cluster;
++	/* Evariops 0141: the metadata thread puts a new array in place, blob_mark_clean(). */
++	const uint64_t	*clusters = __atomic_load_n(&blob->active.clusters, __ATOMIC_ACQUIRE);
+ 
+ 	shift = blob->bs->io_units_per_cluster_shift;
+ 	assert(io_unit < blob->active.num_clusters * io_units_per_cluster);
+ 	if (shift != 0) {
+-		lba = blob->active.clusters[io_unit >> shift];
++		lba = __atomic_load_n(&clusters[io_unit >> shift], __ATOMIC_RELAXED);
+ 	} else {
+-		lba = blob->active.clusters[io_unit / io_units_per_cluster];
++		lba = __atomic_load_n(&clusters[io_unit / io_units_per_cluster], __ATOMIC_RELAXED);
+ 	}
+ 	if (lba == 0) {
+ 		return 0;

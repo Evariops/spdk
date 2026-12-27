@@ -1,0 +1,87 @@
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index a2c519f..18d884e 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -1857,7 +1857,7 @@ _vbdev_lvs_examine_cb(void *arg, struct spdk_lvol_store *lvol_store, int lvserrn
+ 	lvs_bdev = calloc(1, sizeof(*lvs_bdev));
+ 	if (!lvs_bdev) {
+ 		SPDK_ERRLOG("Cannot alloc memory for lvs_bdev\n");
+-		ori_req->lvserrno = lvserrno;
++		ori_req->lvserrno = -ENOMEM;	/* Evariops 0107: a store that was unloaded was answered 0 */
+ 		spdk_lvs_unload(lvol_store, _vbdev_lvs_examine_failed, ori_req);
+ 		goto end;
+ 	}
+diff --git a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+index 324eb5a..519fd2b 100644
+--- a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+@@ -8,7 +8,23 @@
+ #include "spdk/string.h"
+ 
+ #include "common/lib/ut_multithread.c"
++
++/* The next allocation of that size fails. */
++static size_t g_ut_calloc_fails;
++
++static void *
++ut_failing_calloc(size_t nmemb, size_t size)
++{
++	if (g_ut_calloc_fails != 0 && size == g_ut_calloc_fails) {
++		g_ut_calloc_fails = 0;
++		return NULL;
++	}
++	return calloc(nmemb, size);
++}
++
++#define calloc ut_failing_calloc
+ #include "bdev/lvol/vbdev_lvol.c"
++#undef calloc
+ 
+ #include "unit/lib/json_mock.c"
+ 
+@@ -1279,9 +1295,26 @@ ut_lvs_examine_check(bool success)
+ 	}
+ }
+ 
++static void
++ut_examine_status(void *cb_arg, int lvserrno)
++{
++	*(int *)cb_arg = lvserrno;
++}
++
++static void
++ut_lvs_load_last_memory(struct spdk_bs_dev *bs_dev, spdk_lvs_op_with_handle_complete cb_fn,
++			void *cb_arg)
++{
++	g_ut_calloc_fails = sizeof(struct lvol_store_bdev);
++	vbdev_lvs_load(bs_dev, cb_fn, cb_arg);
++}
++
+ static void
+ ut_lvol_examine_disk(void)
+ {
++	struct spdk_lvs_req *req;
++	int status = 1;
++
+ 	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+ 
+ 	/* Examine unsuccessfully - bdev already opened */
+@@ -1346,6 +1379,18 @@ ut_lvol_examine_disk(void)
+ 	SPDK_CU_ASSERT_FATAL(!TAILQ_EMPTY(&g_lvol_store->lvols));
+ 	vbdev_lvs_destruct(g_lvol_store, lvol_store_op_complete, NULL);
+ 	CU_ASSERT(g_lvserrno == 0);
++
++	/* Evariops 0107: no memory for the store that was loaded: it is unloaded, and that is said. */
++	req = calloc(1, sizeof(*req));
++	SPDK_CU_ASSERT_FATAL(req != NULL);
++	req->cb_fn = ut_examine_status;
++	req->cb_arg = &status;
++	lvol_already_opened = false;
++	_vbdev_lvs_examine(&g_bdev, req, ut_lvs_load_last_memory);
++	CU_ASSERT(g_ut_calloc_fails == 0);
++	CU_ASSERT(status == -ENOMEM);
++	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
++	free(req);
+ }
+ 
+ static void

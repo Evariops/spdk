@@ -1,0 +1,33 @@
+diff --git a/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c b/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
+index 740ed91..c7f9649 100644
+--- a/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
+@@ -169,6 +169,12 @@ rpc_bdev_lvol_quiesce_done(void *ctx, int status)
+ 	q->held = true;
+ 	spdk_poller_unregister(&q->ttl_poller);
+ 	q->ttl_poller = SPDK_POLLER_REGISTER(lvol_quiesce_expired, q, (uint64_t)q->ttl_ms * 1000);
++	if (q->ttl_poller == NULL) {
++		/* Nothing would release the volume if its caller died. */
++		spdk_jsonrpc_send_error_response(request, -ENOMEM, spdk_strerror(ENOMEM));
++		lvol_quiesce_release(q);
++		return;
++	}
+ 	spdk_jsonrpc_send_bool_response(request, true);
+ }
+ 
+@@ -214,8 +220,13 @@ rpc_bdev_lvol_quiesce(struct spdk_jsonrpc_request *request, const struct spdk_js
+ 
+ 	q->num_blocks = spdk_bdev_get_num_blocks(bdev);
+ 	q->ttl_poller = SPDK_POLLER_REGISTER(lvol_quiesce_expired, q, (uint64_t)q->ttl_ms * 1000);
+-	rc = spdk_bdev_quiesce_range(bdev, bdev->module, 0, q->num_blocks,
+-				     rpc_bdev_lvol_quiesce_done, q);
++	if (q->ttl_poller == NULL) {
++		/* Nothing would end the wait for the I/O in flight. */
++		rc = -ENOMEM;
++	} else {
++		rc = spdk_bdev_quiesce_range(bdev, bdev->module, 0, q->num_blocks,
++					     rpc_bdev_lvol_quiesce_done, q);
++	}
+ 	if (rc != 0) {
+ 		rpc_bdev_lvol_quiesce_done(q, rc);
+ 	}
