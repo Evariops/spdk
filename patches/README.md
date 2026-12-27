@@ -4,7 +4,7 @@ Out-of-tree patches applied on top of upstream SPDK during the container build (
 
 ## Application order
 
-Patches are applied in **lexicographic order of filename** (`0001` … `0147`) — the Dockerfile globs `patches/*.patch` and `git apply`s each. The numeric prefix IS the contract; do not rely on any other ordering. Order matters:
+Patches are applied in **lexicographic order of filename** (`0001` … `0148`) — the Dockerfile globs `patches/*.patch` and `git apply`s each. The numeric prefix IS the contract; do not rely on any other ordering. Order matters:
 
 | # | Patch | Touches | Depends on |
 |--:|:------|:--------|:-----------|
@@ -154,6 +154,7 @@ Patches are applied in **lexicographic order of filename** (`0001` … `0147`) �
 | 0145 | a channel opened while a rebuild ends keeps the member. It lost it, and wrote to it no more, while its content was served. SPDK's own. `raid_process` | bdev_raid | 0099 |
 | 0146 | the target of a rebuild that failed is read by nobody until it is out. SPDK's own. `raid_faults` | bdev_raid | 0122 |
 | 0147 | a connect finds its subsystem while another is deleted. The two ran on different reactors without a lock, over a tree under change and a subsystem that could be freed. SPDK's own. `nvmf_ut`, `subsystem_ut`, `stack-races` | lib/nvmf | — |
+| 0148 | a poll group reads a subsystem while the thread of the subsystem changes it. To tell its hosts of a namespace or of an ANA state, it walked the list of the controllers without a lock, and could read one that had just been freed. A controller also took its write cache setting from before the subsystem had it, and a connect read the state of the subsystem several times over. SPDK's own. `subsystem_ut`, `ctrlr_ut`, `stack-races` | lib/nvmf | — |
 
 0005 `#include`s `vbdev_tier.h` and adds `-I module/bdev/tier` to the lvol module CFLAGS via its own Makefile hunk; the Dockerfile injects the module dirs before applying patches (copy-before-apply ordering matters).
 
