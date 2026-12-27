@@ -25,4 +25,5 @@ rm -f lib/util/math.o
 CFLAGS="'-Dtarget_clones(...)='" make -C lib/util
 rm -f build/bin/spdk_tgt
 LDFLAGS="${flags}" make -C app/spdk_tgt
-nm build/bin/spdk_tgt | grep -q " T __wrap_spdk_ring_enqueue"
+# Not grep -q: it leaves at the first match, nm dies of SIGPIPE, and pipefail makes that a failure.
+nm build/bin/spdk_tgt | grep " T __wrap_spdk_ring_enqueue" > /dev/null
