@@ -19,6 +19,7 @@ lib/blob/                   lib/blob/blob.c lib/blob/blob_bdev.c
 lib/init/                   lib/init/rpc.c lib/init/subsystem.c
 lib/jsonrpc/                lib/jsonrpc/jsonrpc_server.c
 lib/jsonrpc/jsonrpc_server_tcp.c  lib/jsonrpc/jsonrpc_server_tcp.c
+lib/lvol/                   lib/lvol/lvol.c
 lib/nvme/nvme.c             lib/nvme/nvme.c
 lib/nvme/nvme_ctrlr.c       lib/nvme/nvme_ctrlr.c
 lib/nvme/nvme_ns.c          lib/nvme/nvme_ns.c
