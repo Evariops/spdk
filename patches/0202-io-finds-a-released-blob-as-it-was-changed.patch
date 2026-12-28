@@ -1,0 +1,56 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index c480a7a..fa0cb90 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -76,6 +76,14 @@ blob_is_esnap_clone(const struct spdk_blob *blob)
+ 	return !!(blob->invalid_flags & SPDK_BLOB_EXTERNAL_SNAPSHOT);
+ }
+ 
++/* Evariops 0202: read by the I/O of every thread. One that finds the blob released goes at once,
++ * ahead of the message that says so, and must find all that was changed while it was held. */
++static inline bool
++blob_is_frozen(const struct spdk_blob *blob)
++{
++	return __atomic_load_n(&blob->frozen_refcnt, __ATOMIC_ACQUIRE) != 0;
++}
++
+ static int
+ blob_id_cmp(struct spdk_blob *blob1, struct spdk_blob *blob2)
+ {
+@@ -1103,7 +1111,7 @@ bs_drain_io(struct spdk_blob_store *bs, struct spdk_blob *blob, spdk_blob_op_com
+ 
+ 	if (blob != NULL) {
+ 		/* Freeze I/O on blob */
+-		blob->frozen_refcnt++;
++		__atomic_store_n(&blob->frozen_refcnt, blob->frozen_refcnt + 1, __ATOMIC_RELAXED);
+ 	}
+ 
+ 	spdk_for_each_channel(bs, blob_io_drain, ctx, blob != NULL ? blob_io_frozen : blob_io_cpl);
+@@ -1133,7 +1141,8 @@ blob_unfreeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_a
+ 	ctx->cpl.u.blob_basic.cb_fn = cb_fn;
+ 	ctx->cpl.u.blob_basic.cb_arg = cb_arg;
+ 
+-	blob->frozen_refcnt--;
++	/* Evariops 0202: see blob_is_frozen() */
++	__atomic_store_n(&blob->frozen_refcnt, blob->frozen_refcnt - 1, __ATOMIC_RELEASE);
+ 
+ 	spdk_for_each_channel(blob->bs, blob_execute_queued_io, ctx, blob_io_cpl);
+ }
+@@ -4099,7 +4108,7 @@ blob_request_submit_op_single(struct spdk_io_channel *_ch, struct spdk_blob *blo
+ 	cpl.u.blob_basic.cb_fn = cb_fn;
+ 	cpl.u.blob_basic.cb_arg = cb_arg;
+ 
+-	if (blob->frozen_refcnt) {
++	if (blob_is_frozen(blob)) {
+ 		/* This blob I/O is frozen */
+ 		spdk_bs_user_op_t *op;
+ 		struct spdk_bs_channel *bs_channel = spdk_io_channel_get_ctx(_ch);
+@@ -4456,7 +4465,7 @@ blob_request_submit_rw_iov(struct spdk_blob *blob, struct spdk_io_channel *_chan
+ 		cpl.u.blob_basic.cb_fn = cb_fn;
+ 		cpl.u.blob_basic.cb_arg = cb_arg;
+ 
+-		if (blob->frozen_refcnt) {
++		if (blob_is_frozen(blob)) {
+ 			/* This blob I/O is frozen */
+ 			enum spdk_blob_op_type op_type;
+ 			spdk_bs_user_op_t *op;

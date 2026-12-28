@@ -4,7 +4,7 @@ Out-of-tree patches applied on top of upstream SPDK during the container build (
 
 ## Application order
 
-Patches are applied in **lexicographic order of filename** (`0001` … `0201`) — the Dockerfile globs `patches/*.patch` and `git apply`s each. The numeric prefix IS the contract; do not rely on any other ordering. Order matters:
+Patches are applied in **lexicographic order of filename** (`0001` … `0202`) — the Dockerfile globs `patches/*.patch` and `git apply`s each. The numeric prefix IS the contract; do not rely on any other ordering. Order matters:
 
 | # | Patch | Touches | Depends on |
 |--:|:------|:--------|:-----------|
@@ -208,6 +208,7 @@ Patches are applied in **lexicographic order of filename** (`0001` … `0201`) �
 | 0199 | a clone that cannot be created, for want of a metadata page or for an I/O error, is an error to its caller: **the target crashed**. SPDK's own. `blob_faults` | blobstore | — |
 | 0200 | a host over TCP gets no answer to a read but its data. NVMe lets their last message say that the read is done, once the host gave up the flow control of its queues. That one tells it how far the target has read a queue, and SPDK's host never looks: it counts what it has under way. It asked for it all the same, and had one message more to receive for each read. `bdev_nvme_attach_controller {disable_sq_flow_control}` is now true unless it is set. Reads of 4 KiB, 32 at a time between two processes, by a real address: 246 000 a second on `main`, 228 000 with 0178 alone, 288 000 now. A Linux host keeps the flow control unless it connects with `--disable-sqflow`. A target that cannot do without goes on answering. `nvme_ctrlr_ut` | lib/nvme, schema, cli | 0178 |
 | 0201 | `bdev_uring_create` is refused where the kernel gives no io_uring: a seccomp profile (Docker's, by default), `kernel.io_uring_disabled`, or no memory. **The target crashed**, at the first channel of the disk. A disk that has its ring on one reactor and gets none on another refuses the channel. SPDK's own. `bdev_uring_ut`, `test_tier_lvol.py` | module/bdev/uring (bdev_uring.c), test/unit/lib/bdev/bdev_uring.c | 0171 |
+| 0202 | an I/O that finds a volume released finds it as it was changed. A snapshot, an inflate or a decouple changes the clusters and the parent of a volume with its I/O held. Another reactor may see it released before the message that says so, and nothing told the processor to show it the changes first: x86 does it anyway, arm64 may not. A write could go by the clusters that were now the snapshot's, or a read by the parent just freed. SPDK's own. `test_reactors.py` with ThreadSanitizer | blobstore | 0191, 0192 |
 
 0005 `#include`s `vbdev_tier.h` and adds `-I module/bdev/tier` to the lvol module CFLAGS via its own Makefile hunk; the Dockerfile injects the module dirs before applying patches (copy-before-apply ordering matters).
 
