@@ -1,0 +1,287 @@
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index 393438e..db6697f 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -68,13 +68,8 @@ struct raid_verify_ctx {
+ 	bool				locked;
+ 	bool				removed;
+ 	int				rc;
+-	void				*buf_arb;
+-	void				*buf_leg;
+-	struct iovec			iov_arb;
+-	struct iovec			iov_leg;
+-	/* Leg currently being compared for the in-flight chunk (slot walk).
+-	 * The syndrome mode reuses it as the member being accumulated. */
+-	uint8_t				leg_slot;
++	void				*buf_xor;	/* of a syndrome */
++	void				*buf_leg;	/* a chunk of each member, and then their iovs */
+ 	int				ios_remaining;
+ 	int				io_status;
+ 	/* raid5f syndrome mode (level == RAID5F): geometry + strip walk.
+@@ -126,7 +121,7 @@ raid_verify_close(struct raid_verify_ctx *c)
+ 	if (c->desc != NULL) {
+ 		spdk_bdev_close(c->desc);
+ 	}
+-	spdk_dma_free(c->buf_arb);
++	spdk_dma_free(c->buf_xor);
+ 	spdk_dma_free(c->buf_leg);
+ 	spdk_dma_free(c->buf_write);
+ }
+@@ -349,26 +344,6 @@ raid_verify_check(struct raid_verify_ctx *c)
+ 	return 0;
+ }
+ 
+-static struct raid_base_bdev_info *
+-raid_verify_next_leg(struct raid_verify_ctx *c)
+-{
+-	struct raid_bdev *raid_bdev = c->raid_bdev;
+-
+-	while (c->leg_slot < raid_bdev->num_base_bdevs) {
+-		struct raid_base_bdev_info *base_info =
+-			&raid_bdev->base_bdev_info[c->leg_slot];
+-
+-		if (base_info != c->arbiter && raid_verify_leg_readable(base_info)) {
+-			return base_info;
+-		}
+-		c->leg_slot++;
+-	}
+-
+-	return NULL;
+-}
+-
+-static void raid_verify_compare_leg(struct raid_verify_ctx *c);
+-
+ static void
+ raid_verify_chunk_unlocked(struct lba_range *range, void *cb_arg, int status)
+ {
+@@ -419,13 +394,26 @@ raid_verify_chunk_failed(struct raid_verify_ctx *c, int rc)
+ 	raid_verify_chunk_unlock(c);
+ }
+ 
++/* buf_leg has a chunk of each slot, and then their iovs */
++static void *
++raid_verify_leg_buf(struct raid_verify_ctx *c, struct raid_base_bdev_info *leg)
++{
++	return c->buf_leg + raid_bdev_base_bdev_slot(leg) * c->chunk_blocks * c->raid_bdev->bdev.blocklen;
++}
++
++static struct iovec *
++raid_verify_leg_iovs(struct raid_verify_ctx *c)
++{
++	return c->buf_leg + c->raid_bdev->num_base_bdevs * c->chunk_blocks * c->raid_bdev->bdev.blocklen;
++}
++
+ static void
+-raid_verify_record_divergence(struct raid_verify_ctx *c)
++raid_verify_record_divergence(struct raid_verify_ctx *c, const struct raid_base_bdev_info *leg)
+ {
+ 	if (!c->resync) {
+ 		SPDK_ERRLOG("raid verify: '%s' legs '%s' vs '%s' DIVERGE on [%" PRIu64
+ 			    ", +%" PRIu64 ")\n", c->raid_bdev->bdev.name, c->arbiter->name,
+-			    c->raid_bdev->base_bdev_info[c->leg_slot].name,
++			    leg->name,
+ 			    c->io_lba, c->io_blocks);
+ 	}
+ 	c->divergent_blocks += c->io_blocks;
+@@ -497,16 +485,15 @@ raid_verify_make_alike(struct raid_verify_ctx *c)
+ 	}
+ }
+ 
++/* A read of the chunk is over, or they are all submitted. */
+ static void
+-raid_verify_io_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++raid_verify_legs_read(struct raid_verify_ctx *c)
+ {
+-	struct raid_verify_ctx *c = cb_arg;
++	struct raid_bdev *raid_bdev = c->raid_bdev;
++	size_t len = c->io_blocks * raid_bdev->bdev.blocklen;
++	struct raid_base_bdev_info *leg;
++	int rc;
+ 
+-	spdk_bdev_free_io(bdev_io);
+-	if (!success && c->io_status == 0) {
+-		c->io_status = -EIO;
+-	}
+-	assert(c->ios_remaining > 0);
+ 	if (--c->ios_remaining > 0) {
+ 		return;
+ 	}
+@@ -520,24 +507,46 @@ raid_verify_io_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ 		return;
+ 	}
+ 
+-	if (memcmp(c->buf_arb, c->buf_leg,
+-		   c->io_blocks * c->raid_bdev->bdev.blocklen) != 0) {
+-		raid_verify_record_divergence(c);
++	rc = raid_verify_check(c);
++	if (rc != 0) {
++		raid_verify_finish(c, rc);
++		return;
++	}
++
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, leg) {
++		if (leg == c->arbiter || !raid_verify_leg_readable(leg) ||
++		    memcmp(raid_verify_leg_buf(c, c->arbiter), raid_verify_leg_buf(c, leg), len) == 0) {
++			continue;
++		}
++		raid_verify_record_divergence(c, leg);
+ 		if (c->resync) {
+ 			raid_verify_make_alike(c);
+ 			return;
+ 		}
+ 	}
++	raid_verify_chunk_done(c);
++}
++
++static void
++raid_verify_leg_read_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	struct raid_verify_ctx *c = cb_arg;
+ 
+-	c->leg_slot++;
+-	raid_verify_compare_leg(c);
++	spdk_bdev_free_io(bdev_io);
++	if (!success) {
++		c->io_status = -EIO;
++	}
++	raid_verify_legs_read(c);
+ }
+ 
+-/* Compare the locked chunk on the next remaining leg, or finish the chunk. */
++/* Evariops 0300: the locked chunk, of all the legs at once. The first one was read again for each of
++ * the others, one after the other: three legs took four reads, in two rounds. */
+ static void
+-raid_verify_compare_leg(struct raid_verify_ctx *c)
++raid_verify_read_legs(struct raid_verify_ctx *c)
+ {
++	struct raid_bdev *raid_bdev = c->raid_bdev;
+ 	struct raid_base_bdev_info *leg;
++	struct iovec *iov;
+ 	int rc;
+ 
+ 	rc = raid_verify_check(c);
+@@ -546,33 +555,25 @@ raid_verify_compare_leg(struct raid_verify_ctx *c)
+ 		return;
+ 	}
+ 
+-	leg = raid_verify_next_leg(c);
+-	if (leg == NULL) {
+-		raid_verify_chunk_done(c);
+-		return;
+-	}
+-
+-	c->iov_arb.iov_len = c->io_blocks * c->raid_bdev->bdev.blocklen;
+-	c->iov_leg.iov_len = c->iov_arb.iov_len;
+-	c->ios_remaining = 2;
+ 	c->io_status = 0;
+-
+-	rc = raid_bdev_readv_blocks_ext(c->arbiter, c->arbiter->app_thread_ch,
+-					&c->iov_arb, 1, c->io_lba, c->io_blocks,
+-					raid_verify_io_cb, c, NULL);
+-	if (rc != 0) {
+-		raid_verify_finish(c, rc);
+-		return;
+-	}
+-	rc = raid_bdev_readv_blocks_ext(leg, leg->app_thread_ch,
+-					&c->iov_leg, 1, c->io_lba, c->io_blocks,
+-					raid_verify_io_cb, c, NULL);
+-	if (rc != 0) {
+-		/* The arbiter read is in flight; let its completion route the
+-		 * failure through io_cb. */
+-		c->io_status = rc;
+-		c->ios_remaining = 1;
++	c->ios_remaining = 1;
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, leg) {
++		if (!raid_verify_leg_readable(leg)) {
++			continue;
++		}
++		iov = &raid_verify_leg_iovs(c)[raid_bdev_base_bdev_slot(leg)];
++		iov->iov_base = raid_verify_leg_buf(c, leg);
++		iov->iov_len = c->io_blocks * raid_bdev->bdev.blocklen;
++		c->ios_remaining++;
++		rc = raid_bdev_readv_blocks_ext(leg, leg->app_thread_ch, iov, 1, c->io_lba, c->io_blocks,
++						raid_verify_leg_read_cb, c, NULL);
++		if (rc != 0) {
++			c->ios_remaining--;
++			c->io_status = rc;
++			break;
++		}
+ 	}
++	raid_verify_legs_read(c);
+ }
+ 
+ /* ── raid5f syndrome mode ────────────────────────────────────────────────
+@@ -581,7 +582,7 @@ raid_verify_compare_leg(struct raid_verify_ctx *c)
+  * of all k+1 member strips is zero, whichever member holds the rotating
+  * parity. Stripe S lives at member LBA S × strip_size, so the walk needs
+  * only generic raid geometry — no raid5f internals. A strip is accumulated
+- * in sub-reads of at most chunk_blocks (buf_arb accumulates the
++ * in sub-reads of at most chunk_blocks (buf_xor accumulates the
+  * XOR, buf_leg is the read scratch), of all the members at once
+  * (Evariops 0163). An unreadable member aborts with
+  * -EAGAIN: repair first, verify after. Divergence is reported per STRIPE. */
+@@ -609,7 +610,7 @@ static void raid_verify_syndrome_subchunk(struct raid_verify_ctx *c);
+ static void
+ raid_verify_syndrome_read_done(struct raid_verify_ctx *c)
+ {
+-	const uint64_t *acc = c->buf_arb;
++	const uint64_t *acc = c->buf_xor;
+ 	uint64_t i, n = c->member_len * c->raid_bdev->bdev.blocklen / sizeof(uint64_t);
+ 	int rc;
+ 
+@@ -660,7 +661,7 @@ static void
+ raid_verify_syndrome_read_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ {
+ 	struct raid_verify_ctx *c = cb_arg;
+-	uint64_t *acc = c->buf_arb;
++	uint64_t *acc = c->buf_xor;
+ 	const uint64_t *src = bdev_io->u.bdev.iovs[0].iov_base;
+ 	uint64_t i, n = c->member_len * c->raid_bdev->bdev.blocklen / sizeof(uint64_t);
+ 
+@@ -692,8 +693,8 @@ raid_verify_syndrome_subchunk(struct raid_verify_ctx *c)
+ 
+ 	c->member_len = spdk_min(c->strip_blocks - c->member_off, c->chunk_blocks);
+ 	len = c->member_len * raid_bdev->bdev.blocklen;
+-	memset(c->buf_arb, 0, len);
+-	iovs = c->buf_leg + raid_bdev->num_base_bdevs * c->chunk_blocks * raid_bdev->bdev.blocklen;
++	memset(c->buf_xor, 0, len);
++	iovs = raid_verify_leg_iovs(c);
+ 	c->io_status = raid_verify_check(c);
+ 	c->ios_remaining = 1;
+ 
+@@ -739,8 +740,7 @@ raid_verify_chunk_locked(struct lba_range *range, void *cb_arg, int status)
+ 		c->member_off = 0;
+ 		raid_verify_syndrome_subchunk(c);
+ 	} else {
+-		c->leg_slot = 0;
+-		raid_verify_compare_leg(c);
++		raid_verify_read_legs(c);
+ 	}
+ }
+ 
+@@ -875,19 +875,18 @@ raid_verify_open(struct raid_verify_ctx *c, const char *token, const char *what)
+ 
+ 	c->chunk_blocks = raid_bdev_locked_chunk_blocks(raid_bdev);
+ 	buf_len = c->chunk_blocks * raid_bdev->bdev.blocklen;
+-	c->buf_arb = spdk_dma_malloc(buf_len, 4096, NULL);
+-	/* of each member and then their iovs for a syndrome, of a leg for a mirror */
+-	c->buf_leg = spdk_dma_malloc(c->syndrome ? raid_bdev->num_base_bdevs *
+-				     (buf_len + sizeof(struct iovec)) : buf_len, 4096, NULL);
+-	c->iov_arb.iov_base = c->buf_arb;
+-	c->iov_leg.iov_base = c->buf_leg;
++	c->buf_leg = spdk_dma_malloc(raid_bdev->num_base_bdevs * (buf_len + sizeof(struct iovec)), 4096,
++				     NULL);
++	if (c->syndrome) {
++		c->buf_xor = spdk_dma_malloc(buf_len, 4096, NULL);
++	}
+ 	rc = spdk_bdev_open_ext(raid_bdev->bdev.name, false, raid_verify_event_cb, c, &c->desc);
+ 	if (rc != 0) {
+ 		goto err;
+ 	}
+ 	c->ch = spdk_bdev_get_io_channel(c->desc);
+ 	rc = -ENOMEM;
+-	if (c->ch == NULL || c->buf_arb == NULL || c->buf_leg == NULL) {
++	if (c->ch == NULL || c->buf_leg == NULL || (c->syndrome && c->buf_xor == NULL)) {
+ 		goto err;
+ 	}
+ 	if (c->resync) {
