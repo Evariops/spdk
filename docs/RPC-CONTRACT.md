@@ -107,7 +107,7 @@ No params, read-only, idempotent. Returns `boot_id` (per-process uuid), `tier_sb
 
 - `bdev_lvol_delete` answers `-EBUSY` while a snapshot, a clone, an inflate, a decouple or a shallow copy runs on the volume, and on the clone of the snapshot it is asked to delete: the deletion of a snapshot writes to its clone. **The volume stays, under its name.** Ask again later: a shallow copy may take hours.
 - Before 0151 the answer was the same, and the volume was gone from the store until its next load, with its clusters still taken. **A caller that read "no such volume" at its second try took it for deleted.** What was lost that way is back after a restart of the target: look for volumes that no one knows.
-- `bdev_lvol_inflate_step` is the exception: a deletion waits for the end of the call (0121).
+- `bdev_lvol_inflate_step`, `bdev_lvol_relocate_cluster` and `bdev_lvol_relocate_clusters` are the exceptions: they keep the volume open, and its deletion waits for their end, as before.
 - `bdev_lvol_start_shallow_copy` answers `-ENODEV` for a volume whose deletion waits for its hosts.
 
 ## Capacity and ENOSPC (patch 0009)
