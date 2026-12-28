@@ -1,0 +1,307 @@
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index 7006155..4cb1843 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -1088,8 +1088,8 @@ static struct spdk_nvmf_subsystem_poll_group *
+ nvmf_subsystem_pg_from_connect_cmd(struct spdk_nvmf_request *req)
+ {
+ 	struct spdk_nvmf_fabric_connect_data *data;
+-	struct spdk_nvmf_subsystem *subsystem;
+ 	struct spdk_nvmf_tgt *tgt;
++	uint16_t sid;
+ 
+ 	assert(nvmf_request_is_fabric_connect(req));
+ 	assert(req->qpair->ctrlr == NULL);
+@@ -1098,12 +1098,11 @@ nvmf_subsystem_pg_from_connect_cmd(struct spdk_nvmf_request *req)
+ 	data = req->iov[0].iov_base;
+ 	tgt = req->qpair->transport->tgt;
+ 
+-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, data->subnqn);
+-	if (subsystem == NULL) {
++	if (!nvmf_tgt_find_subsystem_id(tgt, data->subnqn, &sid)) {
+ 		return NULL;
+ 	}
+ 
+-	return &req->qpair->group->sgroups[subsystem->id];
++	return &req->qpair->group->sgroups[sid];
+ }
+ 
+ static int
+diff --git a/lib/nvmf/nvmf.c b/lib/nvmf/nvmf.c
+index 206825b..0da1959 100644
+--- a/lib/nvmf/nvmf.c
++++ b/lib/nvmf/nvmf.c
+@@ -1390,11 +1390,14 @@ spdk_nvmf_tgt_resume_polling(struct spdk_nvmf_tgt *tgt, spdk_nvmf_tgt_resume_pol
+ 	return 0;
+ }
+ 
+-struct spdk_nvmf_subsystem *
+-spdk_nvmf_tgt_find_subsystem(struct spdk_nvmf_tgt *tgt, const char *subnqn)
++/* Evariops 0147: returns with the mutex of the target held, which keeps the subsystem. */
++static struct spdk_nvmf_subsystem *
++nvmf_tgt_find_subsystem_lock(struct spdk_nvmf_tgt *tgt, const char *subnqn)
+ {
+ 	struct spdk_nvmf_subsystem subsystem;
+ 
++	pthread_mutex_lock(&tgt->mutex);
++
+ 	if (!subnqn) {
+ 		return NULL;
+ 	}
+@@ -1409,6 +1412,27 @@ spdk_nvmf_tgt_find_subsystem(struct spdk_nvmf_tgt *tgt, const char *subnqn)
+ 	return RB_FIND(subsystem_tree, &tgt->subsystems, &subsystem);
+ }
+ 
++struct spdk_nvmf_subsystem *
++spdk_nvmf_tgt_find_subsystem(struct spdk_nvmf_tgt *tgt, const char *subnqn)
++{
++	struct spdk_nvmf_subsystem *subsystem = nvmf_tgt_find_subsystem_lock(tgt, subnqn);
++
++	pthread_mutex_unlock(&tgt->mutex);
++	return subsystem;
++}
++
++bool
++nvmf_tgt_find_subsystem_id(struct spdk_nvmf_tgt *tgt, const char *subnqn, uint16_t *id)
++{
++	struct spdk_nvmf_subsystem *subsystem = nvmf_tgt_find_subsystem_lock(tgt, subnqn);
++
++	if (subsystem != NULL) {
++		*id = subsystem->id;
++	}
++	pthread_mutex_unlock(&tgt->mutex);
++	return subsystem != NULL;
++}
++
+ struct spdk_nvmf_transport *
+ spdk_nvmf_tgt_get_transport(struct spdk_nvmf_tgt *tgt, const char *transport_name)
+ {
+diff --git a/lib/nvmf/nvmf_internal.h b/lib/nvmf/nvmf_internal.h
+index 192e67a..754cf9f 100644
+--- a/lib/nvmf/nvmf_internal.h
++++ b/lib/nvmf/nvmf_internal.h
+@@ -112,6 +112,8 @@ struct spdk_nvmf_tgt {
+ 
+ 	struct spdk_bit_array			*subsystem_ids;
+ 
++	/* Evariops 0147: changed on the app thread, under the mutex, for a connect to look a
++	 * subsystem up from its poll group. */
+ 	struct subsystem_tree			subsystems;
+ 
+ 	TAILQ_HEAD(, spdk_nvmf_transport)	transports;
+@@ -725,6 +727,11 @@ bool nvmf_nqn_is_valid(const char *nqn);
+  */
+ bool nvmf_nqn_is_discovery(const char *nqn);
+ 
++/* Evariops 0147: the id of a subsystem, false if there is none by that name. For a thread that
++ * does not know yet whether the subsystem is active on it: until then it may be freed at any
++ * time, and only its id outlives the search. */
++bool nvmf_tgt_find_subsystem_id(struct spdk_nvmf_tgt *tgt, const char *subnqn, uint16_t *id);
++
+ /**
+  * Initiates a zcopy start operation
+  *
+diff --git a/lib/nvmf/subsystem.c b/lib/nvmf/subsystem.c
+index 4fa2843..7e34eb2 100644
+--- a/lib/nvmf/subsystem.c
++++ b/lib/nvmf/subsystem.c
+@@ -482,7 +482,9 @@ spdk_nvmf_subsystem_create_ext(struct spdk_nvmf_tgt *tgt,
+ 	}
+ 
+ 	spdk_bit_array_set(tgt->subsystem_ids, sid);
++	pthread_mutex_lock(&tgt->mutex);
+ 	RB_INSERT(subsystem_tree, &tgt->subsystems, subsystem);
++	pthread_mutex_unlock(&tgt->mutex);
+ 
+ 	SPDK_DTRACE_PROBE1(nvmf_subsystem_create, subsystem->subnqn);
+ 
+@@ -588,7 +590,9 @@ _nvmf_subsystem_destroy(struct spdk_nvmf_subsystem *subsystem)
+ 	free(subsystem->ns);
+ 	free(subsystem->ana_group);
+ 
++	pthread_mutex_lock(&subsystem->tgt->mutex);
+ 	RB_REMOVE(subsystem_tree, &subsystem->tgt->subsystems, subsystem);
++	pthread_mutex_unlock(&subsystem->tgt->mutex);
+ 	assert(spdk_bit_array_get(subsystem->tgt->subsystem_ids, subsystem->id) == true);
+ 	spdk_bit_array_clear(subsystem->tgt->subsystem_ids, subsystem->id);
+ 
+diff --git a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+index e50711a..b556baa 100644
+--- a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
++++ b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+@@ -43,6 +43,17 @@ DEFINE_STUB(spdk_nvmf_tgt_find_subsystem,
+ 	    (struct spdk_nvmf_tgt *tgt, const char *subnqn),
+ 	    NULL);
+ 
++bool
++nvmf_tgt_find_subsystem_id(struct spdk_nvmf_tgt *tgt, const char *subnqn, uint16_t *id)
++{
++	struct spdk_nvmf_subsystem *subsystem = spdk_nvmf_tgt_find_subsystem(tgt, subnqn);
++
++	if (subsystem != NULL) {
++		*id = subsystem->id;
++	}
++	return subsystem != NULL;
++}
++
+ DEFINE_STUB(spdk_nvmf_poll_group_create,
+ 	    struct spdk_nvmf_poll_group *,
+ 	    (struct spdk_nvmf_tgt *tgt),
+diff --git a/test/unit/lib/nvmf/nvmf.c/nvmf_ut.c b/test/unit/lib/nvmf/nvmf.c/nvmf_ut.c
+index 0f97f9e..46f6672 100644
+--- a/test/unit/lib/nvmf/nvmf.c/nvmf_ut.c
++++ b/test/unit/lib/nvmf/nvmf.c/nvmf_ut.c
+@@ -571,6 +571,57 @@ test_nvmf_pause_drains_targeted_ns(void)
+ 	CU_ASSERT(done == true);
+ }
+ 
++/* Evariops 0147: a poll group looks subsystems up while the app thread changes them. */
++struct ut_lookup {
++	struct spdk_nvmf_tgt *tgt;
++	struct spdk_nvmf_subsystem *subsystem;
++	uint16_t id;
++	bool found;
++	bool done;
++};
++
++static void *
++ut_look_up(void *ctx)
++{
++	struct ut_lookup *l = ctx;
++
++	l->found = nvmf_tgt_find_subsystem_id(l->tgt, "nqn.2026-01.io.spdk:gone", &l->id);
++	l->subsystem = spdk_nvmf_tgt_find_subsystem(l->tgt, "nqn.2026-01.io.spdk:gone");
++	__atomic_store_n(&l->done, true, __ATOMIC_RELEASE);
++	return NULL;
++}
++
++static void
++test_nvmf_tgt_look_up_while_a_subsystem_goes(void)
++{
++	struct spdk_nvmf_tgt tgt = { .mutex = PTHREAD_MUTEX_INITIALIZER };
++	struct spdk_nvmf_subsystem kept = { .id = 3 }, gone = { .id = 7 };
++	struct ut_lookup l = { .tgt = &tgt };
++	pthread_t thread;
++
++	RB_INIT(&tgt.subsystems);
++	snprintf(kept.subnqn, sizeof(kept.subnqn), "nqn.2026-01.io.spdk:kept");
++	snprintf(gone.subnqn, sizeof(gone.subnqn), "nqn.2026-01.io.spdk:gone");
++	RB_INSERT(subsystem_tree, &tgt.subsystems, &kept);
++	RB_INSERT(subsystem_tree, &tgt.subsystems, &gone);
++
++	ut_look_up(&l);
++	CU_ASSERT(l.found && l.id == 7 && l.subsystem == &gone);
++	CU_ASSERT(!nvmf_tgt_find_subsystem_id(&tgt, NULL, &l.id));
++	CU_ASSERT(spdk_nvmf_tgt_find_subsystem(&tgt, NULL) == NULL);
++
++	/* The search waits for the end of the change, and sees it whole. */
++	l.done = false;
++	pthread_mutex_lock(&tgt.mutex);
++	SPDK_CU_ASSERT_FATAL(pthread_create(&thread, NULL, ut_look_up, &l) == 0);
++	usleep(50 * 1000);
++	CU_ASSERT(!__atomic_load_n(&l.done, __ATOMIC_ACQUIRE));
++	RB_REMOVE(subsystem_tree, &tgt.subsystems, &gone);
++	pthread_mutex_unlock(&tgt.mutex);
++	pthread_join(thread, NULL);
++	CU_ASSERT(l.done && !l.found && l.subsystem == NULL);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -587,6 +638,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_nvmf_tgt_options);
+ 	CU_ADD_TEST(suite, test_nvmf_tgt_ns_metadata);
+ 	CU_ADD_TEST(suite, test_nvmf_pause_drains_targeted_ns);
++	CU_ADD_TEST(suite, test_nvmf_tgt_look_up_while_a_subsystem_goes);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();
+diff --git a/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c b/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
+index 6f358b4..4db725b 100644
+--- a/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
++++ b/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
+@@ -589,6 +589,62 @@ test_spdk_nvmf_subsystem_vwc_present_with_ctrlrs(void)
+ 	spdk_bit_array_free(&tgt.subsystem_ids);
+ }
+ 
++/* Evariops 0147: the poll groups look subsystems up in the tree that these two change. */
++static void *
++ut_create_then_destroy(void *ctx)
++{
++	struct spdk_nvmf_tgt *tgt = ctx;
++	struct spdk_nvmf_subsystem *subsystem;
++
++	subsystem = ut_subsystem_create(tgt, "nqn.2016-06.io.spdk:subsystem1",
++					SPDK_NVMF_SUBTYPE_NVME, NULL);
++	pthread_mutex_lock(&tgt->mutex);
++	tgt->discovery_genctr = 1;
++	pthread_mutex_unlock(&tgt->mutex);
++	while (__atomic_load_n(&tgt->discovery_filter, __ATOMIC_ACQUIRE) == 0) {
++		usleep(100);
++	}
++	if (subsystem != NULL) {
++		_nvmf_subsystem_destroy(subsystem);
++	}
++	return NULL;
++}
++
++static void
++nvmf_test_subsystem_tree_changes_under_the_mutex(void)
++{
++	struct spdk_nvmf_tgt tgt = {};
++	pthread_t thread;
++	bool created = false;
++
++	ut_target_create(&tgt);
++	pthread_mutex_init(&tgt.mutex, NULL);
++
++	pthread_mutex_lock(&tgt.mutex);
++	SPDK_CU_ASSERT_FATAL(pthread_create(&thread, NULL, ut_create_then_destroy, &tgt) == 0);
++	usleep(50 * 1000);
++	CU_ASSERT(RB_EMPTY(&tgt.subsystems));
++	pthread_mutex_unlock(&tgt.mutex);
++
++	while (!created) {
++		usleep(100);
++		pthread_mutex_lock(&tgt.mutex);
++		created = tgt.discovery_genctr == 1;
++		pthread_mutex_unlock(&tgt.mutex);
++	}
++
++	pthread_mutex_lock(&tgt.mutex);
++	__atomic_store_n(&tgt.discovery_filter, 1, __ATOMIC_RELEASE);
++	usleep(50 * 1000);
++	CU_ASSERT(!RB_EMPTY(&tgt.subsystems));
++	pthread_mutex_unlock(&tgt.mutex);
++
++	pthread_join(thread, NULL);
++	CU_ASSERT(RB_EMPTY(&tgt.subsystems));
++	pthread_mutex_destroy(&tgt.mutex);
++	spdk_bit_array_free(&tgt.subsystem_ids);
++}
++
+ static void
+ nvmf_test_create_subsystem(void)
+ {
+@@ -4474,6 +4530,7 @@ main(int argc, char **argv)
+ 	suite = CU_add_suite("nvmf", NULL, NULL);
+ 
+ 	CU_ADD_TEST(suite, nvmf_test_create_subsystem);
++	CU_ADD_TEST(suite, nvmf_test_subsystem_tree_changes_under_the_mutex);
+ 	CU_ADD_TEST(suite, test_spdk_nvmf_subsystem_add_ns);
+ 	CU_ADD_TEST(suite, test_nvmf_add_ns_metadata_policy);
+ 	CU_ADD_TEST(suite, test_spdk_nvmf_subsystem_add_fdp_ns);
+diff --git a/test/unit/lib/nvmf/tcp.c/tcp_ut.c b/test/unit/lib/nvmf/tcp.c/tcp_ut.c
+index 92dd8d4..3090d91 100644
+--- a/test/unit/lib/nvmf/tcp.c/tcp_ut.c
++++ b/test/unit/lib/nvmf/tcp.c/tcp_ut.c
+@@ -48,6 +48,8 @@ DEFINE_STUB(nvmf_subsystem_get_ctrlr,
+ 	    (struct spdk_nvmf_subsystem *subsystem, uint16_t cntlid),
+ 	    NULL);
+ 
++DEFINE_STUB(nvmf_tgt_find_subsystem_id, bool, (struct spdk_nvmf_tgt *tgt, const char *subnqn,
++		uint16_t *id), false);
+ DEFINE_STUB(spdk_nvmf_tgt_find_subsystem,
+ 	    struct spdk_nvmf_subsystem *,
+ 	    (struct spdk_nvmf_tgt *tgt, const char *subnqn),

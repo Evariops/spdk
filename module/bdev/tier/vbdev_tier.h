@@ -289,8 +289,13 @@ struct tier_band {
 	uint64_t		phys_offset;	/* base-bdev physical block where lba_start maps
 						 * (>= sb_blocks; mirror band A adds md_num_blocks) */
 
-	/* Open handle to the underlying disk (NULL while retired or hot-removed). */
+	/* Open handle to the underlying disk (NULL while retired or hot-removed). Closed on
+	 * the composite's thread once no reactor has a channel of it: a reactor without one
+	 * must not follow it. */
 	struct spdk_bdev_desc	*desc;
+	/* What desc is open on, for any reactor to compare a completed leg's bdev with, and
+	 * not to follow. */
+	struct spdk_bdev	*base_bdev;
 
 	/* A hot-remove landing while an SB fan-out is in flight defers this band's
 	 * channel-drain+close: closing the desc under an in-flight SB write would
@@ -429,6 +434,9 @@ struct vbdev_tier {
 	 * from now on needs it. Set before the channels that exist are given it, and read by
 	 * a channel being created on any reactor. */
 	uint32_t		md_joining;
+	/* A resync runs. A second one would copy over a mirror that the first has made
+	 * serve, and its failure would leave that mirror wrong and ACTIVE. */
+	bool			md_resyncing;
 	/* In-flight composite async ops whose context holds pointers into `t`
 	 * (bands/descs) but which do NOT run through `t`'s io_device, so nothing else
 	 * defers the teardown for them: relocate copies, md resyncs, register-time seq

@@ -1,0 +1,440 @@
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 6aeefee..1df3935 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -686,6 +686,12 @@ void raid_bdev_internal_write_submit(struct raid_bdev_internal_write *write,
+ void raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_blocks,
+ 			     uint64_t num_blocks);
+ 
++/* Evariops 0116: the same for a parity raid: the blocks of the raid at offset_blocks, which lost
++ * holds at base_offset_blocks and failed to read, are rebuilt from all the other members, never
++ * from what lost may answer the next time, and written to it alone. */
++void raid_bdev_correct_lost_range(struct raid_base_bdev_info *lost, uint64_t base_offset_blocks,
++				  uint64_t offset_blocks, uint64_t num_blocks);
++
+ /* Evariops 0109: how much of the raid a verify pass or a repair holds locked at once: the host's
+  * writes there wait for it to be read on every member. In bytes: a number of blocks held eight
+  * times as much on 4 KiB blocks as on 512 bytes. */
+diff --git a/module/bdev/raid/bdev_raid_repair.c b/module/bdev/raid/bdev_raid_repair.c
+index 06405a3..13f06b1 100644
+--- a/module/bdev/raid/bdev_raid_repair.c
++++ b/module/bdev/raid/bdev_raid_repair.c
+@@ -18,7 +18,8 @@
+  *   never held. Ranges must be stripe-aligned on parity raids. Sequential (QD=1).
+  *
+  *   Evariops 0100: a raid1 corrects a member that failed a host read the same way
+- *   (raid_bdev_correct_range), with nobody waiting for it.
++ *   (raid_bdev_correct_range), with nobody waiting for it. Evariops 0116: and a parity
++ *   raid (raid_bdev_correct_lost_range).
+  */
+ 
+ #include "bdev_raid.h"
+@@ -28,6 +29,7 @@
+ #include "spdk/string.h"
+ #include "spdk/log.h"
+ #include "spdk/env.h"
++#include "spdk/xor.h"
+ 
+ #define RAID_REPAIR_MAX_RANGES 4096u
+ 
+@@ -40,6 +42,11 @@ struct raid_repair_ctx {
+ 	struct spdk_jsonrpc_request	*request;
+ 	/* the member that a correction reads: it has no request to answer */
+ 	struct raid_base_bdev_info	*source;
++	/* Evariops 0116: or the one it rebuilds a range of, at lost_lba, from all the others */
++	struct raid_base_bdev_info	*lost;
++	uint64_t			lost_lba;
++	uint8_t				lost_reads;	/* in flight */
++	int				lost_rc;
+ 	struct spdk_bdev_desc		*desc;
+ 	struct spdk_io_channel		*ch;
+ 	struct raid_bdev		*raid_bdev;
+@@ -82,7 +89,7 @@ raid_repair_complete(struct raid_repair_ctx *c, int rc)
+ 	if (c->buf != NULL) {
+ 		spdk_dma_free(c->buf);
+ 	}
+-	if (c->source != NULL) {
++	if (c->source != NULL || c->lost != NULL) {
+ 		goto out;
+ 	}
+ 	if (rc == 0) {
+@@ -161,6 +168,20 @@ raid_repair_num_members(const struct raid_bdev *raid_bdev)
+ 
+ static void raid_repair_write_back(void *ctx);
+ 
++/* Chunk repaired — release the lock: held host writes replay NOW, after our
++ * write-back, so the freshest data wins. */
++static void
++raid_repair_chunk_written(struct raid_repair_ctx *c)
++{
++	c->cur_off += c->io_blocks;
++	c->locked = false;
++	if (spdk_bdev_unlock_lba_range(c->desc, c->ch, c->io_lba, c->io_blocks,
++				       raid_repair_chunk_unlocked, c) != 0) {
++		SPDK_ERRLOG("raid repair: unlock dispatch failed — aborting\n");
++		raid_repair_complete(c, -EIO);
++	}
++}
++
+ static void
+ raid_repair_write_done(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status status)
+ {
+@@ -186,15 +207,7 @@ raid_repair_write_done(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status st
+ 		raid_repair_finish(c, -ENODEV);
+ 		return;
+ 	}
+-	c->cur_off += c->io_blocks;
+-	/* Chunk repaired — release the lock: held host writes replay NOW, after our
+-	 * write-back, so the freshest data wins. */
+-	c->locked = false;
+-	if (spdk_bdev_unlock_lba_range(c->desc, c->ch, c->io_lba, c->io_blocks,
+-				       raid_repair_chunk_unlocked, c) != 0) {
+-		SPDK_ERRLOG("raid repair: unlock dispatch failed — aborting\n");
+-		raid_repair_complete(c, -EIO);
+-	}
++	raid_repair_chunk_written(c);
+ }
+ 
+ static void
+@@ -242,6 +255,114 @@ raid_repair_read_source(struct raid_repair_ctx *c)
+ 				     c->io_blocks, raid_repair_read_done, c);
+ }
+ 
++static void
++raid_repair_lost_written(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	struct raid_repair_ctx *c = cb_arg;
++
++	spdk_bdev_free_io(bdev_io);
++	if (!success) {
++		SPDK_ERRLOG("raid repair: '%s' does not take blocks [%" PRIu64 ", +%" PRIu64
++			    ") rebuilt from the others\n", c->lost->name, c->lost_lba + c->cur_off,
++			    c->io_blocks);
++		raid_repair_finish(c, -EIO);
++		return;
++	}
++	raid_repair_chunk_written(c);
++}
++
++static struct spdk_io_channel *
++raid_repair_member_channel(struct raid_repair_ctx *c, struct raid_base_bdev_info *base_info)
++{
++	if (!base_info->is_configured || base_info->read_excluded || base_info->is_failed ||
++	    base_info->remove_scheduled) {
++		return NULL;
++	}
++
++	return raid_bdev_channel_get_base_channel(c->raid_ch, raid_bdev_base_bdev_slot(base_info));
++}
++
++/* The buffer of a member: that of the lost one gets what the others give. */
++static void *
++raid_repair_member_buf(struct raid_repair_ctx *c, uint8_t slot)
++{
++	return (char *)c->buf + slot * c->stripe_blocks * c->raid_bdev->bdev.blocklen;
++}
++
++static void
++raid_repair_lost_read(struct raid_repair_ctx *c)
++{
++	uint64_t len = c->io_blocks * c->raid_bdev->bdev.blocklen;
++	struct spdk_io_channel *base_ch;
++	void *sources[UINT8_MAX], *dest;
++	uint8_t i, n = 0;
++	int rc = c->lost_rc;
++
++	for (i = 0; i < c->raid_bdev->num_base_bdevs; i++) {
++		if (&c->raid_bdev->base_bdev_info[i] != c->lost) {
++			sources[n++] = raid_repair_member_buf(c, i);
++		}
++	}
++	dest = raid_repair_member_buf(c, raid_bdev_base_bdev_slot(c->lost));
++	base_ch = raid_repair_member_channel(c, c->lost);
++	if (rc == 0) {
++		rc = base_ch != NULL ? spdk_xor_gen(dest, sources, n, len) : -ENODEV;
++	}
++	if (rc == 0) {
++		rc = spdk_bdev_write_blocks(c->lost->desc, base_ch, dest,
++					    c->lost->data_offset + c->lost_lba + c->cur_off,
++					    c->io_blocks, raid_repair_lost_written, c);
++	}
++	if (rc != 0) {
++		raid_repair_finish(c, rc);
++	}
++}
++
++static void
++raid_repair_lost_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	struct raid_repair_ctx *c = cb_arg;
++
++	spdk_bdev_free_io(bdev_io);
++	if (!success) {
++		c->lost_rc = -EIO;
++	}
++	if (--c->lost_reads == 0) {
++		raid_repair_lost_read(c);
++	}
++}
++
++/* Evariops 0116: the chunk of a member from those of all the others */
++static int
++raid_repair_read_others(struct raid_repair_ctx *c)
++{
++	struct raid_base_bdev_info *base_info;
++	struct spdk_io_channel *base_ch;
++	int rc = 0;
++
++	c->lost_reads = 0;
++	c->lost_rc = 0;
++	RAID_FOR_EACH_BASE_BDEV(c->raid_bdev, base_info) {
++		if (base_info == c->lost) {
++			continue;
++		}
++		base_ch = raid_repair_member_channel(c, base_info);
++		rc = base_ch == NULL ? -ENODEV :
++		     spdk_bdev_read_blocks(base_info->desc, base_ch,
++					   raid_repair_member_buf(c, raid_bdev_base_bdev_slot(base_info)),
++					   base_info->data_offset + c->lost_lba + c->cur_off,
++					   c->io_blocks, raid_repair_lost_read_done, c);
++		if (rc != 0) {
++			break;
++		}
++		c->lost_reads++;
++	}
++	/* those in flight end it, with this */
++	c->lost_rc = rc;
++
++	return c->lost_reads > 0 ? 0 : rc;
++}
++
+ /* The chunk range is locked (in-flight host I/O drained, new host writes held) —
+  * do the read-reconstruct-writeback. The lock lets reads through. */
+ static void
+@@ -258,6 +379,8 @@ raid_repair_chunk_locked(struct lba_range *range, void *cb_arg, int status)
+ 	c->locked = true;
+ 	if (c->source != NULL) {
+ 		rc = raid_repair_read_source(c);
++	} else if (c->lost != NULL) {
++		rc = raid_repair_read_others(c);
+ 	} else {
+ 		rc = spdk_bdev_read_blocks(c->desc, c->ch, c->buf, c->io_lba, c->io_blocks,
+ 					   raid_repair_read_done, c);
+@@ -375,7 +498,8 @@ raid_repair_open(struct raid_repair_ctx *c)
+ 	if (raid_ch != NULL) {
+ 		c->raid_ch = spdk_io_channel_get_ctx(raid_ch);
+ 	}
+-	c->buf = spdk_dma_malloc(c->stripe_blocks * raid_bdev->bdev.blocklen,
++	c->buf = spdk_dma_malloc(c->stripe_blocks * raid_bdev->bdev.blocklen *
++				 (c->lost != NULL ? raid_bdev->num_base_bdevs : 1),
+ 				 spdk_max(raid_bdev->bdev.blocklen,
+ 					  spdk_bdev_get_buf_align(&raid_bdev->bdev)), NULL);
+ 
+@@ -401,11 +525,11 @@ raid_repair_correct(void *ctx)
+ 	raid_repair_next(c);
+ }
+ 
+-void
+-raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_blocks,
+-			uint64_t num_blocks)
++static void
++raid_repair_start_correction(struct raid_bdev *raid_bdev, struct raid_base_bdev_info *source,
++			     struct raid_base_bdev_info *lost, uint64_t lost_lba,
++			     uint64_t offset_blocks, uint64_t num_blocks)
+ {
+-	struct raid_bdev *raid_bdev = source->raid_bdev;
+ 	struct raid_repair_ctx *c;
+ 	uint32_t none = 0;
+ 
+@@ -422,6 +546,8 @@ raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_bloc
+ 		return;
+ 	}
+ 	c->source = source;
++	c->lost = lost;
++	c->lost_lba = lost_lba;
+ 	c->raid_bdev = raid_bdev;
+ 	c->ranges->start_lba = offset_blocks;
+ 	c->ranges->num_blocks = num_blocks;
+@@ -433,6 +559,21 @@ raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_bloc
+ 	spdk_thread_send_msg(spdk_thread_get_app_thread(), raid_repair_correct, c);
+ }
+ 
++void
++raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_blocks,
++			uint64_t num_blocks)
++{
++	raid_repair_start_correction(source->raid_bdev, source, NULL, 0, offset_blocks, num_blocks);
++}
++
++void
++raid_bdev_correct_lost_range(struct raid_base_bdev_info *lost, uint64_t base_offset_blocks,
++			     uint64_t offset_blocks, uint64_t num_blocks)
++{
++	raid_repair_start_correction(lost->raid_bdev, NULL, lost, base_offset_blocks, offset_blocks,
++				     num_blocks);
++}
++
+ static void
+ rpc_bdev_raid_rebuild_ranges(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
+ {
+diff --git a/module/bdev/raid/raid5f.c b/module/bdev/raid/raid5f.c
+index bbb9cd9..bf4c2ec 100644
+--- a/module/bdev/raid/raid5f.c
++++ b/module/bdev/raid/raid5f.c
+@@ -667,6 +667,25 @@ static int raid5f_submit_reconstruct_read(struct raid_bdev_io *raid_io, uint64_t
+ 		uint8_t chunk_idx, uint64_t chunk_offset, stripe_req_xor_cb cb);
+ static void raid5f_stripe_request_reconstruct_xor_done(struct stripe_request *stripe_req, int status);
+ 
++/* Evariops 0116: the host has its data. The member that did not give it is corrected apart, under
++ * a lock: left as it is, the chunk costs a rebuild at each read, and is lost with the next member
++ * that leaves. */
++static void
++raid5f_failed_read_xor_done(struct stripe_request *stripe_req, int status)
++{
++	struct raid_bdev_io *raid_io = stripe_req->raid_io;
++	struct raid_bdev *raid_bdev = raid_io->raid_bdev;
++
++	if (status == 0) {
++		raid_bdev_correct_lost_range(
++			&raid_bdev->base_bdev_info[stripe_req->reconstruct.chunk->index],
++			(stripe_req->stripe_index << raid_bdev->strip_size_shift) +
++			stripe_req->reconstruct.chunk_offset,
++			raid_io->offset_blocks, raid_io->num_blocks);
++	}
++	raid5f_stripe_request_reconstruct_xor_done(stripe_req, status);
++}
++
+ static void
+ raid5f_chunk_read_complete(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ {
+@@ -700,7 +719,7 @@ raid5f_chunk_read_complete(struct spdk_bdev_io *bdev_io, bool success, void *cb_
+ 	raid5f_note_degraded(raid_bdev, &raid_bdev->reconstruct_reads_error);
+ 
+ 	ret = raid5f_submit_reconstruct_read(raid_io, stripe_index, chunk_idx, chunk_offset,
+-					     raid5f_stripe_request_reconstruct_xor_done);
++					     raid5f_failed_read_xor_done);
+ 	if (ret != 0) {
+ 		raid_bdev_io_complete(raid_io, ret == -ENOMEM ? SPDK_BDEV_IO_STATUS_NOMEM :
+ 				      SPDK_BDEV_IO_STATUS_FAILED);
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c b/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
+index f69e2fb..fe72541 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
+@@ -959,19 +959,15 @@ test_raid1_repair_during_a_rebuild(void)
+ 	repair_teardown();
+ }
+ 
+-/* A raid5f rebuilds what a member lost, data or parity, from the others. Two members that lost
+- * the same stripe leave nothing to rebuild from. */
++/* A raid5f of three legs, 12 stripes of strips of distinct content: two equal ones have a parity
++ * of zeroes. */
+ static void
+-test_raid5f_lost_range(void)
++raid5f_setup(void)
+ {
+ 	const uint64_t strip = STRIP_KB * 1024 / UT_BLOCKLEN, stripe = 2 * strip;
+-	uint8_t *before, i;
++	uint8_t i;
+ 
+-	before = malloc(6 * strip * UT_BLOCKLEN);
+-	SPDK_CU_ASSERT_FATAL(before != NULL);
+ 	repair_setup(SPDK_BDEV_RAID_LEVEL_RAID5F, 3);
+-
+-	/* strips of distinct content: two equal ones have a parity of zeroes */
+ 	for (i = 0; i < 12; i++) {
+ 		memset(g_host.buf, 'a' + i, strip * UT_BLOCKLEN);
+ 		memset(g_host.buf + strip * UT_BLOCKLEN, 'A' + 3 * i, strip * UT_BLOCKLEN);
+@@ -981,6 +977,19 @@ test_raid5f_lost_range(void)
+ 		poll_threads();
+ 		CU_ASSERT(g_host.last_status == 0);
+ 	}
++}
++
++/* A raid5f rebuilds what a member lost, data or parity, from the others. Two members that lost
++ * the same stripe leave nothing to rebuild from. */
++static void
++test_raid5f_lost_range(void)
++{
++	const uint64_t strip = STRIP_KB * 1024 / UT_BLOCKLEN, stripe = 2 * strip;
++	uint8_t *before, i;
++
++	before = malloc(6 * strip * UT_BLOCKLEN);
++	SPDK_CU_ASSERT_FATAL(before != NULL);
++	raid5f_setup();
+ 
+ 	for (i = 0; i < 3; i++) {
+ 		memcpy(before, g_legs[i]->data + 3 * strip * UT_BLOCKLEN, 6 * strip * UT_BLOCKLEN);
+@@ -1003,6 +1012,52 @@ test_raid5f_lost_range(void)
+ 	repair_teardown();
+ }
+ 
++/* Evariops 0116: a host read of a raid5f meets blocks that a member lost: the host gets what the
++ * others give, and the member too, whatever it would answer to a second read. */
++static void
++test_raid5f_corrects_what_a_read_met(void)
++{
++	const uint64_t strip = STRIP_KB * 1024 / UT_BLOCKLEN, stripe = 2 * strip;
++	const uint64_t size = 12 * strip * UT_BLOCKLEN;
++	uint8_t *before[3], leg, data, i;
++	uint64_t s;
++
++	raid5f_setup();
++	for (i = 0; i < 3; i++) {
++		before[i] = malloc(size);
++		SPDK_CU_ASSERT_FATAL(before[i] != NULL);
++		memcpy(before[i], g_legs[i]->data, size);
++	}
++	for (s = 0; s < 3; s++) {
++		for (data = 0; data < 2; data++) {
++			/* the parity is on the last leg in the first stripe, then on the one before */
++			leg = data < 2 - s ? data : data + 1;
++			leg_loses(leg, s * strip + 3, 1);
++			g_fails_once[leg] = true;
++			host_reads(s * stripe + data * strip + 3, data == 0 ? 'a' + s : 'A' + 3 * s);
++			poll_threads();
++			g_fails_once[leg] = false;
++			for (i = 0; i < 3; i++) {
++				CU_ASSERT(memcmp(before[i], g_legs[i]->data, size) == 0);
++			}
++			CU_ASSERT(no_member_left());
++		}
++	}
++
++	/* another member fails it too: nothing to give, and nothing written */
++	leg_loses(0, 5, 1);
++	leg_loses(1, 5, 1);
++	CU_ASSERT(repair(0, stripe) == -EIO);
++	CU_ASSERT(ut_holds(g_legs[0], 5, 1, '?'));
++	CU_ASSERT(ut_holds(g_legs[1], 5, 1, '?'));
++	CU_ASSERT(no_member_left());
++
++	for (i = 0; i < 3; i++) {
++		free(before[i]);
++	}
++	repair_teardown();
++}
++
+ /* A concat has nothing to rebuild from. */
+ static void
+ test_concat_is_refused(void)
+@@ -1040,6 +1095,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid1_member_refuses_the_rebuilt_range);
+ 	CU_ADD_TEST(suite, test_raid1_repair_during_a_rebuild);
+ 	CU_ADD_TEST(suite, test_raid5f_lost_range);
++	CU_ADD_TEST(suite, test_raid5f_corrects_what_a_read_met);
+ 	CU_ADD_TEST(suite, test_concat_is_refused);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+diff --git a/test/unit/lib/bdev/raid/raid5f.c/raid5f_ut.c b/test/unit/lib/bdev/raid/raid5f.c/raid5f_ut.c
+index ffd1642..5c8229c 100644
+--- a/test/unit/lib/bdev/raid/raid5f.c/raid5f_ut.c
++++ b/test/unit/lib/bdev/raid/raid5f.c/raid5f_ut.c
+@@ -19,6 +19,8 @@ static bool g_test_degraded;
+ DEFINE_STUB_V(raid_bdev_module_list_add, (struct raid_bdev_module *raid_module));
+ DEFINE_STUB(spdk_bdev_get_buf_align, size_t, (const struct spdk_bdev *bdev), 0);
+ DEFINE_STUB_V(raid_bdev_module_stop_done, (struct raid_bdev *raid_bdev));
++DEFINE_STUB_V(raid_bdev_correct_lost_range, (struct raid_base_bdev_info *lost,
++		uint64_t base_offset_blocks, uint64_t offset_blocks, uint64_t num_blocks));
+ DEFINE_STUB(accel_channel_create, int, (void *io_device, void *ctx_buf), 0);
+ DEFINE_STUB_V(accel_channel_destroy, (void *io_device, void *ctx_buf));
+ DEFINE_STUB_V(raid_bdev_process_request_complete, (struct raid_bdev_process_request *process_req,

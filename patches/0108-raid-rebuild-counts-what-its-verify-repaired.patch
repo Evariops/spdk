@@ -1,0 +1,202 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 96b5ccb..339e73c 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -4383,7 +4383,11 @@ raid_bdev_process_verify_window_io_done(struct raid_bdev_process *process)
+ 	case RAID_PROCESS_VERIFY_REREAD:
+ 		if (memcmp(verify->buf_src, verify->buf_tgt, len) == 0) {
+ 			if (verify->phase == RAID_PROCESS_VERIFY_REREAD) {
+-				SPDK_NOTICELOG("raid bdev '%s': verify window [%" PRIu64
++				/* Evariops 0108: the windows are a sample. One that differed
++				 * under the lock tells of the copy, not of itself alone: what
++				 * was not sampled may differ too, and the outcome says so. */
++				raid_rebuild_outcome_add_repaired_window(process->outcome);
++				SPDK_WARNLOG("raid bdev '%s': verify window [%" PRIu64
+ 					       ", +%" PRIu64 ") healed by re-copy on '%s'\n",
+ 					       raid_bdev->bdev.name, verify->window_offset,
+ 					       verify->window_blocks, process->target->name);
+diff --git a/module/bdev/raid/bdev_raid_outcomes.c b/module/bdev/raid/bdev_raid_outcomes.c
+index 48d4523..b60956f 100644
+--- a/module/bdev/raid/bdev_raid_outcomes.c
++++ b/module/bdev/raid/bdev_raid_outcomes.c
+@@ -23,6 +23,7 @@ struct raid_rebuild_outcome {
+ 	uint64_t				start_ticks;
+ 	enum raid_rebuild_outcome_state		state;
+ 	uint64_t				bytes;
++	uint64_t				windows_repaired;
+ 	bool					verified;
+ 	/* Unix seconds, reported to callers. 0 while non-terminal. */
+ 	int64_t					finished_at;
+@@ -129,6 +130,7 @@ raid_rebuild_outcome_open(const char *token, const char *raid_name,
+ 	outcome->start_ticks = spdk_get_ticks();
+ 	outcome->state = RAID_REBUILD_OUTCOME_RUNNING;
+ 	outcome->bytes = 0;
++	outcome->windows_repaired = 0;
+ 	outcome->verified = false;
+ 	outcome->finished_at = 0;
+ 	outcome->expire_ticks = 0;
+@@ -173,6 +175,18 @@ raid_rebuild_outcome_add_bytes(struct raid_rebuild_outcome *outcome, uint64_t by
+ 	spdk_spin_unlock(&g_raid_rebuild_outcomes_lock);
+ }
+ 
++void
++raid_rebuild_outcome_add_repaired_window(struct raid_rebuild_outcome *outcome)
++{
++	if (outcome == NULL) {
++		return;
++	}
++
++	spdk_spin_lock(&g_raid_rebuild_outcomes_lock);
++	outcome->windows_repaired++;
++	spdk_spin_unlock(&g_raid_rebuild_outcomes_lock);
++}
++
+ void
+ raid_rebuild_outcome_set_verifying(struct raid_rebuild_outcome *outcome)
+ {
+@@ -293,6 +307,7 @@ raid_rebuild_outcomes_write_json(struct spdk_json_write_ctx *w, const char *toke
+ 					     raid_rebuild_outcome_state_name(outcome->state));
+ 		spdk_json_write_named_uint64(w, "bytes", outcome->bytes);
+ 		spdk_json_write_named_bool(w, "verified", outcome->verified);
++		spdk_json_write_named_uint64(w, "windows_repaired", outcome->windows_repaired);
+ 		spdk_json_write_named_int64(w, "finished_at", outcome->finished_at);
+ 		spdk_json_write_object_end(w);
+ 	}
+diff --git a/module/bdev/raid/bdev_raid_outcomes.h b/module/bdev/raid/bdev_raid_outcomes.h
+index 54f9d35..115b6e2 100644
+--- a/module/bdev/raid/bdev_raid_outcomes.h
++++ b/module/bdev/raid/bdev_raid_outcomes.h
+@@ -52,6 +52,9 @@ void raid_rebuild_outcome_add_member(struct raid_rebuild_outcome *outcome,
+ 
+ void raid_rebuild_outcome_add_bytes(struct raid_rebuild_outcome *outcome, uint64_t bytes);
+ 
++/* Evariops 0108: a window its verify phase found different and copied again. */
++void raid_rebuild_outcome_add_repaired_window(struct raid_rebuild_outcome *outcome);
++
+ void raid_rebuild_outcome_set_verifying(struct raid_rebuild_outcome *outcome);
+ 
+ /* Seal the entry. Must be called exactly once per opened entry; the pointer
+@@ -67,7 +70,7 @@ bool raid_rebuild_outcome_proves(const char *token, const struct spdk_uuid *raid
+ 				 const char *member_id, uint64_t since_ticks, const char **why);
+ 
+ /* Write the registry (optionally filtered by token) as a JSON array of
+- * {token, state, bytes, verified, finished_at}. */
++ * {token, state, bytes, verified, windows_repaired, finished_at}. */
+ void raid_rebuild_outcomes_write_json(struct spdk_json_write_ctx *w, const char *token_filter);
+ 
+ #endif /* SPDK_BDEV_RAID_OUTCOMES_H */
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 8f8a536..aa99edd 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -226,8 +226,19 @@ DEFINE_STUB(spdk_json_write_null, int, (struct spdk_json_write_ctx *w), 0);
+ /* Evariops 0017: a member is reported with the time it entered its state. */
+ DEFINE_STUB(spdk_json_write_named_int64, int, (struct spdk_json_write_ctx *w, const char *name,
+ 		int64_t val), 0);
+-DEFINE_STUB(spdk_json_write_named_uint64, int, (struct spdk_json_write_ctx *w, const char *name,
+-		uint64_t val), 0);
++/* Evariops 0108: what an RPC answers under this name, UINT64_MAX for nothing. */
++static const char *g_ut_json_name;
++static uint64_t g_ut_json_value;
++
++int
++spdk_json_write_named_uint64(struct spdk_json_write_ctx *w, const char *name, uint64_t val)
++{
++	if (g_ut_json_name != NULL && strcmp(name, g_ut_json_name) == 0) {
++		g_ut_json_value = val;
++	}
++
++	return 0;
++}
+ /* Evariops 0013: the seeded-rebuild RPC answers with a formatted rebuild id. */
+ DEFINE_STUB(spdk_json_write_named_string_fmt, int, (struct spdk_json_write_ctx *w,
+ 		const char *name, const char *fmt, ...), 0);
+@@ -350,10 +361,24 @@ spdk_bdev_readv_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel *
+ 	return 0;
+ }
+ 
+-DEFINE_STUB(spdk_bdev_writev_blocks_ext, int, (struct spdk_bdev_desc *desc,
+-		struct spdk_io_channel *ch, struct iovec *iov, int iovcnt, uint64_t offset_blocks,
+-		uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg,
+-		struct spdk_bdev_ext_io_opts *opts), 0);
++/* Evariops 0108: a base bdev never completes a write, unless one that diverges is to read
++ * as its peers once written. */
++static bool g_ut_base_heals;
++
++int
++spdk_bdev_writev_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++			    struct iovec *iov, int iovcnt, uint64_t offset_blocks,
++			    uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg,
++			    struct spdk_bdev_ext_io_opts *opts)
++{
++	if (g_ut_base_heals) {
++		SPDK_CU_ASSERT_FATAL(g_ut_base_diverges == (void *)desc);
++		g_ut_base_diverges = NULL;
++		cb(NULL, true, cb_arg);
++	}
++
++	return 0;
++}
+ /* Evariops 0009: a raid I/O that a thin-exhausted member marked completes with an
+  * NVMe status. Only raid1.c marks one, and it is not part of this suite. */
+ DEFINE_STUB_V(spdk_bdev_io_complete_nvme_status, (struct spdk_bdev_io *bdev_io, uint32_t cdw0,
+@@ -4895,6 +4920,51 @@ test_raid_process_verify_outlives_its_source(void)
+ 	ut_verify_teardown();
+ }
+ 
++/* Evariops 0108: what the RPC answers of the attempt under this name. */
++static uint64_t
++ut_outcome_value(const char *token, const char *name)
++{
++	g_ut_json_name = name;
++	g_ut_json_value = UINT64_MAX;
++	raid_rebuild_outcomes_write_json(NULL, token);
++	g_ut_json_name = NULL;
++
++	return g_ut_json_value;
++}
++
++/* Evariops 0108: the verify phase of a rebuild compares a sample of what it copied. A window
++ * that differs is copied again, and the outcome counts it: the copy went wrong there, and may
++ * have elsewhere, where only a verify of the whole raid would see it. */
++static void
++test_raid_rebuild_outcome_counts_what_its_verify_repaired(void)
++{
++	struct raid_bdev *raid_bdev;
++
++	raid_bdev = ut_verify_setup(2);
++	ut_leg_joins_write_only("Nvme2n1");
++	g_ut_base_diverges = spdk_bdev_get_by_name("Nvme2n1");
++	g_ut_base_diverges_from = 0;
++	g_ut_base_heals = true;
++	CU_ASSERT(ut_seeded_rebuild("Nvme2n1", "rebuild-ut") == 0);
++	poll_app_thread();
++	ut_run_process(raid_bdev);
++	g_ut_base_heals = false;
++	CU_ASSERT(g_ut_base_diverges == NULL);
++	CU_ASSERT(raid_rebuild_outcome_find("rebuild-ut")->state == RAID_REBUILD_OUTCOME_SUCCEEDED);
++	CU_ASSERT(ut_view_serves("Nvme2n1"));
++	CU_ASSERT(ut_outcome_value("rebuild-ut", "windows_repaired") == 1);
++
++	/* the token's next attempt starts from none */
++	ut_leg_leaves("Nvme2n1");
++	ut_leg_joins_write_only("Nvme2n1");
++	CU_ASSERT(ut_seeded_rebuild("Nvme2n1", "rebuild-ut") == 0);
++	poll_app_thread();
++	ut_run_process(raid_bdev);
++	CU_ASSERT(raid_rebuild_outcome_find("rebuild-ut")->state == RAID_REBUILD_OUTCOME_SUCCEEDED);
++	CU_ASSERT(ut_outcome_value("rebuild-ut", "windows_repaired") == 0);
++	ut_verify_teardown();
++}
++
+ /* Evariops 0098: a member without a stamp may have been out when its raid joined a
+  * lineage. Discovery that starts with it finds its stamped peer next: that one is left to
+  * a create in its view too, and so is the member, whose raid is let go. */
+@@ -6466,6 +6536,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_outcome_token_of_an_attempt_under_way_is_refused);
+ 	CU_ADD_TEST(suite, test_raid_outcome_proves_its_own_members);
+ 	CU_ADD_TEST(suite, test_raid_process_verify_outlives_its_source);
++	CU_ADD_TEST(suite, test_raid_rebuild_outcome_counts_what_its_verify_repaired);
+ 	CU_ADD_TEST(suite, test_raid_discovery_leaves_a_stamped_peer_to_a_create_in_view);
+ 	CU_ADD_TEST(suite, test_raid_outlives_its_superblock_writes);
+ 	CU_ADD_TEST(suite, test_raid_superblock_rpcs_flush_what_they_write);

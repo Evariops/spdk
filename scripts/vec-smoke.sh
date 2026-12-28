@@ -117,6 +117,17 @@ json_field() {       # json_field <json> <pyexpr over r=result>
 	python3 -c "import json,sys; r=json.loads(sys.argv[1])['result']; print(sys.argv[2] and eval(sys.argv[2]))" "$1" "$2"
 }
 
+# The $WRITE_MB MiB of both files are there, and the same. Not cmp: the debug image has none,
+# and a missing command would read as a failed write.
+same_data() {        # same_data <file> <file>
+	python3 - "$1" "$2" $((WRITE_MB * 1024 * 1024)) <<'EOF'
+import sys
+size = int(sys.argv[3])
+a, b = (open(path, "rb").read(size) for path in sys.argv[1:3])
+sys.exit(1 if len(a) != size or a != b else 0)
+EOF
+}
+
 wait_sock() {
 	for _ in $(seq 1 100); do
 		[ -S "$SOCK" ] && rpc_raw framework_wait_init "" >/dev/null 2>&1 && return 0
@@ -178,7 +189,7 @@ say "1. spdk_dd full-stripe write ($WRITE_MB MiB) + sub-stripe rejection"
 "$SPDK_DD" "${MEMOPTS[@]}" "${DDOPTS[@]}" -c "$WORK/dd-config.json" \
 	--ib ecsmoke --of "$WORK/readback.bin" --bs 1048576 --count $WRITE_MB \
 	> "$WORK/dd-readback.log" 2>&1 || true
-if cmp -s -n $((WRITE_MB * 1024 * 1024)) "$WORK/payload.bin" "$WORK/readback.bin"; then
+if same_data "$WORK/payload.bin" "$WORK/readback.bin"; then
 	pass "full-stripe writes landed (readback byte-identical over $WRITE_MB MiB)"
 else
 	fail "readback differs from payload (write did not land — see dd-write.log)"

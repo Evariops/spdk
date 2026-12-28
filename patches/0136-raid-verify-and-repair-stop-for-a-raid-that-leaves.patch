@@ -1,0 +1,69 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index df68591..d7ef326 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -1803,6 +1803,8 @@ SPDK_BDEV_MODULE_REGISTER(raid, &g_raid_if)
+ static int
+ raid_bdev_init(void)
+ {
++	g_shutdown_started = false;
++
+ 	return 0;
+ }
+ 
+@@ -2449,6 +2451,14 @@ raid_bdev_configure(struct raid_bdev *raid_bdev, raid_bdev_action_cb cb, void *c
+ 	return 0;
+ }
+ 
++/* Evariops 0100: the raid is being unregistered, or the bdev layer finishes and will have it
++ * unregistered. */
++bool
++raid_bdev_is_leaving(const struct raid_bdev *raid_bdev)
++{
++	return raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE || g_shutdown_started;
++}
++
+ /*
+  * brief:
+  * If raid bdev is online and registered, change the bdev state to
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 0ff6781..91541ab 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -645,6 +645,10 @@ void raid_bdev_io_init(struct raid_bdev_io *raid_io, struct raid_bdev_io_channel
+ 		       struct spdk_memory_domain *memory_domain, void *memory_domain_ctx);
+ void raid_bdev_fail_base_bdev(struct raid_base_bdev_info *base_info);
+ 
++/* Evariops 0100: whether the raid goes. The bdev layer unregisters it, and tells its users so, only
++ * once no range of it is locked: who locks one range right after the other is to stop for this. */
++bool raid_bdev_is_leaving(const struct raid_bdev *raid_bdev);
++
+ /* Evariops 0099: whether the member holds the raid's data. A process target and a write-only
+  * joiner take the writes, but until their rebuild completes the rest of what they hold is stale. */
+ static inline bool
+diff --git a/module/bdev/raid/bdev_raid_repair.c b/module/bdev/raid/bdev_raid_repair.c
+index 096ee6b..705865d 100644
+--- a/module/bdev/raid/bdev_raid_repair.c
++++ b/module/bdev/raid/bdev_raid_repair.c
+@@ -275,7 +275,7 @@ raid_repair_next(struct raid_repair_ctx *c)
+ 	uint64_t rem;
+ 	int rc;
+ 
+-	if (c->removed) {
++	if (c->removed || raid_bdev_is_leaving(c->raid_bdev)) {
+ 		raid_repair_finish(c, -ENODEV);
+ 		return;
+ 	}
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index fae346d..0239fca 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -259,7 +259,7 @@ raid_verify_check(struct raid_verify_ctx *c)
+ 	struct raid_bdev *raid_bdev = c->raid_bdev;
+ 	struct raid_base_bdev_info *arbiter;
+ 
+-	if (c->removed) {
++	if (c->removed || raid_bdev_is_leaving(raid_bdev)) {
+ 		return -ENODEV;
+ 	}
+ 	/* A background process appeared (rebuild) — its writes would show up

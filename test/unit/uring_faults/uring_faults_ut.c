@@ -1,0 +1,355 @@
+/*   SPDX-License-Identifier: BSD-3-Clause
+ *   Copyright (c) 2026 Evariops.
+ *   All rights reserved.
+ */
+
+/* What bdev_uring says of its device, a disk or a partition, with and without memory: zoned,
+ * cached, in the ublk-zc domain. And its flush, and an I/O the bdev layer tries again. */
+
+int upstream_main(int argc, char **argv);
+#define main upstream_main
+#include "../../../unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c"
+#undef main
+
+static const char *const g_fails[] = { "module/bdev/uring/bdev_uring.c", NULL };
+
+/* ── The device, and its files in /sys ─────────────────────────────── */
+
+#define DISK		"/sys/block/null/queue"
+#define PARTITION	"/sys/class/block/null/../queue"
+#define DISK_CACHE	"/sys/dev/block/259:3/queue/write_cache"
+#define PARTITION_CACHE	"/sys/dev/block/259:3/../queue/write_cache"
+
+static struct {
+	/* The queue's directory; NULL: not a block device */
+	const char	*queue;
+	const char	*zoned;
+	/* The file of the cache, and what it holds */
+	const char	*cache_file;
+	char		*cache;
+} g_dev;
+
+static int
+dev_stat(struct stat *st)
+{
+	memset(st, 0, sizeof(*st));
+	st->st_mode = g_dev.queue != NULL ? S_IFBLK : S_IFCHR;
+	st->st_rdev = makedev(259, 3);
+	return 0;
+}
+
+static int
+dev_ioctl(unsigned long request, void *arg)
+{
+	/* 8 zones of 1 MiB, in sectors */
+	*(uint32_t *)arg = request == BLKGETNRZONES ? 8 : 2048;
+	return 0;
+}
+
+static FILE *
+dev_fopen(const char *path)
+{
+	if (g_dev.cache_file == NULL || strcmp(path, g_dev.cache_file) != 0) {
+		return NULL;
+	}
+	return fmemopen(g_dev.cache, strlen(g_dev.cache), "r");
+}
+
+static bool
+dev_has(const char *file, const char *fmt, va_list args)
+{
+	char path[256], mine[256];
+
+	vsnprintf(path, sizeof(path), fmt, args);
+	snprintf(mine, sizeof(mine), "%s/%s", g_dev.queue, file);
+	return strcmp(path, mine) == 0;
+}
+
+static int
+dev_sysfs(char **value, const char *fmt, ...)
+{
+	va_list args;
+	bool has;
+
+	va_start(args, fmt);
+	has = dev_has("zoned", fmt, args);
+	va_end(args);
+	if (!has) {
+		return -ENOENT;
+	}
+	*value = strdup(g_dev.zoned);
+	return 0;
+}
+
+static int
+dev_sysfs_uint32(uint32_t *value, const char *fmt, ...)
+{
+	va_list args;
+	bool has;
+
+	va_start(args, fmt);
+	has = dev_has(strstr(fmt, "max_open") != NULL ? "max_open_zones" : "max_active_zones", fmt,
+		      args);
+	va_end(args);
+	*value = 14;
+	return has ? 0 : -ENOENT;
+}
+
+/* ── The tests ─────────────────────────────────────────────────────── */
+
+static struct spdk_bdev *
+create(void)
+{
+	struct bdev_uring_opts opts = { .name = "disk", .filename = "/dev/null" };
+	struct spdk_bdev *bdev;
+
+	g_ut.bdev = NULL;
+	bdev = create_uring_bdev(&opts);
+	CU_ASSERT(bdev == g_ut.bdev);
+	return bdev;
+}
+
+static void
+bench_up(void)
+{
+	memset(&g_ut, 0, sizeof(g_ut));
+	g_ut.size = 1024 * UT_BLOCK;
+	allocate_threads(1);
+	set_thread(0);
+	SPDK_CU_ASSERT_FATAL(bdev_uring_init() == 0);
+}
+
+static void
+bench_down(void)
+{
+	bdev_uring_fini();
+	poll_threads();
+	free_threads();
+}
+
+/* A zoned device is never served as an ordinary one, which takes writes anywhere: without the
+ * memory to know, there is no bdev. */
+static void
+run_create(void)
+{
+	bool zoned = strcmp(g_dev.zoned, "none") != 0;
+	struct spdk_bdev *bdev;
+
+	bench_up();
+	ut_faults_on();
+	bdev = create();
+	ut_faults_off();
+	CU_ASSERT(bdev != NULL || ut_fault_fired());
+	if (bdev == NULL) {
+		bdev = create();
+	}
+	SPDK_CU_ASSERT_FATAL(bdev != NULL);
+	CU_ASSERT(bdev->zoned == zoned);
+	CU_ASSERT(bdev->zone_size == (zoned ? 256 : 0));
+	CU_ASSERT(bdev->max_open_zones == (zoned ? 14 : 0));
+	CU_ASSERT(bdev->max_active_zones == (zoned ? 14 : 0));
+	CU_ASSERT(bdev->fn_table->destruct(bdev->ctxt) == 0);
+	bench_down();
+}
+
+static void
+test_create(void)
+{
+	static const struct {
+		const char	*queue;
+		const char	*zoned;
+	} cases[] = {
+		{ DISK, "none" },
+		{ DISK, "host-managed" },
+		{ PARTITION, "none" },
+		{ PARTITION, "host-managed" },
+	};
+	size_t i;
+
+	for (i = 0; i < SPDK_COUNTOF(cases); i++) {
+		g_dev.queue = cases[i].queue;
+		g_dev.zoned = cases[i].zoned;
+		CU_ASSERT(ut_each_fault(run_create) > 0);
+	}
+	memset(&g_dev, 0, sizeof(g_dev));
+}
+
+static char g_json[512];
+
+static int
+json_write(void *ctx, const void *data, size_t size)
+{
+	size_t len = strlen(g_json);
+
+	SPDK_CU_ASSERT_FATAL(len + size < sizeof(g_json));
+	memcpy(g_json + len, data, size);
+	g_json[len + size] = '\0';
+	return 0;
+}
+
+static const char *
+described(struct spdk_bdev *bdev)
+{
+	struct spdk_json_write_ctx *w;
+
+	memset(g_json, 0, sizeof(g_json));
+	w = spdk_json_write_begin(json_write, NULL, 0);
+	spdk_json_write_object_begin(w);
+	CU_ASSERT(bdev->fn_table->dump_info_json(bdev->ctxt, w) == 0);
+	spdk_json_write_object_end(w);
+	spdk_json_write_end(w);
+	return g_json;
+}
+
+/* A cache is announced unless the device says that it has none: what nobody flushes is lost with
+ * the power. */
+static void
+test_write_cache(void)
+{
+	static const struct {
+		const char	*queue;
+		const char	*file;
+		char		*cache;
+		int		announced;
+	} cases[] = {
+		{ DISK, DISK_CACHE, "write through\n", 0 },
+		{ DISK, DISK_CACHE, "write back\n", 1 },
+		{ PARTITION, PARTITION_CACHE, "write through\n", 0 },
+		{ PARTITION, PARTITION_CACHE, "write back\n", 1 },
+		/* it does not say */
+		{ DISK, NULL, NULL, 1 },
+		/* a file */
+		{ NULL, DISK_CACHE, "write through\n", 1 },
+	};
+	struct spdk_bdev *bdev;
+	size_t i;
+
+	for (i = 0; i < SPDK_COUNTOF(cases); i++) {
+		g_dev.queue = cases[i].queue;
+		g_dev.zoned = "none";
+		g_dev.cache_file = cases[i].file;
+		g_dev.cache = cases[i].cache;
+		bench_up();
+		bdev = create();
+		SPDK_CU_ASSERT_FATAL(bdev != NULL);
+		CU_ASSERT(bdev->write_cache == cases[i].announced);
+		CU_ASSERT(strstr(described(bdev), cases[i].announced ?
+				 "\"volatile_write_cache\":true" :
+				 "\"volatile_write_cache\":false") != NULL);
+		CU_ASSERT(bdev->fn_table->destruct(bdev->ctxt) == 0);
+		bench_down();
+	}
+	memset(&g_dev, 0, sizeof(g_dev));
+}
+
+/* A flush is an fdatasync of the file, and ends with it. */
+static void
+test_flush(void)
+{
+	static const struct {
+		enum spdk_bdev_io_type	type;
+		bool			supported;
+	} types[] = {
+		{ SPDK_BDEV_IO_TYPE_READ, true },
+		{ SPDK_BDEV_IO_TYPE_WRITE, true },
+		{ SPDK_BDEV_IO_TYPE_FLUSH, true },
+		{ SPDK_BDEV_IO_TYPE_UNMAP, false },
+		{ SPDK_BDEV_IO_TYPE_WRITE_ZEROES, false },
+	};
+	const struct io_uring_sqe *sqe;
+	struct ut_io *io;
+	size_t i;
+
+	ut_start();
+	for (i = 0; i < SPDK_COUNTOF(types); i++) {
+		CU_ASSERT(g_ut.bdev->fn_table->io_type_supported(g_ut.bdev->ctxt, types[i].type) ==
+			  types[i].supported);
+	}
+
+	io = ut_submit(SPDK_BDEV_IO_TYPE_FLUSH, 0, NULL);
+	sqe = &g_ut.own.sqes[0];
+	CU_ASSERT(sqe->opcode == IORING_OP_FSYNC && sqe->fsync_flags == IORING_FSYNC_DATASYNC);
+	CU_ASSERT(sqe->fd == uring_from_bdev(g_ut.bdev)->fd);
+	poll_threads();
+	CU_ASSERT(io->completions == 0);
+	ut_own_done(io, 0);
+	ut_check(io, SPDK_BDEV_IO_STATUS_SUCCESS);
+
+	io = ut_submit(SPDK_BDEV_IO_TYPE_FLUSH, 0, NULL);
+	ut_own_done(io, -EIO);
+	ut_check(io, SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(strstr(described(g_ut.bdev), "\"flushes\":2}") != NULL);
+
+	/* The ring is full: the bdev layer tries again. */
+	while (io_uring_get_sqe(g_ut.own.r) != NULL) {}
+	io = ut_submit(SPDK_BDEV_IO_TYPE_FLUSH, 0, NULL);
+	ut_check(io, SPDK_BDEV_IO_STATUS_NOMEM);
+	CU_ASSERT(strstr(described(g_ut.bdev), "\"flushes\":2}") != NULL);
+	ut_stop();
+}
+
+/* The domain of ublk's requests is declared when there is one. An I/O on it that is tried again
+ * starts from nothing, not from what its first try moved. */
+static void
+test_ublk_domain(void)
+{
+	struct spdk_memory_domain *domain, *domains[2] = {};
+	enum spdk_dma_device_type types[2] = {};
+	const struct spdk_bdev_fn_table *fn;
+	struct ut_io *io;
+
+	ut_start();
+	fn = g_ut.bdev->fn_table;
+	CU_ASSERT(fn->get_memory_domains(g_ut.bdev->ctxt, domains, 2) == 0);
+	CU_ASSERT(fn->get_memory_domain_types(g_ut.bdev->ctxt, types, 2) == 0);
+	SPDK_CU_ASSERT_FATAL(spdk_memory_domain_create(&domain, SPDK_UBLK_ZC_DMA_DEVICE_TYPE, NULL,
+			     SPDK_UBLK_ZC_DMA_DEVICE_ID) == 0);
+	/* asked how many first */
+	CU_ASSERT(fn->get_memory_domains(g_ut.bdev->ctxt, NULL, 0) == 1);
+	CU_ASSERT(fn->get_memory_domains(g_ut.bdev->ctxt, domains, 2) == 1);
+	CU_ASSERT(domains[0] == domain && domains[1] == NULL);
+	CU_ASSERT(fn->get_memory_domain_types(g_ut.bdev->ctxt, NULL, 0) == 1);
+	CU_ASSERT(fn->get_memory_domain_types(g_ut.bdev->ctxt, types, 2) == 1);
+	CU_ASSERT(types[0] == SPDK_UBLK_ZC_DMA_DEVICE_TYPE);
+
+	io = ut_submit(SPDK_BDEV_IO_TYPE_WRITE, 2, domain);
+	ut_ublk_done(UT_BLOCK);
+	ut_ublk_done(-EAGAIN);
+	CU_ASSERT(io->completions == 1 && io->status == SPDK_BDEV_IO_STATUS_NOMEM);
+	io->completions = 0;
+	fn->submit_request(g_ut.ch, &io->bdev_io);
+	ut_ublk_done(UT_BLOCK);
+	ut_ublk_done(UT_BLOCK);
+	ut_check(io, SPDK_BDEV_IO_STATUS_SUCCESS);
+
+	spdk_memory_domain_destroy(domain);
+	ut_stop();
+}
+
+static void
+test_no_site_missed(void)
+{
+	CU_ASSERT(ut_faults_missed(NULL) == 0);
+}
+
+int
+main(int argc, char **argv)
+{
+	CU_pSuite suite = NULL;
+	unsigned int failures;
+
+	g_ut_faults.files = g_fails;
+	ut_faults_fork_only();
+
+	CU_initialize_registry();
+	suite = CU_add_suite("uring_faults", NULL, NULL);
+	CU_ADD_TEST(suite, test_create);
+	CU_ADD_TEST(suite, test_write_cache);
+	CU_ADD_TEST(suite, test_flush);
+	CU_ADD_TEST(suite, test_ublk_domain);
+	CU_ADD_TEST(suite, test_no_site_missed);
+
+	failures = spdk_ut_run_tests(argc, argv, NULL);
+	CU_cleanup_registry();
+	return failures;
+}

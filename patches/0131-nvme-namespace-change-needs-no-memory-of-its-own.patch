@@ -1,0 +1,168 @@
+diff --git a/lib/nvme/nvme_ctrlr.c b/lib/nvme/nvme_ctrlr.c
+index d4b9902..197df0d 100644
+--- a/lib/nvme/nvme_ctrlr.c
++++ b/lib/nvme/nvme_ctrlr.c
+@@ -3704,31 +3704,22 @@ nvme_ctrlr_aer_get_changed_ns_log(struct spdk_nvme_ctrlr *ctrlr,
+ 	/* Submitted: the completion goes on with the event (0072). */
+ }
+ 
+-struct nvme_ctrlr_aer_identify_ctx {
+-	struct spdk_nvme_ctrlr *ctrlr;
+-	struct spdk_nvme_ctrlr_aer_completion *async_event;
+-	/* With the changed-namespace log: the index of its next entry, then their count. Without
+-	 * it: the last namespace id taken, the next one pending identify being above it. */
+-	uint32_t next;
+-	bool from_log;
+-};
+-
+ static struct spdk_nvme_ns *
+-nvme_ctrlr_aer_identify_next_ns(struct nvme_ctrlr_aer_identify_ctx *ctx)
++nvme_ctrlr_aer_identify_next_ns(struct spdk_nvme_ctrlr_aer_completion *async_event)
+ {
+-	struct spdk_nvme_ctrlr *ctrlr = ctx->ctrlr;
++	struct spdk_nvme_ctrlr *ctrlr = async_event->ctrlr;
+ 	struct spdk_nvme_ns tmp = {.id = 0};
+ 	struct spdk_nvme_ns *ns;
+ 	uint32_t nsid;
+ 
+-	if (ctx->from_log) {
+-		while (ctx->next < SPDK_NVME_MAX_CHANGED_NAMESPACES) {
+-			nsid = ctx->async_event->log_page.changed_ns_list[ctx->next];
++	if (async_event->identify_from_log) {
++		while (async_event->identify_next < SPDK_NVME_MAX_CHANGED_NAMESPACES) {
++			nsid = async_event->log_page.changed_ns_list[async_event->identify_next];
+ 			if (nsid == 0) {
+ 				return NULL;
+ 			}
+ 
+-			ctx->next++;
++			async_event->identify_next++;
+ 			ns = spdk_nvme_ctrlr_get_ns(ctrlr, nsid);
+ 			if (!ns) {
+ 				assert(false);
+@@ -3744,24 +3735,24 @@ nvme_ctrlr_aer_identify_next_ns(struct nvme_ctrlr_aer_identify_ctx *ctx)
+ 	}
+ 
+ 	/* Found again by id at each step: a namespace object may go between two completions. */
+-	if (ctx->next == UINT32_MAX) {
++	if (async_event->identify_next == UINT32_MAX) {
+ 		return NULL;
+ 	}
+ 
+-	tmp.id = ctx->next + 1;
++	tmp.id = async_event->identify_next + 1;
+ 	ns = RB_NFIND(nvme_ns_tree, &ctrlr->ns, &tmp);
+ 	while (ns != NULL && !ns->identify_pending) {
+ 		ns = RB_NEXT(nvme_ns_tree, &ctrlr->ns, ns);
+ 	}
+ 
+ 	if (ns != NULL) {
+-		ctx->next = ns->id;
++		async_event->identify_next = ns->id;
+ 	}
+ 
+ 	return ns;
+ }
+ 
+-static void nvme_ctrlr_aer_identify_next(struct nvme_ctrlr_aer_identify_ctx *ctx);
++static void nvme_ctrlr_aer_identify_next(struct spdk_nvme_ctrlr_aer_completion *async_event);
+ 
+ static void
+ nvme_ctrlr_aer_identify_ns_done(uint32_t nsid, void *arg, int rc)
+@@ -3771,58 +3762,41 @@ nvme_ctrlr_aer_identify_ns_done(uint32_t nsid, void *arg, int rc)
+ }
+ 
+ static void
+-nvme_ctrlr_aer_identify_next(struct nvme_ctrlr_aer_identify_ctx *ctx)
++nvme_ctrlr_aer_identify_next(struct spdk_nvme_ctrlr_aer_completion *async_event)
+ {
+-	struct spdk_nvme_ctrlr *ctrlr = ctx->ctrlr;
+-	struct spdk_nvme_ctrlr_aer_completion *async_event = ctx->async_event;
++	struct spdk_nvme_ctrlr *ctrlr = async_event->ctrlr;
+ 	struct spdk_nvme_ns *ns;
++	int rc;
+ 
+ 	if (nvme_ctrlr_aer_lost(ctrlr, NULL)) {
+-		free(ctx);
+ 		nvme_ctrlr_free_async_event(async_event);
+ 		return;
+ 	}
+ 
+-	while ((ns = nvme_ctrlr_aer_identify_next_ns(ctx)) != NULL) {
+-		if (nvme_ns_identify_async(ns, nvme_ctrlr_aer_identify_ns_done, ctx) == 0) {
++	while ((ns = nvme_ctrlr_aer_identify_next_ns(async_event)) != NULL) {
++		rc = nvme_ns_identify_async(ns, nvme_ctrlr_aer_identify_ns_done, async_event);
++		if (rc == 0) {
+ 			return;
+ 		}
+ 		/* Not submitted: on to the next, as upstream went on past a failed identify. */
++		NVME_CTRLR_ERRLOG(ctrlr, "Failed to identify the changed namespace %u: %s\n", ns->id,
++				  spdk_strerror(-rc));
+ 	}
+ 
+-	if (ctx->from_log) {
+-		async_event->changed_ns_count = ctx->next;
++	if (async_event->identify_from_log) {
++		async_event->changed_ns_count = async_event->identify_next;
+ 	}
+ 
+-	free(ctx);
+ 	nvme_io_msg_ctrlr_update(ctrlr);
+ 	nvme_ctrlr_process_async_event_finish(async_event, true);
+ }
+ 
+-static void
+-nvme_ctrlr_aer_identify_start(struct spdk_nvme_ctrlr *ctrlr,
+-			      struct spdk_nvme_ctrlr_aer_completion *async_event, bool from_log)
+-{
+-	struct nvme_ctrlr_aer_identify_ctx *ctx;
+-
+-	ctx = calloc(1, sizeof(*ctx));
+-	if (!ctx) {
+-		NVME_CTRLR_ERRLOG(ctrlr, "Failed to allocate the namespace change's identify ctx\n");
+-		nvme_ctrlr_free_async_event(async_event);
+-		return;
+-	}
+-
+-	ctx->ctrlr = ctrlr;
+-	ctx->async_event = async_event;
+-	ctx->from_log = from_log;
+-	nvme_ctrlr_aer_identify_next(ctx);
+-}
+-
+ static void
+ nvme_ctrlr_aer_identify_changed_ns(struct spdk_nvme_ctrlr *ctrlr,
+ 				   struct spdk_nvme_ctrlr_aer_completion *async_event)
+ {
+-	nvme_ctrlr_aer_identify_start(ctrlr, async_event, true);
++	async_event->identify_from_log = true;
++	nvme_ctrlr_aer_identify_next(async_event);
+ }
+ 
+ static void
+@@ -3835,7 +3809,7 @@ nvme_ctrlr_aer_identify_active_ns_done(struct spdk_nvme_ctrlr *ctrlr, void *cb_a
+ 		return;
+ 	}
+ 
+-	nvme_ctrlr_aer_identify_start(ctrlr, async_event, false);
++	nvme_ctrlr_aer_identify_next(async_event);
+ }
+ 
+ static void
+diff --git a/lib/nvme/nvme_internal.h b/lib/nvme/nvme_internal.h
+index 54af550..fa2d9ab 100644
+--- a/lib/nvme/nvme_internal.h
++++ b/lib/nvme/nvme_internal.h
+@@ -1051,6 +1051,12 @@ struct spdk_nvme_ctrlr_aer_completion {
+ 
+ 	uint32_t changed_ns_count;
+ 
++	/* Evariops 0072: how far the identify of the changed namespaces is. With the
++	 * changed-namespace log: the index of its next entry, then their count. Without it: the
++	 * last namespace id taken, the next one pending identify being above it. */
++	uint32_t identify_next;
++	bool identify_from_log;
++
+ 	struct nvme_completion_poll_status	*poll_status;
+ 
+ 	STAILQ_ENTRY(spdk_nvme_ctrlr_aer_completion) link;

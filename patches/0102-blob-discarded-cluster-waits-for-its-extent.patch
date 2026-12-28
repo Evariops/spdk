@@ -1,0 +1,622 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index eebf456..b79ff64 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -167,6 +167,185 @@ bs_release_cluster(struct spdk_blob_store *bs, uint32_t cluster_num)
+ 	bs->num_free_clusters++;
+ }
+ 
++/*
++ * Evariops 0102: a cluster a discard gave up. The extent that no longer points at it may still be
++ * in the device's volatile cache: handed out now, the cluster is another blob's when a power cut
++ * brings the older extent back, and replay does not detect two owners. It returns to the pool after
++ * a flush that followed the extent. A trim gives up thousands of clusters in a row: one flush serves
++ * all those of a period.
++ */
++#define BS_FREED_CLUSTERS_FLUSH_PERIOD_US	(100 * 1000)
++
++struct bs_freed_cluster {
++	uint32_t			cluster;
++	TAILQ_ENTRY(bs_freed_cluster)	link;
++};
++
++/* Whoever needs the clusters given up: told, on its thread, once a flush has returned some. */
++struct bs_freed_waiter {
++	struct spdk_blob_store		*bs;
++	struct spdk_thread		*thread;
++	spdk_msg_fn			fn;
++	void				*arg;
++	TAILQ_ENTRY(bs_freed_waiter)	link;
++};
++
++static void
++bs_freed_clusters_flushed(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_blob_store *bs = cb_arg;
++	struct bs_freed_cluster *freed;
++	struct bs_freed_waiter *waiter;
++
++	if (bserrno != 0) {
++		SPDK_ERRLOG("The clusters discarded last are out of use until the next load: the flush after "
++			    "their extents failed (%s)\n", spdk_strerror(-bserrno));
++		bs->replay_at_load = true;
++	}
++
++	spdk_spin_lock(&bs->used_lock);
++	while ((freed = TAILQ_FIRST(&bs->flushing_clusters)) != NULL) {
++		TAILQ_REMOVE(&bs->flushing_clusters, freed, link);
++		bs->num_freed_clusters--;
++		if (bserrno == 0) {
++			bs_release_cluster(bs, freed->cluster);
++		}
++		free(freed);
++	}
++	spdk_spin_unlock(&bs->used_lock);
++
++	if (TAILQ_EMPTY(&bs->freed_clusters)) {
++		spdk_poller_unregister(&bs->freed_poller);
++	}
++	/* Before the waiters: one of them may be the unload, which ends with this channel. */
++	bs_sequence_finish(seq, bserrno);
++
++	while ((waiter = TAILQ_FIRST(&bs->freed_waiters)) != NULL) {
++		TAILQ_REMOVE(&bs->freed_waiters, waiter, link);
++		spdk_thread_send_msg(waiter->thread, waiter->fn, waiter->arg);
++		free(waiter);
++	}
++}
++
++static void
++bs_freed_clusters_flush(struct spdk_blob_store *bs)
++{
++	struct spdk_bs_cpl cpl = { .type = SPDK_BS_CPL_TYPE_NONE };
++	spdk_bs_sequence_t *seq;
++	spdk_bs_batch_t *batch;
++
++	if (!TAILQ_EMPTY(&bs->flushing_clusters) || TAILQ_EMPTY(&bs->freed_clusters)) {
++		return;
++	}
++	seq = bs_sequence_start_bs(bs->md_channel, &cpl);
++	if (seq == NULL) {
++		/* The poller comes back. */
++		return;
++	}
++	TAILQ_SWAP(&bs->freed_clusters, &bs->flushing_clusters, bs_freed_cluster, link);
++	batch = bs_sequence_to_batch(seq, bs_freed_clusters_flushed, bs);
++	bs_batch_flush_dev(batch);
++	bs_batch_close(batch);
++}
++
++static int
++bs_freed_clusters_poll(void *arg)
++{
++	bs_freed_clusters_flush(arg);
++	return SPDK_POLLER_BUSY;
++}
++
++/* On the metadata thread, once the extent is written. */
++static void
++bs_release_freed_cluster(struct spdk_blob_store *bs, struct bs_freed_cluster *freed)
++{
++	if (bs->dev->flush == NULL) {
++		spdk_spin_lock(&bs->used_lock);
++		bs_release_cluster(bs, freed->cluster);
++		spdk_spin_unlock(&bs->used_lock);
++		free(freed);
++		return;
++	}
++
++	spdk_spin_lock(&bs->used_lock);
++	bs->num_freed_clusters++;
++	spdk_spin_unlock(&bs->used_lock);
++	TAILQ_INSERT_TAIL(&bs->freed_clusters, freed, link);
++	if (bs->freed_poller == NULL) {
++		bs->freed_poller = SPDK_POLLER_REGISTER(bs_freed_clusters_poll, bs,
++							BS_FREED_CLUSTERS_FLUSH_PERIOD_US);
++	}
++}
++
++static void
++bs_wait_freed_clusters_msg(void *arg)
++{
++	struct bs_freed_waiter *waiter = arg;
++	struct spdk_blob_store *bs = waiter->bs;
++
++	if (bs->num_freed_clusters == 0) {
++		spdk_thread_send_msg(waiter->thread, waiter->fn, waiter->arg);
++		free(waiter);
++		return;
++	}
++	TAILQ_INSERT_TAIL(&bs->freed_waiters, waiter, link);
++	bs_freed_clusters_flush(bs);
++}
++
++/* Calls fn on this thread once the clusters given up have been returned, some or all. */
++static int
++bs_wait_freed_clusters(struct spdk_blob_store *bs, spdk_msg_fn fn, void *arg)
++{
++	struct bs_freed_waiter *waiter = calloc(1, sizeof(*waiter));
++
++	if (waiter == NULL) {
++		return -ENOMEM;
++	}
++	waiter->bs = bs;
++	waiter->thread = spdk_get_thread();
++	waiter->fn = fn;
++	waiter->arg = arg;
++	spdk_thread_send_msg(bs->md_thread, bs_wait_freed_clusters_msg, waiter);
++	return 0;
++}
++
++/* An unload, or a destroy, that waits for the clusters given up: their flush is on its channel. */
++struct bs_close_ctx {
++	struct spdk_blob_store	*bs;
++	void			(*close)(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn, void *cb_arg);
++	spdk_bs_op_complete	cb_fn;
++	void			*cb_arg;
++};
++
++static void
++bs_close_again(void *arg)
++{
++	struct bs_close_ctx ctx = *(struct bs_close_ctx *)arg;
++
++	free(arg);
++	ctx.close(ctx.bs, ctx.cb_fn, ctx.cb_arg);
++}
++
++static void
++bs_close_after_freed_clusters(struct spdk_blob_store *bs,
++			      void (*close)(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn, void *cb_arg),
++			      spdk_bs_op_complete cb_fn, void *cb_arg)
++{
++	struct bs_close_ctx *ctx = calloc(1, sizeof(*ctx));
++
++	if (ctx != NULL) {
++		ctx->bs = bs;
++		ctx->close = close;
++		ctx->cb_fn = cb_fn;
++		ctx->cb_arg = cb_arg;
++		if (bs_wait_freed_clusters(bs, bs_close_again, ctx) == 0) {
++			return;
++		}
++		free(ctx);
++	}
++	cb_fn(cb_arg, -ENOMEM);
++}
++
+ static int
+ blob_insert_cluster(struct spdk_blob *blob, uint32_t cluster_num, uint64_t cluster)
+ {
+@@ -3345,6 +3524,12 @@ blob_op_covers_cluster(struct spdk_blob *blob, spdk_bs_user_op_t *op, uint64_t c
+ 	       args->offset + args->length >= cluster_start_io_unit + bs_io_units_per_cluster(blob);
+ }
+ 
++static void
++bs_user_op_again(void *arg)
++{
++	bs_user_op_execute(arg);
++}
++
+ static void
+ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 			     struct spdk_io_channel *_ch,
+@@ -3358,6 +3543,7 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 	bool is_zeroes;
+ 	bool can_copy;
+ 	bool is_valid_range;
++	bool given_up;
+ 	uint64_t copy_src_lba;
+ 	int rc;
+ 
+@@ -3418,11 +3604,17 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 	spdk_spin_lock(&blob->bs->used_lock);
+ 	rc = bs_allocate_cluster(blob, cluster_number, &ctx->new_cluster, &ctx->new_extent_page,
+ 				 false);
++	given_up = blob->bs->num_freed_clusters != 0;
+ 	spdk_spin_unlock(&blob->bs->used_lock);
+ 	if (rc != 0) {
+ 		spdk_free(ctx->buf);
+ 		free(ctx);
+-		bs_user_op_abort(op, rc);
++		/* Evariops 0102: the store is full but for what discards gave up. They were answered:
++		 * the write waits for the flush that returns their clusters. */
++		if (rc != -ENOSPC || !given_up ||
++		    bs_wait_freed_clusters(blob->bs, bs_user_op_again, op) != 0) {
++			bs_user_op_abort(op, rc);
++		}
+ 		return;
+ 	}
+ 
+@@ -4558,6 +4750,9 @@ bs_alloc(struct spdk_bs_dev *dev, struct spdk_bs_opts *opts, struct spdk_blob_st
+ 
+ 	RB_INIT(&bs->open_blobs);
+ 	TAILQ_INIT(&bs->snapshots);
++	TAILQ_INIT(&bs->freed_clusters);
++	TAILQ_INIT(&bs->flushing_clusters);
++	TAILQ_INIT(&bs->freed_waiters);
+ 	bs->dev = dev;
+ 	bs->md_page_size = md_page_size;
+ 	bs->md_thread = spdk_get_thread();
+@@ -6474,6 +6669,10 @@ spdk_bs_destroy(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn,
+ 		cb_fn(cb_arg, -EBUSY);
+ 		return;
+ 	}
++	if (bs->num_freed_clusters != 0) {
++		bs_close_after_freed_clusters(bs, spdk_bs_destroy, cb_fn, cb_arg);
++		return;
++	}
+ 
+ 	cpl.type = SPDK_BS_CPL_TYPE_BS_BASIC;
+ 	cpl.u.bs_basic.cb_fn = cb_fn;
+@@ -6669,6 +6868,11 @@ spdk_bs_unload(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn, void *cb_a
+ 		return;
+ 	}
+ 
++	if (bs->num_freed_clusters != 0) {
++		bs_close_after_freed_clusters(bs, spdk_bs_unload, cb_fn, cb_arg);
++		return;
++	}
++
+ 	ctx = calloc(1, sizeof(*ctx));
+ 	if (!ctx) {
+ 		cb_fn(cb_arg, -ENOMEM);
+@@ -6858,7 +7062,8 @@ spdk_bs_get_io_unit_size(struct spdk_blob_store *bs)
+ uint64_t
+ spdk_bs_free_cluster_count(struct spdk_blob_store *bs)
+ {
+-	return bs->num_free_clusters;
++	/* Evariops 0102: with those that discards gave up, a flush away. */
++	return bs->num_free_clusters + bs->num_freed_clusters;
+ }
+ 
+ uint64_t
+@@ -9581,6 +9786,7 @@ struct spdk_blob_cluster_op_ctx {
+ 	uint32_t		cluster;	/* cluster on disk */
+ 	uint32_t		extent_page;	/* extent page on disk */
+ 	struct spdk_blob_md_page *page; /* preallocated extent page */
++	struct bs_freed_cluster	*freed;		/* Evariops 0102: a release, while it is this ctx's */
+ 	int			rc;
+ 	spdk_blob_op_complete	cb_fn;
+ 	void			*cb_arg;
+@@ -9596,6 +9802,7 @@ blob_op_cluster_msg_cpl(void *arg)
+ 	struct spdk_blob_cluster_op_ctx *ctx = arg;
+ 
+ 	ctx->cb_fn(ctx->cb_arg, ctx->rc);
++	free(ctx->freed);
+ 	free(ctx);
+ }
+ 
+@@ -9708,9 +9915,18 @@ blob_free_cluster_msg_cb(void *arg, int bserrno)
+ {
+ 	struct spdk_blob_cluster_op_ctx *ctx = arg;
+ 
+-	spdk_spin_lock(&ctx->blob->bs->used_lock);
+-	bs_release_cluster(ctx->blob->bs, ctx->cluster);
+-	spdk_spin_unlock(&ctx->blob->bs->used_lock);
++	if (bserrno == 0) {
++		ctx->freed->cluster = ctx->cluster;
++		bs_release_freed_cluster(ctx->blob->bs, ctx->freed);
++		ctx->freed = NULL;
++	} else {
++		/* Evariops 0102: the extent on the device may still point at the cluster, or not: the
++		 * blob goes on without it, and nobody else gets it before a load reads the extents. */
++		SPDK_ERRLOG("Blob 0x%" PRIx64 ": discard of cluster %" PRIu32 " not recorded (%s), its "
++			    "device cluster %" PRIu32 " is out of use until the next load\n", ctx->blob->id,
++			    ctx->cluster_num, spdk_strerror(-bserrno), ctx->cluster);
++		ctx->blob->bs->replay_at_load = true;
++	}
+ 
+ 	if (ctx->blob->use_extent_table) {
+ 		blob_op_cluster_rm_and_trigger(ctx);
+@@ -10562,11 +10778,8 @@ blob_free_cluster_msg(void *arg)
+ 
+ 	if (ctx->blob->use_extent_table == false) {
+ 		/* Extent table is not used, proceed with sync of md that will only use extents_rle. */
+-		spdk_spin_lock(&ctx->blob->bs->used_lock);
+-		bs_release_cluster(ctx->blob->bs, ctx->cluster);
+-		spdk_spin_unlock(&ctx->blob->bs->used_lock);
+ 		ctx->blob->state = SPDK_BLOB_STATE_DIRTY;
+-		blob_sync_md(ctx->blob, blob_op_cluster_msg_cb, ctx);
++		blob_sync_md(ctx->blob, blob_free_cluster_msg_cb, ctx);
+ 		return;
+ 	}
+ 
+@@ -10591,6 +10804,12 @@ blob_free_cluster_on_md_thread(struct spdk_blob *blob, uint32_t cluster_num, uin
+ 		cb_fn(cb_arg, -ENOMEM);
+ 		return;
+ 	}
++	ctx->freed = calloc(1, sizeof(*ctx->freed));
++	if (ctx->freed == NULL) {
++		free(ctx);
++		cb_fn(cb_arg, -ENOMEM);
++		return;
++	}
+ 
+ 	ctx->thread = spdk_get_thread();
+ 	ctx->blob = blob;
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index eb9f6db..c2b6385 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -222,6 +222,13 @@ struct spdk_blob_store {
+ 	/* Evariops 0092: only the extents on the device tell which clusters are in use. */
+ 	bool				replay_at_load;
+ 
++	/* Evariops 0102: clusters that discards gave up, in use until a flush makes that durable. */
++	TAILQ_HEAD(, bs_freed_cluster)	freed_clusters;
++	TAILQ_HEAD(, bs_freed_cluster)	flushing_clusters;	/* those the flush in flight serves */
++	TAILQ_HEAD(, bs_freed_waiter)	freed_waiters;
++	uint64_t			num_freed_clusters;	/* of both lists; protected by used_lock */
++	struct spdk_poller		*freed_poller;
++
+ 	spdk_bs_esnap_dev_create	esnap_bs_dev_create;
+ 	void				*esnap_ctx;
+ 
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 1c606ef..84ce970 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -6421,6 +6421,252 @@ blob_failed_cow_costs_no_cluster(void)
+ 	CU_ASSERT(g_bserrno == 0);
+ }
+ 
++/*
++ * Evariops 0102: power is cut after a discard, and after another blob wrote right behind it. The
++ * device kept that write, and of what came before only what was flushed: the discarding blob is
++ * back on its extent, and must not find the other's data there. One flush serves several discards.
++ */
++static void
++blob_discarded_cluster_is_reused_once_its_extent_is_durable(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob *blob, *other;
++	struct spdk_blob_opts opts;
++	struct spdk_power_failure_thresholds thresholds = {};
++	struct spdk_io_channel *channel;
++	uint64_t cluster_bytes = bs->cluster_sz, cluster_lbas = bs_cluster_to_lba(bs, 1);
++	uint64_t given_up[3], written, free_clusters, flushes, i;
++	spdk_blob_id blobid;
++	uint8_t *payload, *foreign;
++
++	g_ut_durable = calloc(1, DEV_BUFFER_SIZE);
++	payload = malloc(cluster_bytes);
++	foreign = malloc(cluster_bytes);
++	SPDK_CU_ASSERT_FATAL(g_ut_durable != NULL && payload != NULL && foreign != NULL);
++	memset(payload, 'A', cluster_bytes);
++	memset(foreign, 'X', cluster_bytes);
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.thin_provision = true;
++	opts.num_clusters = 4;
++	blob = ut_blob_create_and_open(bs, &opts);
++	blobid = spdk_blob_get_id(blob);
++	other = ut_blob_create_and_open(bs, &opts);
++	channel = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(channel != NULL);
++	bs->dev->flush = ut_dev_flush_durable;
++	free_clusters = spdk_bs_free_cluster_count(bs);
++
++	for (i = 0; i < 4; i++) {
++		spdk_blob_io_write(blob, channel, payload, i * cluster_lbas, cluster_lbas, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++	}
++	/* Its extent page exists: from here on it writes data alone. */
++	spdk_blob_io_write(other, channel, foreign, 0, 1, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_blob_io_flush(blob, channel, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 5);
++
++	/* What the test counts from here: a threshold far away fails nothing. */
++	thresholds.flush_threshold = 1000;
++	dev_set_power_failure_thresholds(thresholds);
++	for (i = 0; i < 3; i++) {
++		given_up[i] = spdk_blob_get_cluster_lba(blob, i);
++		spdk_blob_io_unmap(blob, channel, i * cluster_lbas, cluster_lbas, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++	}
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 2);
++
++	spdk_blob_io_write(other, channel, foreign, cluster_lbas, cluster_lbas, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	written = spdk_blob_get_cluster_lba(other, 1);
++	for (i = 0; i < 3; i++) {
++		CU_ASSERT(written != given_up[i]);
++	}
++
++	/* One flush, beside those of the persists of a blob without extent pages, and they are anybody's. */
++	flushes = g_power_failure_counters.flush_counter;
++	CU_ASSERT(!g_use_extent_table || flushes == 0);
++	spdk_delay_us(100000);
++	poll_threads();
++	CU_ASSERT(g_power_failure_counters.flush_counter == flushes + 1);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 3);
++	spdk_blob_io_write(other, channel, foreign, 2 * cluster_lbas, cluster_lbas, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(spdk_blob_get_cluster_lba(other, 2) == given_up[0]);
++	/* An idle store flushes no more. */
++	flushes = g_power_failure_counters.flush_counter;
++	spdk_delay_us(10 * 100000);
++	poll_threads();
++	CU_ASSERT(g_power_failure_counters.flush_counter == flushes);
++	dev_reset_power_failure_event();
++
++	/* The power cut. */
++	memcpy(g_dev_buffer, g_ut_durable, DEV_BUFFER_SIZE);
++	memcpy(&g_dev_buffer[written * DEV_BUFFER_BLOCKLEN], foreign, cluster_bytes);
++	memcpy(&g_dev_buffer[given_up[0] * DEV_BUFFER_BLOCKLEN], foreign, cluster_bytes);
++	spdk_bs_free_io_channel(channel);
++	poll_threads();
++	ut_bs_dirty_load(&bs, NULL);
++
++	spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
++	blob = g_blob;
++	channel = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(channel != NULL);
++	for (i = 0; i < 4; i++) {
++		spdk_blob_io_read(blob, channel, payload, i * cluster_lbas, cluster_lbas, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		CU_ASSERT(memcmp(payload, foreign, cluster_bytes) != 0);
++	}
++
++	spdk_bs_free_io_channel(channel);
++	poll_threads();
++	ut_blob_close_and_delete(bs, blob);
++	g_blob = NULL;
++	free(payload);
++	free(foreign);
++	free(g_ut_durable);
++	g_ut_durable = NULL;
++}
++
++/*
++ * Evariops 0102: a discard whose extent could not be written fails, and its cluster is nobody's
++ * until the next load: the extent on the device still points at it. The load counts it again.
++ */
++static void
++blob_unrecorded_discard_keeps_its_cluster(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob *blob;
++	struct spdk_blob_opts opts;
++	struct spdk_power_failure_thresholds thresholds = {};
++	struct spdk_io_channel *channel;
++	uint64_t cluster_lbas = bs_cluster_to_lba(bs, 1), free_clusters, given_up;
++	spdk_blob_id blobid;
++	uint8_t payload[BLOCKLEN];
++	int use_extent_table;
++
++	for (use_extent_table = 1; use_extent_table >= 0; use_extent_table--) {
++		ut_spdk_blob_opts_init(&opts);
++		opts.thin_provision = true;
++		opts.num_clusters = 2;
++		opts.use_extent_table = use_extent_table;
++		blob = ut_blob_create_and_open(bs, &opts);
++		blobid = spdk_blob_get_id(blob);
++		channel = spdk_bs_alloc_io_channel(bs);
++		SPDK_CU_ASSERT_FATAL(channel != NULL);
++		memset(payload, 'A', sizeof(payload));
++		spdk_blob_io_write(blob, channel, payload, 0, 1, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		given_up = spdk_blob_get_cluster_lba(blob, 0);
++		free_clusters = spdk_bs_free_cluster_count(bs);
++
++		thresholds.write_threshold = 1;
++		dev_set_power_failure_thresholds(thresholds);
++		spdk_blob_io_unmap(blob, channel, 0, cluster_lbas, blob_op_complete, NULL);
++		poll_threads();
++		dev_reset_power_failure_event();
++		CU_ASSERT(g_bserrno == -EIO);
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++
++		/* The next allocation takes the first free cluster: not that one. */
++		spdk_blob_io_write(blob, channel, payload, cluster_lbas, 1, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		CU_ASSERT(spdk_blob_get_cluster_lba(blob, 1) != given_up);
++
++		spdk_bs_free_io_channel(channel);
++		spdk_blob_close(blob, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		ut_bs_reload(&bs, NULL);
++		spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		SPDK_CU_ASSERT_FATAL(g_blob != NULL);
++		ut_blob_close_and_delete(bs, g_blob);
++		g_blob = NULL;
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == spdk_bs_total_data_cluster_count(bs));
++	}
++}
++
++/*
++ * Evariops 0102: a full store, and a discard that was answered. The write that follows takes its
++ * cluster, whether or not its flush has begun; a flush that fails leaves the store full.
++ */
++static void
++blob_write_on_a_full_store_waits_for_what_was_discarded(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob *blob, *other;
++	struct spdk_blob_opts opts;
++	struct spdk_power_failure_thresholds thresholds = {};
++	struct spdk_io_channel *channel;
++	uint64_t cluster_lbas = bs_cluster_to_lba(bs, 1), clusters = spdk_bs_free_cluster_count(bs), i;
++	uint8_t payload[BLOCKLEN];
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.thin_provision = true;
++	opts.num_clusters = clusters;
++	blob = ut_blob_create_and_open(bs, &opts);
++	opts.num_clusters = 2;
++	other = ut_blob_create_and_open(bs, &opts);
++	channel = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(channel != NULL);
++	memset(payload, 'A', sizeof(payload));
++	for (i = 0; i < clusters; i++) {
++		spdk_blob_io_write(blob, channel, payload, i * cluster_lbas, 1, blob_op_complete, NULL);
++		poll_threads();
++		SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
++	}
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == 0);
++	spdk_blob_io_write(other, channel, payload, 0, 1, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -ENOSPC);
++
++	spdk_blob_io_unmap(blob, channel, 0, cluster_lbas, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_blob_io_write(other, channel, payload, 0, 1, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == 0);
++
++	spdk_blob_io_unmap(blob, channel, cluster_lbas, cluster_lbas, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	thresholds.flush_threshold = 1;
++	dev_set_power_failure_thresholds(thresholds);
++	spdk_blob_io_write(other, channel, payload, cluster_lbas, 1, blob_op_complete, NULL);
++	poll_threads();
++	dev_reset_power_failure_event();
++	CU_ASSERT(g_bserrno == -ENOSPC);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == 0);
++
++	/* A store is unloaded, or destroyed, after the flush its last discards wait for. */
++	spdk_blob_io_unmap(blob, channel, 2 * cluster_lbas, cluster_lbas, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_bs_free_io_channel(channel);
++	spdk_blob_close(blob, blob_op_complete, NULL);
++	spdk_blob_close(other, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	ut_bs_reload(&bs, NULL);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == 2);
++}
++
+ /* Evariops 0091: a device that writes one LBA, and reports a failure for it that many times. */
+ static uint32_t g_ut_failing_writes;
+ 
+@@ -12492,6 +12738,9 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_relocate_commit_compares_and_swaps);
+ 		CU_ADD_TEST(suite_bs, blob_relocate_frees_old_cluster_once_extent_is_durable);
+ 		CU_ADD_TEST(suite_bs, blob_failed_cow_costs_no_cluster);
++		CU_ADD_TEST(suite_bs, blob_discarded_cluster_is_reused_once_its_extent_is_durable);
++		CU_ADD_TEST(suite_bs, blob_unrecorded_discard_keeps_its_cluster);
++		CU_ADD_TEST(suite_bs, blob_write_on_a_full_store_waits_for_what_was_discarded);
+ 		CU_ADD_TEST(suite_bs, blob_relocate_commit_failure_restores_the_extent);
+ 		CU_ADD_TEST(suite_bs, blob_delete_is_durable_before_its_clusters_are_reused);
+ 		CU_ADD_TEST(suite_bs, blob_lost_cluster_io);

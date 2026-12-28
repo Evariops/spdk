@@ -1,0 +1,65 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index bb56cef..d98f094 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -4892,6 +4892,7 @@ raid_bdev_process_alloc_request(struct raid_bdev_process *process)
+ {
+ 	struct raid_bdev *raid_bdev = process->raid_bdev;
+ 	struct raid_bdev_process_request *process_req;
++	uint32_t max_part;
+ 
+ 	process_req = calloc(1, sizeof(*process_req));
+ 	if (process_req == NULL) {
+@@ -4899,14 +4900,17 @@ raid_bdev_process_alloc_request(struct raid_bdev_process *process)
+ 	}
+ 
+ 	process_req->process = process;
+-	process_req->iov.iov_len = process->max_window_size * raid_bdev->bdev.blocklen;
++	/* Evariops 0112: a request copies a part of the window, or a strip of one stripe: buffers
++	 * for the window whole were hugepages that nothing used. */
++	max_part = raid_bdev_process_request_max_part(process_req);
++	process_req->iov.iov_len = (size_t)max_part * raid_bdev->bdev.blocklen;
+ 	process_req->iov.iov_base = spdk_dma_malloc(process_req->iov.iov_len, 4096, 0);
+ 	if (process_req->iov.iov_base == NULL) {
+ 		free(process_req);
+ 		return NULL;
+ 	}
+ 	if (spdk_bdev_is_md_separate(&raid_bdev->bdev)) {
+-		process_req->md_buf = spdk_dma_malloc(process->max_window_size * raid_bdev->bdev.md_len, 4096, 0);
++		process_req->md_buf = spdk_dma_malloc((size_t)max_part * raid_bdev->bdev.md_len, 4096, 0);
+ 		if (process_req->md_buf == NULL) {
+ 			raid_bdev_process_request_free(process_req);
+ 			return NULL;
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 6e12b8e..c37b033 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -4770,6 +4770,20 @@ test_raid_verify_ranges_keeps_the_pace_of_its_envelope(void)
+ 	ut_verify_teardown();
+ }
+ 
++/* Evariops 0112: the requests of a rebuild take a window together, and so do their buffers. */
++static void
++ut_process_buffers_hold_a_window(const struct raid_bdev *raid_bdev)
++{
++	struct raid_bdev_process_request *process_req;
++	size_t size = 0;
++
++	SPDK_CU_ASSERT_FATAL(raid_bdev->process != NULL);
++	TAILQ_FOREACH(process_req, &raid_bdev->process->requests, link) {
++		size += process_req->iov.iov_len;
++	}
++	CU_ASSERT(size == raid_bdev->process->max_window_size * raid_bdev->bdev.blocklen);
++}
++
+ /* Evariops 0096: starts the seeded rebuild, with nothing to copy, of a member attached
+  * write-only. Returns the error the RPC answered. */
+ static int
+@@ -4842,6 +4856,7 @@ test_raid_outcome_token_of_an_attempt_under_way_is_refused(void)
+ 	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_RUNNING);
+ 	CU_ASSERT(!outcome->verified);
+ 	poll_app_thread();
++	ut_process_buffers_hold_a_window(raid_bdev);
+ 	ut_run_process(raid_bdev);
+ 	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_SUCCEEDED);
+ 	ut_verify_teardown();

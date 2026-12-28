@@ -1,0 +1,61 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 037dc72..2b16452 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -10307,6 +10307,7 @@ struct blob_relocate_ctx {
+ 	void				*cb_arg;
+ 	bool				restoring;	/* the extent goes back to old_lba */
+ 	bool				held;		/* and may not have: new_lba stays claimed */
++	struct spdk_poller		*again;		/* had no memory for it, tries again */
+ 	int				rc;
+ 
+ 	/* Evariops 0092: a remap, one commit after the other. */
+@@ -10403,22 +10404,45 @@ blob_relocate_extent_durable(void *cb_arg, int bserrno)
+ 	blob_relocate_commit_end(ctx, 0);
+ }
+ 
++#define BLOB_RELOCATE_RESTORE_PERIOD_US	(10 * 1000)
++
++static int
++blob_relocate_restore_again(void *arg)
++{
++	struct blob_relocate_ctx *ctx = arg;
++
++	spdk_poller_unregister(&ctx->again);
++	blob_relocate_write_extent(ctx);
++	return SPDK_POLLER_BUSY;
++}
++
+ /*
+  * Evariops 0091: the claim on new_lba ends here. Released when no extent on the media can point
+  * at it, held otherwise: given back, it could be committed to another blob too, two owners after
+  * a restart, and replay has no double-reference detection. That costs one cluster until the next
+- * load, which goes through the extents, even after a clean unload.
++ * load, which goes through the extents, even after a clean unload. Nor can the blob take a write
++ * in that case: done at old_lba, it would be gone if that load finds the extent at new_lba. After
++ * a remap there is no such write, for nothing answers at old_lba.
+  */
+ static void
+ blob_relocate_extent_restored(void *cb_arg, int bserrno)
+ {
+ 	struct blob_relocate_ctx *ctx = cb_arg;
+ 
++	if (bserrno == -ENOMEM) {
++		ctx->again = SPDK_POLLER_REGISTER(blob_relocate_restore_again, ctx,
++						  BLOB_RELOCATE_RESTORE_PERIOD_US);
++		if (ctx->again != NULL) {
++			return;
++		}
++	}
+ 	if (bserrno != 0) {
+ 		SPDK_ERRLOG("Blob 0x%" PRIx64 " cluster %" PRIu64 ": extent neither moved nor restored "
+-			    "(%s), the cluster at LBA %" PRIu64 " is out of use until the next load\n",
+-			    ctx->blob->id, ctx->cluster_num, spdk_strerror(-bserrno), ctx->new_lba);
++			    "(%s), %sthe cluster at LBA %" PRIu64 " is out of use until the next load\n",
++			    ctx->blob->id, ctx->cluster_num, spdk_strerror(-bserrno),
++			    ctx->moves == NULL ? "the blob is read-only and " : "", ctx->new_lba);
+ 		ctx->held = true;
++		ctx->blob->data_ro |= ctx->moves == NULL;
+ 		ctx->blob->bs->replay_at_load = true;
+ 	} else if (ctx->moves == NULL) {
+ 		spdk_blob_release_cluster_lba(ctx->blob, ctx->new_lba);

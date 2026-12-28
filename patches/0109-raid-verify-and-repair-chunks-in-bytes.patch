@@ -1,0 +1,284 @@
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 24d8382..81d1c25 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -670,6 +670,17 @@ void raid_bdev_internal_write_submit(struct raid_bdev_internal_write *write,
+ void raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_blocks,
+ 			     uint64_t num_blocks);
+ 
++/* Evariops 0109: how much of the raid a verify pass or a repair holds locked at once: the host's
++ * writes there wait for it to be read on every member. In bytes: a number of blocks held eight
++ * times as much on 4 KiB blocks as on 512 bytes. */
++#define RAID_BDEV_LOCKED_CHUNK_SIZE	(1024u * 1024u)
++
++static inline uint64_t
++raid_bdev_locked_chunk_blocks(const struct raid_bdev *raid_bdev)
++{
++	return spdk_max(1, RAID_BDEV_LOCKED_CHUNK_SIZE / raid_bdev->bdev.blocklen);
++}
++
+ static inline void
+ raid_bdev_io_set_default_status(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status status)
+ {
+diff --git a/module/bdev/raid/bdev_raid_repair.c b/module/bdev/raid/bdev_raid_repair.c
+index 096ee6b..06405a3 100644
+--- a/module/bdev/raid/bdev_raid_repair.c
++++ b/module/bdev/raid/bdev_raid_repair.c
+@@ -30,9 +30,6 @@
+ #include "spdk/env.h"
+ 
+ #define RAID_REPAIR_MAX_RANGES 4096u
+-/* Chunk for non-parity raids (raid1, strip_size == 0): 2048 blocks
+- * (1 MiB @ 512B). Parity raids always use the full stripe. */
+-#define RAID_REPAIR_NOSTRIPE_CHUNK_BLOCKS 2048u
+ 
+ struct raid_repair_range {
+ 	uint64_t start_lba;
+@@ -55,7 +52,8 @@ struct raid_repair_ctx {
+ 	uint64_t			cur_off;	/* blocks completed within the current range */
+ 	uint64_t			io_blocks;	/* size of the in-flight I/O */
+ 	uint64_t			io_lba;		/* start of the in-flight (locked) chunk */
+-	uint64_t			stripe_blocks;	/* chunk size (full stripe for parity raids) */
++	/* chunk size: the full stripe for parity raids, raid_bdev_locked_chunk_blocks otherwise */
++	uint64_t			stripe_blocks;
+ 	bool				locked;		/* chunk range lock held */
+ 	bool				removed;	/* REMOVE seen — abort at next boundary */
+ 	int				rc;
+@@ -428,7 +426,7 @@ raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_bloc
+ 	c->ranges->start_lba = offset_blocks;
+ 	c->ranges->num_blocks = num_blocks;
+ 	c->num_ranges = 1;
+-	c->stripe_blocks = spdk_min(num_blocks, RAID_REPAIR_NOSTRIPE_CHUNK_BLOCKS);
++	c->stripe_blocks = spdk_min(num_blocks, raid_bdev_locked_chunk_blocks(raid_bdev));
+ 
+ 	/* The raid is freed once this thread has let go of the channel that the read is on, which
+ 	 * the app thread hears of after this. */
+@@ -511,7 +509,7 @@ rpc_bdev_raid_rebuild_ranges(struct spdk_jsonrpc_request *request, const struct
+ 		}
+ 	} else {
+ 		/* raid1: no full-stripe constraint — fixed repair chunk. */
+-		stripe_blocks = RAID_REPAIR_NOSTRIPE_CHUNK_BLOCKS;
++		stripe_blocks = raid_bdev_locked_chunk_blocks(raid_bdev);
+ 		for (i = 0; i < req.num_ranges; i++) {
+ 			if (req.ranges[i].num_blocks == 0) {
+ 				spdk_jsonrpc_send_error_response(request,
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index fae346d..1addc9e 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -27,7 +27,6 @@
+ /* spdk_bdev_lock_lba_range comes from spdk/bdev_module.h, which bdev_raid.h
+  * already includes. */
+ 
+-#define RAID_VERIFY_CHUNK_BLOCKS	2048u	/* 1 MiB @ 512B, like repair */
+ #define RAID_VERIFY_MAX_RANGES		4096u
+ #define RAID_VERIFY_MAX_REPORTED	128u
+ 
+@@ -50,6 +49,7 @@ struct raid_verify_ctx {
+ 	uint32_t			num_ranges;
+ 	uint32_t			cur;
+ 	uint64_t			cur_off;
++	uint64_t			chunk_blocks;
+ 	uint64_t			io_lba;
+ 	uint64_t			io_blocks;
+ 	bool				locked;
+@@ -420,7 +420,7 @@ raid_verify_compare_leg(struct raid_verify_ctx *c)
+  * of all k+1 member strips is zero, whichever member holds the rotating
+  * parity. Stripe S lives at member LBA S × strip_size, so the walk needs
+  * only generic raid geometry — no raid5f internals. A strip is accumulated
+- * in sub-reads of at most RAID_VERIFY_CHUNK_BLOCKS (buf_arb accumulates the
++ * in sub-reads of at most chunk_blocks (buf_arb accumulates the
+  * XOR, buf_leg is the read scratch), QD=1. An unreadable member aborts with
+  * -EAGAIN: repair first, verify after. Divergence is reported per STRIPE. */
+ 
+@@ -429,8 +429,7 @@ static void raid_verify_syndrome_next_member(struct raid_verify_ctx *c);
+ static void
+ raid_verify_syndrome_subchunk(struct raid_verify_ctx *c)
+ {
+-	c->member_len = spdk_min(c->strip_blocks - c->member_off,
+-				 (uint64_t)RAID_VERIFY_CHUNK_BLOCKS);
++	c->member_len = spdk_min(c->strip_blocks - c->member_off, c->chunk_blocks);
+ 	memset(c->buf_arb, 0, c->member_len * c->raid_bdev->bdev.blocklen);
+ 	c->leg_slot = 0;
+ 	raid_verify_syndrome_next_member(c);
+@@ -576,7 +575,7 @@ raid_verify_pace_poll(void *arg)
+ static bool
+ raid_verify_pace_admit(struct raid_verify_ctx *c, uint64_t chunk_bytes)
+ {
+-	uint64_t now;
++	uint64_t now, wait_us;
+ 
+ 	if (c->bytes_per_tsc == 0.0) {
+ 		return true;
+@@ -592,7 +591,10 @@ raid_verify_pace_admit(struct raid_verify_ctx *c, uint64_t chunk_bytes)
+ 		return true;
+ 	}
+ 
+-	c->pace_poller = SPDK_POLLER_REGISTER(raid_verify_pace_poll, c, 10000);
++	/* Evariops 0109: until the chunks read so far are paid for. Asked every 10 ms, whatever
++	 * the envelope, no more than one chunk went by in each. */
++	wait_us = -c->bytes_available / c->bytes_per_tsc * SPDK_SEC_TO_USEC / spdk_get_ticks_hz();
++	c->pace_poller = SPDK_POLLER_REGISTER(raid_verify_pace_poll, c, wait_us + 1);
+ 	return false;
+ }
+ 
+@@ -638,7 +640,7 @@ raid_verify_next(struct raid_verify_ctx *c)
+ 			pace_bytes = (uint64_t)c->raid_bdev->num_base_bdevs *
+ 				     c->strip_blocks * c->raid_bdev->bdev.blocklen;
+ 		} else {
+-			c->io_blocks = spdk_min(remaining, (uint64_t)RAID_VERIFY_CHUNK_BLOCKS);
++			c->io_blocks = spdk_min(remaining, c->chunk_blocks);
+ 			pace_bytes = c->io_blocks * c->raid_bdev->bdev.blocklen;
+ 		}
+ 
+@@ -896,7 +898,8 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 		goto cleanup;
+ 	}
+ 
+-	buf_len = (uint64_t)RAID_VERIFY_CHUNK_BLOCKS * raid_bdev->bdev.blocklen;
++	c->chunk_blocks = raid_bdev_locked_chunk_blocks(raid_bdev);
++	buf_len = c->chunk_blocks * raid_bdev->bdev.blocklen;
+ 	c->buf_arb = spdk_dma_malloc(buf_len, 4096, NULL);
+ 	c->buf_leg = spdk_dma_malloc(buf_len, 4096, NULL);
+ 	if (c->buf_arb == NULL || c->buf_leg == NULL) {
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index aa99edd..ba2b4c5 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -4497,6 +4497,8 @@ test_raid_view_create_refuses_a_leg_with_a_damaged_superblock(void)
+  * chunks long, during which gap_fn runs between two chunks. Returns the outcome its
+  * token is left with, and the error the RPC answered in *rc. */
+ #define UT_VERIFY_CHUNKS	8
++/* Evariops 0109: a MiB of 4 KiB blocks */
++#define UT_VERIFY_CHUNK_BLOCKS	256
+ 
+ static struct raid_rebuild_outcome *
+ ut_verify_ranges(uint64_t start_lba, uint64_t max_blocks, int *rc)
+@@ -4542,7 +4544,7 @@ ut_verify_setup(uint8_t num_legs)
+ 	create_base_bdevs(0);
+ 	CU_ASSERT(ut_view_create(1, "incarnation-1", legs, num_legs, 3) == 0);
+ 	raid_bdev = ut_view_raid_online(num_legs);
+-	raid_bdev->bdev.blockcnt = UT_VERIFY_CHUNKS * RAID_VERIFY_CHUNK_BLOCKS;
++	raid_bdev->bdev.blockcnt = UT_VERIFY_CHUNKS * UT_VERIFY_CHUNK_BLOCKS;
+ 	g_ut_base_reads_zeroes = true;
+ 
+ 	return raid_bdev;
+@@ -4633,9 +4635,9 @@ test_raid_verify_ranges_ends_when_its_legs_change(void)
+ 		ut_verify_setup(cases[i].num_legs);
+ 		/* past the first chunk, the leg that leaves diverges */
+ 		g_ut_base_diverges = spdk_bdev_get_by_name("Nvme1n1");
+-		g_ut_base_diverges_from = UT_VERIFY_CHUNKS * RAID_VERIFY_CHUNK_BLOCKS;
++		g_ut_base_diverges_from = UT_VERIFY_CHUNKS * UT_VERIFY_CHUNK_BLOCKS;
+ 		if (cases[i].after_chunk == 1) {
+-			g_ut_base_diverges_from = RAID_VERIFY_CHUNK_BLOCKS;
++			g_ut_base_diverges_from = UT_VERIFY_CHUNK_BLOCKS;
+ 		}
+ 		g_ut_gap_fn = cases[i].gap_fn;
+ 		g_ut_gap_after_chunk = cases[i].after_chunk;
+@@ -4670,7 +4672,7 @@ test_raid_verify_ranges_ends_when_its_legs_change(void)
+ static void
+ test_raid_verify_ranges_partial_pass_is_not_verified(void)
+ {
+-	const uint64_t chunk = RAID_VERIFY_CHUNK_BLOCKS;
++	const uint64_t chunk = UT_VERIFY_CHUNK_BLOCKS;
+ 	struct raid_rebuild_outcome *outcome;
+ 	struct raid_bdev *raid_bdev;
+ 	uint64_t lba;
+@@ -4729,6 +4731,45 @@ test_raid_verify_ranges_partial_pass_is_not_verified(void)
+ 	ut_verify_teardown();
+ }
+ 
++/* Evariops 0109: a verify pass goes as fast as its envelope lets it. */
++static void
++test_raid_verify_ranges_keeps_the_pace_of_its_envelope(void)
++{
++	struct rpc_bdev_raid_verify_ranges req = {
++		.name = strdup("raid1"),
++		.token = strdup("verify-ut"),
++	};
++	struct raid_rebuild_outcome *outcome;
++	struct raid_bdev *raid_bdev;
++	uint32_t elapsed_ms;
++
++	raid_bdev = ut_verify_setup(2);
++	raid_bdev->bdev.blockcnt = 100 * UT_VERIFY_CHUNK_BLOCKS;
++	SPDK_CU_ASSERT_FATAL(req.name != NULL && req.token != NULL);
++	g_rpc_req = &req;
++	g_rpc_req_size = sizeof(req);
++	g_json_decode_obj_create = 0;
++	g_json_decode_obj_err = 0;
++	g_test_multi_raids = 1;
++	MOCK_SET(raid_envelope_active_mb_sec, 1000);
++	rpc_bdev_raid_verify_ranges(NULL, NULL);
++	MOCK_SET(raid_envelope_active_mb_sec, 0);
++	outcome = raid_rebuild_outcome_find("verify-ut");
++	SPDK_CU_ASSERT_FATAL(outcome != NULL);
++	for (elapsed_ms = 0; raid_bdev->verify_active && elapsed_ms < 10000; elapsed_ms++) {
++		spdk_delay_us(1000);
++		poll_app_thread();
++	}
++	g_test_multi_raids = 0;
++	g_rpc_req = NULL;
++
++	/* 100 MiB at 1000 MiB/s */
++	CU_ASSERT(!raid_bdev->verify_active);
++	CU_ASSERT(elapsed_ms >= 95 && elapsed_ms <= 110);
++	CU_ASSERT(outcome->state == RAID_REBUILD_OUTCOME_SUCCEEDED && outcome->verified);
++	ut_verify_teardown();
++}
++
+ /* Evariops 0096: starts the seeded rebuild, with nothing to copy, of a member attached
+  * write-only. Returns the error the RPC answered. */
+ static int
+@@ -6533,6 +6574,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_view_create_refuses_a_leg_with_a_damaged_superblock);
+ 	CU_ADD_TEST(suite, test_raid_verify_ranges_ends_when_its_legs_change);
+ 	CU_ADD_TEST(suite, test_raid_verify_ranges_partial_pass_is_not_verified);
++	CU_ADD_TEST(suite, test_raid_verify_ranges_keeps_the_pace_of_its_envelope);
+ 	CU_ADD_TEST(suite, test_raid_outcome_token_of_an_attempt_under_way_is_refused);
+ 	CU_ADD_TEST(suite, test_raid_outcome_proves_its_own_members);
+ 	CU_ADD_TEST(suite, test_raid_process_verify_outlives_its_source);
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c b/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
+index 639973d..2ec4ed1 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
+@@ -37,7 +37,8 @@ DEFINE_STUB_V(spdk_rpc_register_method, (const char *method, spdk_rpc_method_han
+ DEFINE_STUB_V(spdk_jsonrpc_request_audit, (struct spdk_jsonrpc_request *request,
+ 		const char *method, const char *detail));
+ 
+-/* Two repair chunks and a part of a third. */
++/* A repair chunk is a MiB: 256 blocks. */
++#define CHUNK_BLOCKS	256
+ #define NUM_BLOCKS	4500
+ #define MAX_LEGS	3
+ #define STRIP_KB	64
+@@ -49,6 +50,8 @@ static bool g_lost[MAX_LEGS][NUM_BLOCKS];
+ static bool g_fails_once[MAX_LEGS];
+ /* A leg whose thin pool has no room for a write. */
+ static bool g_full[MAX_LEGS];
++/* The largest read a leg was asked for. */
++static uint64_t g_largest_read;
+ static struct raid_bdev *g_raid;
+ static struct ut_host g_host;
+ static struct ut_host g_reader;
+@@ -152,6 +155,9 @@ leg_submit(struct spdk_io_channel *ch, struct spdk_bdev_io *io)
+ 	uint8_t i = leg_index(io->bdev);
+ 	bool *lost = &g_lost[i][io->u.bdev.offset_blocks];
+ 
++	if (io->type == SPDK_BDEV_IO_TYPE_READ) {
++		g_largest_read = spdk_max(g_largest_read, io->u.bdev.num_blocks);
++	}
+ 	if (io->type == SPDK_BDEV_IO_TYPE_READ && memchr(lost, true, io->u.bdev.num_blocks)) {
+ 		if (g_fails_once[i]) {
+ 			memset(lost, false, io->u.bdev.num_blocks);
+@@ -328,7 +334,10 @@ test_raid1_lost_range(void)
+ 		CU_ASSERT(raid_bdev_set_read_preference(g_raid, g_legs[read_first]->name) == 0);
+ 		leg_loses(1, 100, 3000);
+ 
++		g_largest_read = 0;
+ 		CU_ASSERT(repair(100, 3000) == 0);
++		/* Evariops 0109: the host's writes wait for no more than a chunk at once */
++		CU_ASSERT(g_largest_read == CHUNK_BLOCKS);
+ 		CU_ASSERT(ut_holds(g_legs[0], 0, NUM_BLOCKS, 'g'));
+ 		CU_ASSERT(ut_holds(g_legs[1], 0, NUM_BLOCKS, 'g'));
+ 		CU_ASSERT(memchr(g_lost[1], true, NUM_BLOCKS) == NULL);

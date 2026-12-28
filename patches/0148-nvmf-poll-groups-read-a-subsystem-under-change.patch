@@ -1,0 +1,342 @@
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index 4cb1843..7ce91f5 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -466,6 +466,10 @@ _nvmf_subsystem_add_ctrlr(void *ctx)
+ 		return;
+ 	}
+ 
++	/* Evariops 0148: once the subsystem has the controller, and not before: until then, that the
++	 * last of the others leaves may change it. */
++	ctrlr->feat.volatile_write_cache.bits.wce = ctrlr->subsys->vwc_present ? 1 : 0;
++
+ 	spdk_thread_send_msg(ctrlr->thread, _nvmf_ctrlr_add_admin_qpair, req);
+ }
+ 
+@@ -613,7 +617,6 @@ nvmf_ctrlr_create(struct spdk_nvmf_subsystem *subsystem,
+ 	if (ctrlr->subsys->opts.ana_reporting) {
+ 		ctrlr->feat.async_event_configuration.bits.ana_change_notice = 1;
+ 	}
+-	ctrlr->feat.volatile_write_cache.bits.wce = subsystem->vwc_present ? 1 : 0;
+ 	/* Coalescing Disable */
+ 	ctrlr->feat.interrupt_vector_configuration.bits.cd = 1;
+ 
+@@ -1112,6 +1115,7 @@ nvmf_ctrlr_cmd_connect(struct spdk_nvmf_request *req)
+ 	struct spdk_nvmf_fabric_connect_rsp *rsp = &req->rsp->connect_rsp;
+ 	struct spdk_nvmf_transport *transport = req->qpair->transport;
+ 	struct spdk_nvmf_subsystem *subsystem;
++	enum spdk_nvmf_subsystem_state state;
+ 
+ 	if (req->length < sizeof(struct spdk_nvmf_fabric_connect_data)) {
+ 		SPDK_ERRLOG("Connect command data length 0x%x too small\n", req->length);
+@@ -1131,10 +1135,12 @@ nvmf_ctrlr_cmd_connect(struct spdk_nvmf_request *req)
+ 		return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
+ 	}
+ 
+-	if ((subsystem->state == SPDK_NVMF_SUBSYSTEM_INACTIVE) ||
+-	    (subsystem->state == SPDK_NVMF_SUBSYSTEM_PAUSING) ||
+-	    (subsystem->state == SPDK_NVMF_SUBSYSTEM_PAUSED) ||
+-	    (subsystem->state == SPDK_NVMF_SUBSYSTEM_DEACTIVATING)) {
++	/* Evariops 0148: read once, the thread of the subsystem changes it. */
++	state = __atomic_load_n(&subsystem->state, __ATOMIC_ACQUIRE);
++	if ((state == SPDK_NVMF_SUBSYSTEM_INACTIVE) ||
++	    (state == SPDK_NVMF_SUBSYSTEM_PAUSING) ||
++	    (state == SPDK_NVMF_SUBSYSTEM_PAUSED) ||
++	    (state == SPDK_NVMF_SUBSYSTEM_DEACTIVATING)) {
+ 		struct spdk_nvmf_subsystem_poll_group *sgroup;
+ 
+ 		/* Subsystem is not ready to handle a connect. Decrement
+@@ -2310,7 +2316,7 @@ nvmf_ctrlr_set_features_number_of_queues(struct spdk_nvmf_request *req)
+ 	return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
+ }
+ 
+-SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_ctrlr) == 5984,
++SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_ctrlr) == 5992,
+ 		   "Please check migration fields that need to be added or not");
+ 
+ static void
+diff --git a/lib/nvmf/nvmf.c b/lib/nvmf/nvmf.c
+index 0da1959..c71aa96 100644
+--- a/lib/nvmf/nvmf.c
++++ b/lib/nvmf/nvmf.c
+@@ -1820,6 +1820,7 @@ poll_group_update_subsystem(struct spdk_nvmf_poll_group *group,
+ 	struct spdk_nvmf_ns *ns;
+ 	struct spdk_io_channel *ch;
+ 	struct spdk_nvmf_subsystem_pg_ns_info *ns_info;
++	struct nvmf_ctrlrs_of_group ctrlrs;
+ 	struct spdk_nvmf_ctrlr *ctrlr;
+ 	bool ns_changed, ana_changed;
+ 
+@@ -1910,23 +1911,13 @@ poll_group_update_subsystem(struct spdk_nvmf_poll_group *group,
+ 	}
+ 
+ 	if (ns_changed || ana_changed) {
+-		TAILQ_FOREACH(ctrlr, &subsystem->ctrlrs, link) {
+-			if (ctrlr->thread != spdk_get_thread()) {
+-				continue;
+-			}
+-			/* It is possible that a ctrlr was added but the admin_qpair hasn't been
+-			 * assigned yet.
+-			 */
+-			if (!ctrlr->admin_qpair) {
+-				continue;
++		nvmf_subsystem_get_ctrlrs_of_group(subsystem, group, &ctrlrs);
++		STAILQ_FOREACH(ctrlr, &ctrlrs, of_group) {
++			if (ns_changed) {
++				nvmf_ctrlr_async_event_ns_notice(ctrlr);
+ 			}
+-			if (ctrlr->admin_qpair->group == group) {
+-				if (ns_changed) {
+-					nvmf_ctrlr_async_event_ns_notice(ctrlr);
+-				}
+-				if (ana_changed) {
+-					nvmf_ctrlr_async_event_ana_change_notice(ctrlr);
+-				}
++			if (ana_changed) {
++				nvmf_ctrlr_async_event_ana_change_notice(ctrlr);
+ 			}
+ 		}
+ 	}
+diff --git a/lib/nvmf/nvmf_internal.h b/lib/nvmf/nvmf_internal.h
+index 754cf9f..e4b45a8 100644
+--- a/lib/nvmf/nvmf_internal.h
++++ b/lib/nvmf/nvmf_internal.h
+@@ -354,6 +354,8 @@ struct spdk_nvmf_ctrlr {
+ 	struct nvmf_ctrlr_error_log_entry		*error_entry_buf;
+ 
+ 	TAILQ_ENTRY(spdk_nvmf_ctrlr)	link;
++	/* Evariops 0148: in what nvmf_subsystem_get_ctrlrs_of_group() found. */
++	STAILQ_ENTRY(spdk_nvmf_ctrlr)	of_group;
+ };
+ 
+ #define NVMF_SUBSYSTEM_FOREACH(tgt, subsystem) \
+@@ -445,6 +447,8 @@ struct spdk_nvmf_subsystem {
+ 
+ 	struct spdk_nvmf_subsystem_opts			opts;
+ 
++	/* Evariops 0148: changed on the thread of the subsystem, which reads it as it is, under
++	 * ->mutex, for the other threads that read it. */
+ 	TAILQ_HEAD(, spdk_nvmf_ctrlr)			ctrlrs;
+ 
+ 	/* This mutex is used to protect fields that aren't touched on the I/O path (e.g. it's
+@@ -491,6 +495,30 @@ subsystem_cmp(struct spdk_nvmf_subsystem *subsystem1, struct spdk_nvmf_subsystem
+ 
+ RB_GENERATE_STATIC(subsystem_tree, spdk_nvmf_subsystem, link, subsystem_cmp);
+ 
++STAILQ_HEAD(nvmf_ctrlrs_of_group, spdk_nvmf_ctrlr);
++
++/* Evariops 0148: the controllers whose admin queue is on a poll group, for the thread of the group.
++ * Others come and go meanwhile, on the thread of the subsystem. These are freed on this one: they
++ * are there until the caller returns to its reactor, without the mutex. */
++static inline void
++nvmf_subsystem_get_ctrlrs_of_group(struct spdk_nvmf_subsystem *subsystem,
++				   struct spdk_nvmf_poll_group *group,
++				   struct nvmf_ctrlrs_of_group *ctrlrs)
++{
++	struct spdk_nvmf_ctrlr *ctrlr;
++
++	STAILQ_INIT(ctrlrs);
++	pthread_mutex_lock(&subsystem->mutex);
++	TAILQ_FOREACH(ctrlr, &subsystem->ctrlrs, link) {
++		/* A controller is there before its admin queue, and after it. */
++		if (ctrlr->thread == spdk_get_thread() && ctrlr->admin_qpair != NULL &&
++		    ctrlr->admin_qpair->group == group) {
++			STAILQ_INSERT_TAIL(ctrlrs, ctrlr, of_group);
++		}
++	}
++	pthread_mutex_unlock(&subsystem->mutex);
++}
++
+ int nvmf_poll_group_update_subsystem(struct spdk_nvmf_poll_group *group,
+ 				     struct spdk_nvmf_subsystem *subsystem);
+ int nvmf_poll_group_add_subsystem(struct spdk_nvmf_poll_group *group,
+diff --git a/lib/nvmf/subsystem.c b/lib/nvmf/subsystem.c
+index 7e34eb2..2f07f77 100644
+--- a/lib/nvmf/subsystem.c
++++ b/lib/nvmf/subsystem.c
+@@ -3218,7 +3218,9 @@ nvmf_subsystem_add_ctrlr(struct spdk_nvmf_subsystem *subsystem, struct spdk_nvmf
+ 		return -EEXIST;
+ 	}
+ 
++	pthread_mutex_lock(&subsystem->mutex);
+ 	TAILQ_INSERT_TAIL(&subsystem->ctrlrs, ctrlr, link);
++	pthread_mutex_unlock(&subsystem->mutex);
+ 
+ 	SPDK_DTRACE_PROBE3(nvmf_subsystem_add_ctrlr, subsystem->subnqn, ctrlr, ctrlr->hostnqn);
+ 
+@@ -3235,7 +3237,9 @@ nvmf_subsystem_remove_ctrlr(struct spdk_nvmf_subsystem *subsystem,
+ 	assert(subsystem == ctrlr->subsys);
+ 	SPDK_DEBUGLOG(nvmf, "remove ctrlr %p id 0x%x from subsys %p %s\n", ctrlr, ctrlr->cntlid, subsystem,
+ 		      subsystem->subnqn);
++	pthread_mutex_lock(&subsystem->mutex);
+ 	TAILQ_REMOVE(&subsystem->ctrlrs, ctrlr, link);
++	pthread_mutex_unlock(&subsystem->mutex);
+ 
+ 	if (TAILQ_EMPTY(&subsystem->ctrlrs)) {
+ 		nvmf_subsystem_refresh_vwc_present(subsystem);
+@@ -4739,17 +4743,15 @@ subsystem_listener_update_on_pg(struct spdk_io_channel_iter *i)
+ 	struct subsystem_listener_update_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
+ 	struct spdk_nvmf_subsystem_listener *listener;
+ 	struct spdk_nvmf_poll_group *group;
++	struct nvmf_ctrlrs_of_group ctrlrs;
+ 	struct spdk_nvmf_ctrlr *ctrlr;
+ 
+ 	listener = ctx->listener;
+ 	group = spdk_io_channel_get_ctx(spdk_io_channel_iter_get_channel(i));
+ 
+-	TAILQ_FOREACH(ctrlr, &listener->subsystem->ctrlrs, link) {
+-		if (ctrlr->thread != spdk_get_thread()) {
+-			continue;
+-		}
+-
+-		if (ctrlr->admin_qpair && ctrlr->admin_qpair->group == group && ctrlr->listener == listener) {
++	nvmf_subsystem_get_ctrlrs_of_group(listener->subsystem, group, &ctrlrs);
++	STAILQ_FOREACH(ctrlr, &ctrlrs, of_group) {
++		if (ctrlr->listener == listener) {
+ 			nvmf_ctrlr_async_event_ana_change_notice(ctrlr);
+ 		}
+ 	}
+diff --git a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+index b556baa..65451b4 100644
+--- a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
++++ b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+@@ -2886,7 +2886,7 @@ test_nvmf_ctrlr_create_destruct(void)
+ 	subsystem.tgt = &tgt;
+ 	subsystem.opts.type = SPDK_NVMF_SUBTYPE_NVME;
+ 	subsystem.state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
+-	subsystem.vwc_present = true;
++	subsystem.vwc_present = false;
+ 	snprintf(subsystem.subnqn, sizeof(subsystem.subnqn), "%s", subnqn);
+ 	subsystem.ns = ns_arr;
+ 
+@@ -2912,6 +2912,8 @@ test_nvmf_ctrlr_create_destruct(void)
+ 	sgroups[subsystem.id].mgmt_io_outstanding++;
+ 
+ 	ctrlr = nvmf_ctrlr_create(&subsystem, &req, &req.cmd->connect_cmd, req.iov[0].iov_base);
++	/* Evariops 0148: the last of the other controllers leaves before the subsystem has this one. */
++	subsystem.vwc_present = true;
+ 	poll_threads();
+ 	SPDK_CU_ASSERT_FATAL(ctrlr != NULL);
+ 	CU_ASSERT(req.qpair->ctrlr == ctrlr);
+diff --git a/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c b/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
+index 4db725b..882b2c7 100644
+--- a/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
++++ b/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
+@@ -645,6 +645,109 @@ nvmf_test_subsystem_tree_changes_under_the_mutex(void)
+ 	spdk_bit_array_free(&tgt.subsystem_ids);
+ }
+ 
++/* Evariops 0148: a poll group finds its controllers while the subsystem adds and removes others. */
++struct ut_visit {
++	struct spdk_nvmf_subsystem *subsystem;
++	struct spdk_nvmf_ctrlr *ctrlr;
++	int steps;
++};
++
++static void *
++ut_come_then_go(void *ctx)
++{
++	struct ut_visit *v = ctx;
++
++	spdk_set_thread(v->subsystem->thread);
++	CU_ASSERT(nvmf_subsystem_add_ctrlr(v->subsystem, v->ctrlr) == 0);
++	__atomic_store_n(&v->steps, 1, __ATOMIC_RELEASE);
++	while (__atomic_load_n(&v->steps, __ATOMIC_ACQUIRE) != 2) {
++		usleep(100);
++	}
++	nvmf_subsystem_remove_ctrlr(v->subsystem, v->ctrlr);
++	spdk_set_thread(NULL);
++	return NULL;
++}
++
++static uint32_t
++ut_count_ctrlrs(struct spdk_nvmf_subsystem *subsystem)
++{
++	struct spdk_nvmf_ctrlr *ctrlr;
++	uint32_t n = 0;
++
++	TAILQ_FOREACH(ctrlr, &subsystem->ctrlrs, link) {
++		n++;
++	}
++	return n;
++}
++
++static void
++nvmf_test_ctrlrs_of_a_group_while_others_go(void)
++{
++	struct spdk_nvmf_tgt tgt = {};
++	struct spdk_nvmf_subsystem *subsystem;
++	struct spdk_nvmf_poll_group group = {}, other_group = {};
++	struct spdk_nvmf_qpair here = { .group = &group }, there = { .group = &other_group };
++	/* Two of the group, and between them one of another group, one of another thread, whose
++	 * admin queue is not to be read, and one that has no admin queue yet. */
++	struct spdk_nvmf_ctrlr ctrlrs[5] = {
++		{ .admin_qpair = &here },
++		{ .admin_qpair = &there },
++		{ .admin_qpair = (struct spdk_nvmf_qpair *)0xdead },
++		{ .admin_qpair = NULL },
++		{ .admin_qpair = &here },
++	};
++	struct spdk_nvmf_ctrlr visitor = {};
++	struct ut_visit v = { .ctrlr = &visitor };
++	struct nvmf_ctrlrs_of_group found;
++	pthread_t thread;
++	size_t i;
++
++	ut_target_create(&tgt);
++	subsystem = ut_subsystem_create(&tgt, "nqn.2016-06.io.spdk:subsystem1", SPDK_NVMF_SUBTYPE_NVME,
++					NULL);
++	SPDK_CU_ASSERT_FATAL(subsystem != NULL);
++
++	nvmf_subsystem_get_ctrlrs_of_group(subsystem, &group, &found);
++	CU_ASSERT(STAILQ_EMPTY(&found));
++
++	for (i = 0; i < SPDK_COUNTOF(ctrlrs); i++) {
++		ctrlrs[i].subsys = subsystem;
++		ctrlrs[i].dynamic_ctrlr = true;
++		ctrlrs[i].thread = i == 2 ? (struct spdk_thread *)0xdead : spdk_get_thread();
++		CU_ASSERT(nvmf_subsystem_add_ctrlr(subsystem, &ctrlrs[i]) == 0);
++	}
++	nvmf_subsystem_get_ctrlrs_of_group(subsystem, &group, &found);
++	SPDK_CU_ASSERT_FATAL(STAILQ_FIRST(&found) == &ctrlrs[0]);
++	CU_ASSERT(STAILQ_NEXT(&ctrlrs[0], of_group) == &ctrlrs[4]);
++	CU_ASSERT(STAILQ_NEXT(&ctrlrs[4], of_group) == NULL);
++
++	/* The list does not change while the mutex is held. */
++	visitor.subsys = subsystem;
++	visitor.dynamic_ctrlr = true;
++	v.subsystem = subsystem;
++	pthread_mutex_lock(&subsystem->mutex);
++	SPDK_CU_ASSERT_FATAL(pthread_create(&thread, NULL, ut_come_then_go, &v) == 0);
++	usleep(50 * 1000);
++	CU_ASSERT(ut_count_ctrlrs(subsystem) == 5);
++	pthread_mutex_unlock(&subsystem->mutex);
++	while (__atomic_load_n(&v.steps, __ATOMIC_ACQUIRE) != 1) {
++		usleep(100);
++	}
++	pthread_mutex_lock(&subsystem->mutex);
++	__atomic_store_n(&v.steps, 2, __ATOMIC_RELEASE);
++	usleep(50 * 1000);
++	CU_ASSERT(ut_count_ctrlrs(subsystem) == 6);
++	pthread_mutex_unlock(&subsystem->mutex);
++	pthread_join(thread, NULL);
++	CU_ASSERT(ut_count_ctrlrs(subsystem) == 5);
++
++	for (i = 0; i < SPDK_COUNTOF(ctrlrs); i++) {
++		nvmf_subsystem_remove_ctrlr(subsystem, &ctrlrs[i]);
++	}
++	CU_ASSERT(spdk_nvmf_subsystem_destroy(subsystem, NULL, NULL) == 0);
++	spdk_bit_array_free(&tgt.subsystem_ids);
++}
++
+ static void
+ nvmf_test_create_subsystem(void)
+ {
+@@ -4531,6 +4634,7 @@ main(int argc, char **argv)
+ 
+ 	CU_ADD_TEST(suite, nvmf_test_create_subsystem);
+ 	CU_ADD_TEST(suite, nvmf_test_subsystem_tree_changes_under_the_mutex);
++	CU_ADD_TEST(suite, nvmf_test_ctrlrs_of_a_group_while_others_go);
+ 	CU_ADD_TEST(suite, test_spdk_nvmf_subsystem_add_ns);
+ 	CU_ADD_TEST(suite, test_nvmf_add_ns_metadata_policy);
+ 	CU_ADD_TEST(suite, test_spdk_nvmf_subsystem_add_fdp_ns);

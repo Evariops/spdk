@@ -12,3 +12,6 @@ module/bdev/tier/test/*.dSYM/
 
 # Audit reports & plans (local only)
 docs/audits/
+
+# Python
+__pycache__/

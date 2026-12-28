@@ -1,0 +1,218 @@
+diff --git a/module/bdev/lvol/vbdev_lvol_ranges_rpc.c b/module/bdev/lvol/vbdev_lvol_ranges_rpc.c
+index fde05cb..b37cc53 100644
+--- a/module/bdev/lvol/vbdev_lvol_ranges_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_ranges_rpc.c
+@@ -12,7 +12,10 @@
+ #include "vbdev_lvol.h"
+ 
+ #define RPC_RANGES_DEFAULT_MAX 4096
+-#define RPC_RANGES_HARD_MAX    65536
++/* Evariops 0104: the answer is built on the app thread in one go, about 60 bytes per range. */
++#define RPC_RANGES_HARD_MAX    16384
++/* Evariops 0104: cluster-table entries read per call, as for bdev_lvol_get_cluster_placement. */
++#define RPC_RANGES_SCAN_BUDGET 262144
+ 
+ struct rpc_lvol_ranges {
+ 	char     *name;
+@@ -36,7 +39,9 @@ rpc_bdev_lvol_get_allocated_ranges(struct spdk_jsonrpc_request *request,
+ 	struct spdk_lvol *lvol;
+ 	struct spdk_blob *blob;
+ 	uint64_t io_unit_size, cluster_size, lvol_size, total_io_units;
+-	uint64_t io_unit, next_unalloc, emitted = 0, next_offset = 0;
++	uint64_t io_unit, next_offset = 0;
++	uint64_t cluster_units, start, end, c, num_clusters, last;
++	uint32_t emitted = 0;
+ 
+ 	if (spdk_json_decode_object(params, rpc_lvol_ranges_decoders,
+ 				    SPDK_COUNTOF(rpc_lvol_ranges_decoders), &req)) {
+@@ -69,26 +74,30 @@ rpc_bdev_lvol_get_allocated_ranges(struct spdk_jsonrpc_request *request,
+ 	spdk_json_write_named_uint64(w, "io_unit_size_bytes", io_unit_size);
+ 	spdk_json_write_named_array_begin(w, "ranges");
+ 
+-	io_unit = req.offset_bytes / io_unit_size;
+-	while (io_unit < total_io_units && emitted < req.max_ranges) {
+-		io_unit = spdk_blob_get_next_allocated_io_unit(blob, io_unit);
+-		if (io_unit == UINT64_MAX || io_unit >= total_io_units) {
+-			break;
+-		}
+-		next_unalloc = spdk_blob_get_next_unallocated_io_unit(blob, io_unit);
+-		if (next_unalloc == UINT64_MAX || next_unalloc > total_io_units) {
+-			next_unalloc = total_io_units;
++	io_unit = spdk_min(req.offset_bytes / io_unit_size, total_io_units);
++	cluster_units = cluster_size / io_unit_size;
++	num_clusters = SPDK_CEIL_DIV(total_io_units, cluster_units);
++	c = io_unit / cluster_units;
++	last = spdk_min(num_clusters, c + RPC_RANGES_SCAN_BUDGET);
++	while (c < last && emitted < req.max_ranges) {
++		if (spdk_blob_get_cluster_lba(blob, c) == 0) {
++			c++;
++			continue;
+ 		}
++		start = spdk_max(c * cluster_units, io_unit);
++		do {
++			c++;
++		} while (c < last && spdk_blob_get_cluster_lba(blob, c) != 0);
++		end = spdk_min(c * cluster_units, total_io_units);
+ 		spdk_json_write_object_begin(w);
+-		spdk_json_write_named_uint64(w, "offset_bytes", io_unit * io_unit_size);
+-		spdk_json_write_named_uint64(w, "length_bytes", (next_unalloc - io_unit) * io_unit_size);
++		spdk_json_write_named_uint64(w, "offset_bytes", start * io_unit_size);
++		spdk_json_write_named_uint64(w, "length_bytes", (end - start) * io_unit_size);
+ 		spdk_json_write_object_end(w);
+ 		emitted++;
+-		io_unit = next_unalloc;
+ 	}
+-	if (emitted == req.max_ranges && io_unit < total_io_units &&
+-	    spdk_blob_get_next_allocated_io_unit(blob, io_unit) != UINT64_MAX) {
+-		next_offset = io_unit * io_unit_size;
++	if (c < num_clusters) {
++		/* More to read, which may turn out to hold nothing. */
++		next_offset = c * cluster_size;
+ 	}
+ 
+ 	spdk_json_write_array_end(w);
+diff --git a/module/bdev/lvol/vbdev_lvol_tier_rpc.c b/module/bdev/lvol/vbdev_lvol_tier_rpc.c
+index e3fad2d..e2d33d4 100644
+--- a/module/bdev/lvol/vbdev_lvol_tier_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_tier_rpc.c
+@@ -27,7 +27,9 @@
+ #include "vbdev_tier.h"
+ 
+ #define RPC_PLACEMENT_DEFAULT_MAX 4096u
+-#define RPC_PLACEMENT_HARD_MAX    1048576u
++/* Evariops 0104: the answer is built on the app thread in one go, about 30 bytes per cluster: a
++ * million of them held it for a tenth of a second. The caller goes on from next_cursor. */
++#define RPC_PLACEMENT_HARD_MAX    16384u
+ /* Max cluster-table entries EXAMINED per call — bounds the synchronous scan on
+  * the reactor even for sparse multi-million-cluster blobs. */
+ #define RPC_PLACEMENT_SCAN_BUDGET 262144u
+@@ -79,9 +81,10 @@ rpc_bdev_lvol_get_cluster_placement(struct spdk_jsonrpc_request *request,
+ 						 "spdk_json_decode_object failed");
+ 		goto cleanup;
+ 	}
+-	if (req.max_clusters == 0 || req.max_clusters > RPC_PLACEMENT_HARD_MAX) {
++	if (req.max_clusters == 0) {
+ 		req.max_clusters = RPC_PLACEMENT_DEFAULT_MAX;
+ 	}
++	req.max_clusters = spdk_min(req.max_clusters, RPC_PLACEMENT_HARD_MAX);
+ 
+ 	bdev = spdk_bdev_get_by_name(req.name);
+ 	if (bdev == NULL || (lvol = vbdev_lvol_get_from_bdev(bdev)) == NULL) {
+diff --git a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+index ca5b73e..dd11bc0 100644
+--- a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+@@ -28,6 +28,7 @@
+ #include "blob/zeroes.c"
+ #include "blob/blob_bs_dev.c"
+ #include "bdev/lvol/vbdev_lvol_tier_rpc.c"
++#include "bdev/lvol/vbdev_lvol_ranges_rpc.c"
+ 
+ DEFINE_STUB(spdk_memory_domain_memzero, int, (struct spdk_memory_domain *src_domain,
+ 		void *src_domain_ctx, struct iovec *iov, uint32_t iovcnt, void (*cpl_cb)(void *, int),
+@@ -433,7 +434,7 @@ ut_host_verify(uint64_t offset, uint64_t length, char pattern)
+ struct spdk_jsonrpc_request {
+ 	bool				done;
+ 	int				error;
+-	char				result[16384];
++	char				result[1024 * 1024];
+ 	size_t				len;
+ 	struct spdk_json_write_ctx	*w;
+ };
+@@ -443,7 +444,9 @@ ut_json_write_cb(void *cb_ctx, const void *data, size_t size)
+ {
+ 	struct spdk_jsonrpc_request *req = cb_ctx;
+ 
+-	SPDK_CU_ASSERT_FATAL(req->len + size < sizeof(req->result));
++	if (req->len + size >= sizeof(req->result)) {
++		return -1;
++	}
+ 	memcpy(&req->result[req->len], data, size);
+ 	req->len += size;
+ 	return 0;
+@@ -1076,6 +1079,77 @@ remap_batch_stops_at_the_first_refused_item(void)
+ 	CU_ASSERT(spdk_bs_free_cluster_count(g_bs) == free_clusters - 1);
+ }
+ 
++static uint64_t
++ut_result_u64(struct spdk_jsonrpc_request *req, const char *name)
++{
++	char key[64];
++	char *at;
++
++	snprintf(key, sizeof(key), "\"%s\":", name);
++	at = strstr(req->result, key);
++	SPDK_CU_ASSERT_FATAL(at != NULL);
++	return strtoull(at + strlen(key), NULL, 10);
++}
++
++/*
++ * Evariops 0104: the map of a volume of any size is read by calls that each cost the app thread
++ * a bounded time. A sparse volume of several TiB was walked whole in one, and a million clusters
++ * were answered in one.
++ */
++static void
++map_is_read_in_bounded_steps(void)
++{
++	/* Static: a few hundred KiB of answer. */
++	static struct spdk_jsonrpc_request req;
++	const uint64_t scanned = 262144, most = 16384, num_clusters = scanned + 100;
++	const uint64_t cluster_size = UT_CLUSTER_BLOCKS * DEV_BUFFER_BLOCKLEN;
++	uint64_t i, *clusters;
++
++	CU_ASSERT(ut_host_write(UT_CLUSTER_BLOCKS, 2 * UT_CLUSTER_BLOCKS, 'A') == 0);
++	CU_ASSERT(ut_host_write(4 * UT_CLUSTER_BLOCKS, UT_CLUSTER_BLOCKS, 'A') == 0);
++	ut_rpc(&req, rpc_bdev_lvol_get_allocated_ranges, "{\"name\":\"lvs/v\",\"offset_bytes\":%u}",
++	       UT_CLUSTER_BLOCKS * DEV_BUFFER_BLOCKLEN * 3 / 2);
++	CU_ASSERT(req.done && req.error == 0);
++	CU_ASSERT(strstr(req.result, "\"ranges\":[{\"offset_bytes\":1572864,\"length_bytes\":1572864},"
++			 "{\"offset_bytes\":4194304,\"length_bytes\":1048576}],"
++			 "\"next_offset_bytes\":0") != NULL);
++	ut_rpc(&req, rpc_bdev_lvol_get_allocated_ranges, "{\"name\":\"lvs/v\",\"max_ranges\":%u}", 1);
++	CU_ASSERT(strstr(req.result, "\"ranges\":[{\"offset_bytes\":1048576,\"length_bytes\":2097152}],"
++			 "\"next_offset_bytes\":3145728") != NULL);
++
++	/* The same volume, but larger than one call reads. Its map is made in memory only. */
++	clusters = g_blob->active.clusters;
++	g_blob->active.num_clusters = num_clusters;
++	g_blob->active.clusters = calloc(num_clusters, sizeof(*clusters));
++	SPDK_CU_ASSERT_FATAL(g_blob->active.clusters != NULL);
++	g_lvol_bdev.blockcnt = num_clusters * UT_CLUSTER_BLOCKS;
++	g_blob->active.clusters[num_clusters - 1] = UT_CLUSTER_BLOCKS;
++
++	ut_rpc(&req, rpc_bdev_lvol_get_allocated_ranges, "{\"name\":\"%s\"}", "lvs/v");
++	CU_ASSERT(req.done && req.error == 0);
++	CU_ASSERT(strstr(req.result, "\"ranges\":[]") != NULL);
++	CU_ASSERT(ut_result_u64(&req, "next_offset_bytes") == scanned * cluster_size);
++	ut_rpc(&req, rpc_bdev_lvol_get_allocated_ranges, "{\"name\":\"lvs/v\",\"offset_bytes\":%" PRIu64
++	       "}", scanned * cluster_size);
++	CU_ASSERT(ut_result_u64(&req, "offset_bytes") == (num_clusters - 1) * cluster_size);
++	CU_ASSERT(ut_result_u64(&req, "length_bytes") == cluster_size);
++	CU_ASSERT(ut_result_u64(&req, "next_offset_bytes") == 0);
++
++	/* More clusters asked for than one answer holds: the caller gets the most, and a cursor. */
++	for (i = 0; i < num_clusters; i++) {
++		g_blob->active.clusters[i] = UT_CLUSTER_BLOCKS;
++	}
++	ut_rpc(&req, rpc_bdev_lvol_get_cluster_placement, "{\"name\":\"lvs/v\",\"max_clusters\":%u}",
++	       1048576);
++	CU_ASSERT(req.done && req.error == 0);
++	CU_ASSERT(ut_result_u64(&req, "next_cursor") == most);
++
++	free(g_blob->active.clusters);
++	g_blob->active.clusters = clusters;
++	g_blob->active.num_clusters = UT_NUM_CLUSTERS;
++	g_lvol_bdev.blockcnt = UT_NUM_CLUSTERS * UT_CLUSTER_BLOCKS;
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -1094,6 +1168,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, relocate_releases_a_resized_volume);
+ 	CU_ADD_TEST(suite, relocate_batch_lets_the_host_through);
+ 	CU_ADD_TEST(suite, relocate_batch_gives_way);
++	CU_ADD_TEST(suite, map_is_read_in_bounded_steps);
+ 
+ 	allocate_threads(2);
+ 	set_thread(0);

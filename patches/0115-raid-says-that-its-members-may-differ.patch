@@ -1,0 +1,216 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index b57e259..1306796 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -812,6 +812,10 @@ raid_bdev_io_complete(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status sta
+ 		 * outcome with CAPACITY_EXCEEDED (ENOSPC to the filesystem). One
+ 		 * replica missed this write; reporting success would hide that. */
+ 		if (spdk_unlikely(raid_io->enospc)) {
++			if (status == SPDK_BDEV_IO_STATUS_SUCCESS) {
++				/* Evariops 0115: another member took it */
++				raid_bdev_doubt_content(raid_io->raid_bdev);
++			}
+ 			spdk_bdev_io_complete_nvme_status(bdev_io, 0, SPDK_NVME_SCT_GENERIC,
+ 							  SPDK_NVME_SC_CAPACITY_EXCEEDED);
+ 			return;
+@@ -1327,6 +1331,9 @@ raid_bdev_write_info_json(struct raid_bdev *raid_bdev, struct spdk_json_write_ct
+ 		spdk_json_write_named_string(w, "verify_token", raid_bdev->verify_token);
+ 		spdk_json_write_named_int64(w, "verify_since", raid_bdev->verify_since);
+ 	}
++	/* Evariops 0115: not 0 until a verify of the whole raid finds its members alike */
++	spdk_json_write_named_uint64(w, "content_doubts",
++				     __atomic_load_n(&raid_bdev->content_doubts, __ATOMIC_RELAXED));
+ 	spdk_json_write_named_string(w, "raid_level", raid_bdev_level_to_str(raid_bdev->level));
+ 	spdk_json_write_named_bool(w, "superblock", raid_bdev->superblock_enabled);
+ 	spdk_json_write_named_uint32(w, "num_base_bdevs", raid_bdev->num_base_bdevs);
+@@ -4461,6 +4468,7 @@ raid_bdev_process_verify_window_io_done(struct raid_bdev_process *process)
+ 				 * under the lock tells of the copy, not of itself alone: what
+ 				 * was not sampled may differ too, and the outcome says so. */
+ 				raid_rebuild_outcome_add_repaired_window(process->outcome);
++				raid_bdev_doubt_content(raid_bdev);
+ 				SPDK_WARNLOG("raid bdev '%s': verify window [%" PRIu64
+ 					       ", +%" PRIu64 ") healed by re-copy on '%s'\n",
+ 					       raid_bdev->bdev.name, verify->window_offset,
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 414fa89..6aeefee 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -397,6 +397,11 @@ struct raid_bdev {
+ 	uint32_t			verify_clean_version;
+ 	uint32_t			verify_clean_legs;
+ 
++	/* Evariops 0115: how many times the members were left with contents that may differ, and
++	 * how many of them the scan above looks for. Counted on any thread. */
++	uint64_t			content_doubts;
++	uint64_t			verify_clean_doubts;
++
+ 	/* Evariops 0100: the rebuild_ranges and the correction of a read under way. Atomic:
+ 	 * a read starts its correction on any thread. */
+ 	uint32_t			num_repairs;
+@@ -650,6 +655,14 @@ raid_bdev_base_bdev_is_readable(const struct raid_base_bdev_info *base_info)
+ 	return !base_info->is_process_target && !base_info->read_excluded;
+ }
+ 
++/* Evariops 0115: the members may differ somewhere, and stay in the raid: only a verify of all of it
++ * tells, which the control plane is to ask for. */
++static inline void
++raid_bdev_doubt_content(struct raid_bdev *raid_bdev)
++{
++	__atomic_fetch_add(&raid_bdev->content_doubts, 1, __ATOMIC_RELAXED);
++}
++
+ static inline uint8_t
+ raid_bdev_base_bdev_slot(struct raid_base_bdev_info *base_info)
+ {
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index 1addc9e..1bded58 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -132,6 +132,13 @@ raid_verify_complete(struct raid_verify_ctx *c, int rc)
+ 			c->raid_bdev->verify_clean_lba = 0;
+ 		} else {
+ 			verified = raid_verify_covers(c);
++			if (verified && c->scan) {
++				/* Evariops 0115: those met since it started stay */
++				__atomic_fetch_sub(&c->raid_bdev->content_doubts,
++						   c->raid_bdev->verify_clean_doubts,
++						   __ATOMIC_RELAXED);
++				c->raid_bdev->verify_clean_doubts = 0;
++			}
+ 		}
+ 	}
+ 	/* Evariops 0034: release the single-flight claim HERE — the one terminal every
+@@ -980,6 +987,8 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 		raid_bdev->verify_clean_lba = 0;
+ 		raid_bdev->verify_clean_version = c->membership_version;
+ 		raid_bdev->verify_clean_legs = c->num_legs;
++		raid_bdev->verify_clean_doubts = __atomic_load_n(&raid_bdev->content_doubts,
++							 __ATOMIC_RELAXED);
+ 	}
+ 	c->syndrome = syndrome;
+ 	c->strip_blocks = strip_blocks;
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index d9d476a..edb9114 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -102,9 +102,13 @@ ut_raid_submit_request_defered_cb(struct spdk_bdev_io *bdev_io, bool success, vo
+ 	raid_bdev_io_complete(raid_io, success ? SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_FAILED);
+ }
+ 
++/* Evariops 0115: a member has no room for the writes, which the others take or not. */
++static bool g_ut_member_full;
++
+ static inline void
+ ut_raid_submit_request(struct raid_bdev_io *raid_io)
+ {
++	raid_io->enospc = g_ut_member_full;
+ 	if (g_bdev_io_defer_completion) {
+ 		struct spdk_bdev_io *bdev_io = spdk_bdev_io_from_ctx(raid_io);
+ 
+@@ -5054,6 +5058,98 @@ test_raid_rebuild_outcome_counts_what_its_verify_repaired(void)
+ 	ut_verify_teardown();
+ }
+ 
++/* Evariops 0115: what bdev_raid_get_bdevs answers of the raid under this name. */
++static uint64_t
++ut_raid_value(struct raid_bdev *raid_bdev, const char *name)
++{
++	g_ut_json_name = name;
++	g_ut_json_value = UINT64_MAX;
++	g_test_multi_raids = 1;
++	raid_bdev_write_info_json(raid_bdev, NULL);
++	g_test_multi_raids = 0;
++	g_ut_json_name = NULL;
++
++	return g_ut_json_value;
++}
++
++static void
++ut_write_to_a_full_member(struct raid_bdev *raid_bdev, struct spdk_io_channel *ch, bool taken)
++{
++	struct spdk_bdev_io *bdev_io;
++
++	bdev_io = calloc(1, sizeof(struct spdk_bdev_io) + sizeof(struct raid_bdev_io));
++	SPDK_CU_ASSERT_FATAL(bdev_io != NULL);
++	bdev_io_initialize(bdev_io, ch, &raid_bdev->bdev, 0, 1, SPDK_BDEV_IO_TYPE_WRITE);
++	g_child_io_status_flag = taken;
++	g_ut_member_full = true;
++	raid_bdev_submit_request(ch, bdev_io);
++	g_ut_member_full = false;
++	g_child_io_status_flag = true;
++	bdev_io_cleanup(bdev_io);
++}
++
++/* Evariops 0115: the raid says that its members may differ, for the control plane to have it
++ * verified: after a write that one of them had no room for and another took, and after a rebuild
++ * that repaired what its sample met. A verify of the whole raid that finds them alike ends the
++ * doubts there were when it started. */
++static void
++test_raid_tells_that_its_members_may_differ(void)
++{
++	const uint64_t half = UT_VERIFY_CHUNKS / 2 * UT_VERIFY_CHUNK_BLOCKS;
++	struct raid_bdev *raid_bdev;
++	struct spdk_io_channel *ch;
++	int rc;
++
++	raid_bdev = ut_verify_setup(2);
++	ch = spdk_get_io_channel(raid_bdev);
++	SPDK_CU_ASSERT_FATAL(ch != NULL);
++	CU_ASSERT(ut_raid_value(raid_bdev, "content_doubts") == 0);
++
++	/* none took it: they are still alike */
++	ut_write_to_a_full_member(raid_bdev, ch, false);
++	CU_ASSERT(ut_raid_value(raid_bdev, "content_doubts") == 0);
++	ut_write_to_a_full_member(raid_bdev, ch, true);
++	CU_ASSERT(ut_raid_value(raid_bdev, "content_doubts") == 1);
++
++	/* a part of the raid, or legs that differ, end no doubt */
++	ut_verify_ranges(half, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(ut_raid_value(raid_bdev, "content_doubts") == 1);
++	g_ut_base_diverges = spdk_bdev_get_by_name("Nvme1n1");
++	g_ut_base_diverges_from = 0;
++	ut_verify_ranges(0, 0, &rc);
++	g_ut_base_diverges = NULL;
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(ut_raid_value(raid_bdev, "content_doubts") == 1);
++
++	/* one that comes during the scan is not one the scan answers */
++	ut_verify_ranges(0, half, &rc);
++	CU_ASSERT(rc == 0);
++	ut_write_to_a_full_member(raid_bdev, ch, true);
++	CU_ASSERT(ut_raid_value(raid_bdev, "content_doubts") == 2);
++	ut_verify_ranges(half, 0, &rc);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(ut_raid_value(raid_bdev, "content_doubts") == 1);
++	ut_verify_ranges(0, 0, &rc);
++	CU_ASSERT(ut_raid_value(raid_bdev, "content_doubts") == 0);
++	spdk_put_io_channel(ch);
++	poll_app_thread();
++
++	/* a rebuild whose verify phase repaired a window */
++	ut_leg_joins_write_only("Nvme2n1");
++	g_ut_base_diverges = spdk_bdev_get_by_name("Nvme2n1");
++	g_ut_base_heals = true;
++	CU_ASSERT(ut_seeded_rebuild("Nvme2n1", "rebuild-ut") == 0);
++	poll_app_thread();
++	ut_run_process(raid_bdev);
++	g_ut_base_heals = false;
++	CU_ASSERT(ut_view_serves("Nvme2n1"));
++	CU_ASSERT(ut_raid_value(raid_bdev, "content_doubts") == 1);
++	ut_verify_ranges(0, 0, &rc);
++	CU_ASSERT(ut_raid_value(raid_bdev, "content_doubts") == 0);
++	ut_verify_teardown();
++}
++
+ /* Evariops 0113: the verify phase of a rebuild waits for the bdev_io that its reads, and the copy
+  * of a window that differs, do not find: the host's I/O has them, for a while. */
+ static void
+@@ -6772,6 +6868,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_process_verify_outlives_its_source);
+ 	CU_ADD_TEST(suite, test_raid_rebuild_outcome_counts_what_its_verify_repaired);
+ 	CU_ADD_TEST(suite, test_raid_process_verify_waits_for_a_bdev_io);
++	CU_ADD_TEST(suite, test_raid_tells_that_its_members_may_differ);
+ 	CU_ADD_TEST(suite, test_raid_discovery_leaves_a_stamped_peer_to_a_create_in_view);
+ 	CU_ADD_TEST(suite, test_raid_outlives_its_superblock_writes);
+ 	CU_ADD_TEST(suite, test_raid_superblock_rpcs_flush_what_they_write);

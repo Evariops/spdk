@@ -1,0 +1,238 @@
+diff --git a/lib/init/rpc.c b/lib/init/rpc.c
+index 53ab45d..5c04aac 100644
+--- a/lib/init/rpc.c
++++ b/lib/init/rpc.c
+@@ -11,7 +11,9 @@
+ #include "spdk/log.h"
+ #include "spdk/rpc.h"
+ 
+-#define RPC_SELECT_INTERVAL	4000 /* 4ms */
++/* Evariops 0118: 1 ms, where it was 4: what each call of a chain waits for. A pass with nothing to
++ * read takes some 5 us of the app thread. */
++#define RPC_SELECT_INTERVAL	1000
+ 
+ static struct spdk_poller *g_rpc_poller = NULL;
+ 
+diff --git a/lib/jsonrpc/jsonrpc_server_tcp.c b/lib/jsonrpc/jsonrpc_server_tcp.c
+index 13ea56a..aeec051 100644
+--- a/lib/jsonrpc/jsonrpc_server_tcp.c
++++ b/lib/jsonrpc/jsonrpc_server_tcp.c
+@@ -446,6 +446,11 @@ spdk_jsonrpc_server_poll(struct spdk_jsonrpc_server *server)
+ 
+ 		if (!conn->closed) {
+ 			rc = jsonrpc_server_conn_recv(conn);
++			/* Evariops 0118: most requests are answered by the time they are read. Left
++			 * for the next pass, the answer of each one cost its caller a period more. */
++			if (rc == 0 && !conn->closed) {
++				rc = jsonrpc_server_conn_send(conn);
++			}
+ 			if (rc != 0) {
+ 				jsonrpc_server_conn_close(conn);
+ 			}
+diff --git a/test/unit/lib/jsonrpc/Makefile b/test/unit/lib/jsonrpc/Makefile
+index 834ac7a..36cd162 100644
+--- a/test/unit/lib/jsonrpc/Makefile
++++ b/test/unit/lib/jsonrpc/Makefile
+@@ -6,7 +6,7 @@
+ SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../..)
+ include $(SPDK_ROOT_DIR)/mk/spdk.common.mk
+ 
+-DIRS-y = jsonrpc_server.c jsonrpc_client.c
++DIRS-y = jsonrpc_server.c jsonrpc_server_tcp.c jsonrpc_client.c
+ 
+ .PHONY: all clean $(DIRS-y)
+ 
+diff --git a/test/unit/lib/jsonrpc/jsonrpc_server_tcp.c/Makefile b/test/unit/lib/jsonrpc/jsonrpc_server_tcp.c/Makefile
+new file mode 100644
+index 0000000..397b6c6
+--- /dev/null
++++ b/test/unit/lib/jsonrpc/jsonrpc_server_tcp.c/Makefile
+@@ -0,0 +1,11 @@
++#  SPDX-License-Identifier: BSD-3-Clause
++#  Copyright (C) 2026 Evariops.
++#  All rights reserved.
++#
++
++SPDK_ROOT_DIR := $(abspath $(CURDIR)/../../../../..)
++
++TEST_FILE = jsonrpc_server_tcp_ut.c
++SPDK_LIB_LIST = json util log
++
++include $(SPDK_ROOT_DIR)/mk/spdk.unittest.mk
+diff --git a/test/unit/lib/jsonrpc/jsonrpc_server_tcp.c/jsonrpc_server_tcp_ut.c b/test/unit/lib/jsonrpc/jsonrpc_server_tcp.c/jsonrpc_server_tcp_ut.c
+new file mode 100644
+index 0000000..ffda5b4
+--- /dev/null
++++ b/test/unit/lib/jsonrpc/jsonrpc_server_tcp.c/jsonrpc_server_tcp_ut.c
+@@ -0,0 +1,159 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Evariops.
++ *   All rights reserved.
++ */
++
++/* Evariops 0118: the JSON-RPC server over a real socket, one pass at a time. */
++
++#include "spdk/stdinc.h"
++
++#include "spdk_internal/cunit.h"
++
++#include "jsonrpc/jsonrpc_server.c"
++#include "jsonrpc/jsonrpc_server_tcp.c"
++
++static struct spdk_jsonrpc_server *g_server;
++static int g_client;
++/* A request that its handler does not answer at once. */
++static bool g_defer;
++static struct spdk_jsonrpc_request *g_deferred;
++
++static void
++handle_request(struct spdk_jsonrpc_request *request, const struct spdk_json_val *method,
++	       const struct spdk_json_val *params)
++{
++	if (g_defer) {
++		g_deferred = request;
++		return;
++	}
++	spdk_jsonrpc_send_bool_response(request, true);
++}
++
++static void
++setup(void)
++{
++	struct sockaddr_un addr = { .sun_family = AF_UNIX };
++
++	/* an abstract name: no file is left behind */
++	snprintf(&addr.sun_path[1], sizeof(addr.sun_path) - 1, "jsonrpc_server_tcp_ut.%d", getpid());
++	g_server = spdk_jsonrpc_server_listen(AF_UNIX, 0, (struct sockaddr *)&addr, sizeof(addr),
++					      handle_request);
++	SPDK_CU_ASSERT_FATAL(g_server != NULL);
++	g_client = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
++	SPDK_CU_ASSERT_FATAL(g_client >= 0);
++	SPDK_CU_ASSERT_FATAL(connect(g_client, (struct sockaddr *)&addr, sizeof(addr)) == 0);
++	g_defer = false;
++	g_deferred = NULL;
++}
++
++static void
++teardown(void)
++{
++	close(g_client);
++	/* the server learns of it, and lets go of the connection */
++	spdk_jsonrpc_server_poll(g_server);
++	spdk_jsonrpc_server_poll(g_server);
++	CU_ASSERT(TAILQ_EMPTY(&g_server->conns));
++	spdk_jsonrpc_server_shutdown(g_server);
++}
++
++static void
++client_sends(const char *text)
++{
++	CU_ASSERT(send(g_client, text, strlen(text), 0) == (ssize_t)strlen(text));
++}
++
++/* How many answers the client has by now. */
++static int
++client_answers(void)
++{
++	char buf[4096], *at = buf;
++	int answers = 0;
++	ssize_t rc;
++
++	rc = recv(g_client, buf, sizeof(buf) - 1, 0);
++	buf[spdk_max(rc, 0)] = '\0';
++	while ((at = strstr(at, "\"result\"")) != NULL) {
++		answers++;
++		at++;
++	}
++
++	return answers;
++}
++
++#define REQUEST "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\"}"
++
++/* What a request asks is answered in the pass that reads it, however many come at once. */
++static void
++test_answer_in_the_same_pass(void)
++{
++	setup();
++	client_sends(REQUEST);
++	spdk_jsonrpc_server_poll(g_server);
++	CU_ASSERT(client_answers() == 1);
++
++	client_sends(REQUEST REQUEST REQUEST);
++	spdk_jsonrpc_server_poll(g_server);
++	CU_ASSERT(client_answers() == 3);
++
++	/* a request in two parts */
++	client_sends("{\"jsonrpc\":\"2.0\",\"id\":1,");
++	spdk_jsonrpc_server_poll(g_server);
++	CU_ASSERT(client_answers() == 0);
++	client_sends("\"method\":\"m\"}");
++	spdk_jsonrpc_server_poll(g_server);
++	CU_ASSERT(client_answers() == 1);
++
++	teardown();
++}
++
++/* One answered later leaves with the pass that follows its answer. */
++static void
++test_answer_given_later(void)
++{
++	setup();
++	g_defer = true;
++	client_sends(REQUEST);
++	spdk_jsonrpc_server_poll(g_server);
++	SPDK_CU_ASSERT_FATAL(g_deferred != NULL);
++	spdk_jsonrpc_server_poll(g_server);
++	CU_ASSERT(client_answers() == 0);
++	spdk_jsonrpc_send_bool_response(g_deferred, true);
++	spdk_jsonrpc_server_poll(g_server);
++	CU_ASSERT(client_answers() == 1);
++	teardown();
++}
++
++/* A client that leaves while its request is under way: the answer has nowhere to go. */
++static void
++test_client_leaves_before_the_answer(void)
++{
++	setup();
++	g_defer = true;
++	client_sends(REQUEST);
++	spdk_jsonrpc_server_poll(g_server);
++	SPDK_CU_ASSERT_FATAL(g_deferred != NULL);
++	close(g_client);
++	spdk_jsonrpc_server_poll(g_server);
++	spdk_jsonrpc_send_bool_response(g_deferred, true);
++	g_client = -1;
++	teardown();
++}
++
++int
++main(int argc, char **argv)
++{
++	CU_pSuite suite = NULL;
++	unsigned int num_failures;
++
++	CU_initialize_registry();
++	suite = CU_add_suite("jsonrpc_server_tcp", NULL, NULL);
++	CU_ADD_TEST(suite, test_answer_in_the_same_pass);
++	CU_ADD_TEST(suite, test_answer_given_later);
++	CU_ADD_TEST(suite, test_client_leaves_before_the_answer);
++
++	num_failures = spdk_ut_run_tests(argc, argv, NULL);
++	CU_cleanup_registry();
++
++	return num_failures;
++}
+diff --git a/test/unit/unittest.sh b/test/unit/unittest.sh
+index 6609b8a..b6daf7c 100755
+--- a/test/unit/unittest.sh
++++ b/test/unit/unittest.sh
+@@ -76,6 +76,7 @@ function unittest_json() {
+ 	$valgrind $testdir/lib/json/json_util.c/json_util_ut
+ 	$valgrind $testdir/lib/json/json_write.c/json_write_ut
+ 	$valgrind $testdir/lib/jsonrpc/jsonrpc_server.c/jsonrpc_server_ut
++	$valgrind $testdir/lib/jsonrpc/jsonrpc_server_tcp.c/jsonrpc_server_tcp_ut
+ }
+ 
+ function unittest_rpc() {

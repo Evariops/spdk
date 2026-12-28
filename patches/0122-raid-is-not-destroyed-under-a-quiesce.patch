@@ -1,0 +1,251 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 1306796..640d68d 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -2137,10 +2137,39 @@ _raid_bdev_unregistering_cont(void *ctx)
+ {
+ 	struct raid_bdev *raid_bdev = ctx;
+ 
++	/* Evariops 0122: closed under a quiesce, the raid would be destroyed with its whole range
++	 * locked, and the unquiesce would come to a raid that is gone. A shutdown gets here while
++	 * the members leave: the bdev layer unregisters every bdev, the raid too. */
++	if (raid_bdev->num_holds > 0) {
++		raid_bdev->close_waits = true;
++		return;
++	}
++
+ 	spdk_bdev_close(raid_bdev->self_desc);
+ 	raid_bdev->self_desc = NULL;
+ }
+ 
++static void
++raid_bdev_hold(struct raid_bdev *raid_bdev)
++{
++	assert(spdk_get_thread() == spdk_thread_get_app_thread());
++
++	raid_bdev->num_holds++;
++}
++
++static void
++raid_bdev_release(struct raid_bdev *raid_bdev)
++{
++	assert(spdk_get_thread() == spdk_thread_get_app_thread());
++	assert(raid_bdev->num_holds > 0);
++
++	raid_bdev->num_holds--;
++	if (raid_bdev->num_holds == 0 && raid_bdev->close_waits) {
++		raid_bdev->close_waits = false;
++		_raid_bdev_unregistering_cont(raid_bdev);
++	}
++}
++
+ static void
+ raid_bdev_unregistering_cont(void *ctx)
+ {
+@@ -2519,6 +2548,7 @@ raid_bdev_remove_base_bdev_on_unquiesced(void *ctx, int status)
+ 	}
+ 
+ 	raid_bdev_remove_base_bdev_done(base_info, status);
++	raid_bdev_release(raid_bdev);
+ }
+ 
+ static void
+@@ -2568,13 +2598,15 @@ static void
+ raid_bdev_remove_base_bdev_failed_unquiesced(void *ctx, int status)
+ {
+ 	struct raid_base_bdev_info *base_info = ctx;
++	struct raid_bdev *raid_bdev = base_info->raid_bdev;
+ 
+ 	if (status != 0) {
+ 		SPDK_ERRLOG("Failed to unquiesce raid bdev %s: %s\n",
+-			    base_info->raid_bdev->bdev.name, spdk_strerror(-status));
++			    raid_bdev->bdev.name, spdk_strerror(-status));
+ 	}
+ 
+ 	raid_bdev_remove_base_bdev_done(base_info, base_info->remove_sb_status);
++	raid_bdev_release(raid_bdev);
+ }
+ 
+ static void
+@@ -2690,6 +2722,7 @@ raid_bdev_remove_base_bdev_on_quiesced(void *ctx, int status)
+ 		SPDK_ERRLOG("Failed to quiesce raid bdev %s: %s\n",
+ 			    raid_bdev->bdev.name, spdk_strerror(-status));
+ 		raid_bdev_remove_base_bdev_done(base_info, status);
++		raid_bdev_release(raid_bdev);
+ 		return;
+ 	}
+ 
+@@ -2748,10 +2781,16 @@ raid_bdev_remove_base_bdev_on_quiesced(void *ctx, int status)
+ static int
+ raid_bdev_remove_base_bdev_quiesce(struct raid_base_bdev_info *base_info)
+ {
+-	assert(spdk_get_thread() == spdk_thread_get_app_thread());
++	struct raid_bdev *raid_bdev = base_info->raid_bdev;
++	int rc;
+ 
+-	return spdk_bdev_quiesce(&base_info->raid_bdev->bdev, &g_raid_if,
+-				 raid_bdev_remove_base_bdev_on_quiesced, base_info);
++	raid_bdev_hold(raid_bdev);
++	rc = spdk_bdev_quiesce(&raid_bdev->bdev, &g_raid_if,
++			       raid_bdev_remove_base_bdev_on_quiesced, base_info);
++	if (rc != 0) {
++		raid_bdev_release(raid_bdev);
++	}
++	return rc;
+ }
+ 
+ struct raid_bdev_process_base_bdev_remove_ctx {
+@@ -3545,6 +3584,14 @@ _raid_bdev_process_finish_done(void *ctx)
+ 	spdk_thread_exit(spdk_get_thread());
+ }
+ 
++/* On the app thread, once the process has nothing left to ask of the raid. */
++static void
++raid_bdev_process_finish_last(struct raid_bdev_process *process)
++{
++	raid_bdev_release(process->raid_bdev);
++	spdk_thread_send_msg(process->thread, _raid_bdev_process_finish_done, process);
++}
++
+ static void
+ raid_bdev_process_finish_target_removed(void *ctx, int status)
+ {
+@@ -3569,7 +3616,7 @@ raid_bdev_process_finish_target_removed(void *ctx, int status)
+ 			       process->raid_bdev->bdev.name, raid_bdev_process_to_str(process->type));
+ 	}
+ 
+-	spdk_thread_send_msg(process->thread, _raid_bdev_process_finish_done, process);
++	raid_bdev_process_finish_last(process);
+ }
+ 
+ static void
+@@ -3590,7 +3637,7 @@ raid_bdev_process_finish_unquiesced(void *ctx, int status)
+ 		return;
+ 	}
+ 
+-	spdk_thread_send_msg(process->thread, _raid_bdev_process_finish_done, process);
++	raid_bdev_process_finish_last(process);
+ }
+ 
+ static void
+@@ -3705,6 +3752,8 @@ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ 		return;
+ 	}
+ 
++	/* Evariops 0122: no longer the raid's, the process still has it to unquiesce */
++	raid_bdev_hold(raid_bdev);
+ 	raid_bdev->process = NULL;
+ 	__atomic_store_n(&raid_bdev->channel_process, NULL, __ATOMIC_RELEASE);
+ 	process->target->is_process_target = false;
+@@ -5230,6 +5279,7 @@ raid_bdev_skip_rebuild_unquiesced(void *ctx, int status)
+ 		sr_ctx->cb_fn(sr_ctx->cb_ctx, 0);
+ 	}
+ 	free(sr_ctx);
++	raid_bdev_release(raid_bdev);
+ }
+ 
+ /* Unwind path for a reactor that failed to open the member's channel: close
+@@ -5242,6 +5292,7 @@ raid_bdev_skip_rebuild_fail_unquiesced(void *ctx, int status)
+ {
+ 	struct skip_rebuild_ctx *sr_ctx = ctx;
+ 	struct raid_base_bdev_info *base_info = sr_ctx->base_info;
++	struct raid_bdev *raid_bdev = base_info->raid_bdev;
+ 
+ 	(void)status;
+ 	_raid_bdev_remove_base_bdev(base_info, NULL, NULL);
+@@ -5249,6 +5300,7 @@ raid_bdev_skip_rebuild_fail_unquiesced(void *ctx, int status)
+ 		sr_ctx->cb_fn(sr_ctx->cb_ctx, sr_ctx->err);
+ 	}
+ 	free(sr_ctx);
++	raid_bdev_release(raid_bdev);
+ }
+ 
+ static void
+@@ -5362,6 +5414,7 @@ raid_bdev_skip_rebuild_quiesced(void *ctx, int status)
+ 			sr_ctx->cb_fn(sr_ctx->cb_ctx, status);
+ 		}
+ 		free(sr_ctx);
++		raid_bdev_release(raid_bdev);
+ 		return;
+ 	}
+ 
+@@ -5488,6 +5541,7 @@ raid_bdev_configure_base_bdev_cont(struct raid_base_bdev_info *base_info)
+ 				sr_ctx->cb_fn = base_info->configure_cb;
+ 				sr_ctx->cb_ctx = base_info->configure_cb_ctx;
+ 				base_info->configure_cb = NULL;
++				raid_bdev_hold(raid_bdev);
+ 				rc = spdk_bdev_quiesce(&raid_bdev->bdev, &g_raid_if,
+ 						       raid_bdev_skip_rebuild_quiesced, sr_ctx);
+ 				if (rc != 0) {
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 1df3935..02ec07f 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -373,6 +373,12 @@ struct raid_bdev {
+ 	 * told to the channels there are. Atomic: a channel is created on any thread. */
+ 	struct raid_bdev_process	*channel_process;
+ 
++	/* Evariops 0122: how many whole-raid quiesces are standing or on their way (a member that
++	 * leaves, one that joins with skip_rebuild, a process that ends), and whether the raid is to
++	 * be closed once there are none. App thread. */
++	uint32_t			num_holds;
++	bool				close_waits;
++
+ 	/* Evariops 0023: how much this raid has served in degraded mode. Written
+ 	 * on the raid5f I/O paths with relaxed atomics, read by get_bdevs. The
+ 	 * slots are level-agnostic so other levels can feed them. 0 = never. */
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index edb9114..a0963fc 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -5768,6 +5768,7 @@ test_raid_member_that_missed_a_write_is_not_promoted(void)
+ 			sr_ctx = calloc(1, sizeof(*sr_ctx));
+ 			SPDK_CU_ASSERT_FATAL(sr_ctx != NULL);
+ 			sr_ctx->base_info = &raid_bdev->base_bdev_info[1];
++			raid_bdev_hold(raid_bdev);
+ 			raid_bdev_skip_rebuild_unquiesced(sr_ctx, 0);
+ 		} else {
+ 			raid_bdev_process_finish_write_sb(raid_bdev);
+@@ -5784,6 +5785,34 @@ test_raid_member_that_missed_a_write_is_not_promoted(void)
+ 	}
+ }
+ 
++/* Evariops 0122: a raid that the bdev layer unregisters while a member leaves is closed, and so
++ * destroyed, once its I/O has been released, not before. */
++static void
++test_raid_is_not_closed_under_a_quiesce(void)
++{
++	const char *const both[] = { "Nvme0n1", "Nvme1n1" };
++	struct raid_bdev *raid_bdev;
++
++	ut_view_setup();
++	g_ut_alloc_superblock = true;
++	create_base_bdevs(0);
++	SPDK_CU_ASSERT_FATAL(ut_view_create(5, "incarnation-1", both, 2, 0) == 0);
++	raid_bdev = ut_view_raid_online(2);
++	SPDK_CU_ASSERT_FATAL(raid_bdev->self_desc != NULL);
++
++	g_ut_hold_quiesce = true;
++	raid_bdev_fail_base_bdev(&raid_bdev->base_bdev_info[1]);
++	CU_ASSERT(g_ut_num_held_quiesces == 1);
++	raid_bdev_unregistering_cont(raid_bdev);
++	poll_app_thread();
++	CU_ASSERT(raid_bdev->self_desc != NULL);
++
++	ut_quiesces_complete();
++	CU_ASSERT(raid_bdev->num_holds == 0);
++	CU_ASSERT(raid_bdev->self_desc == NULL);
++	ut_view_teardown();
++}
++
+ /* Evariops 0079: the read preference names one configured member of a raid1, and
+  * leaves with it. The suite's own module stands in for raid1. */
+ static void
+@@ -6881,6 +6910,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_write_held_while_a_miss_is_counted_does_not_fail);
+ 	CU_ADD_TEST(suite, test_raid_write_two_members_missed_is_acknowledged);
+ 	CU_ADD_TEST(suite, test_raid_member_that_missed_a_write_is_not_promoted);
++	CU_ADD_TEST(suite, test_raid_is_not_closed_under_a_quiesce);
+ 	CU_ADD_TEST(suite, test_raid1_read_preference_names_one_configured_member);
+ 	CU_ADD_TEST(suite, test_raid1_whose_last_member_with_the_data_leaves_stops_serving);
+ 	CU_ADD_TEST(suite, test_raid1_rebuild_stops_with_the_last_member_with_the_data);

@@ -6,8 +6,9 @@
 #
 # Run from the root of an SPDK tree that is already built (the image's builder
 # stage). Builds and runs the upstream unit-test suites the patch series owes
-# (unit-tests.map says which suites a patched file names), and every suite of the
-# out-of-tree modules (module/bdev/<module>/ut).
+# (unit-tests.map says which suites a patched file names), every suite of the
+# out-of-tree modules (module/bdev/<module>/ut), and every suite of this repository
+# (its test/, copied to test/evariops/ of the tree).
 #
 # The suites are compiled against the libraries of that build: SPDK is not
 # built a second time. Each suite is built from its own leaf directory, because
@@ -101,6 +102,22 @@ for m in cbt tier; do
 	fi
 done
 
+# ── The suites of this repository, and the lines they answer for (ut_faults.h) ──
+for f in test/evariops/unit/*/*_ut.c; do
+	[[ -f "${f}" ]] || {
+		echo "FATAL: this tree has no suite in test/evariops/unit" >&2
+		exit 1
+	}
+	owed+=("$(dirname "${f}")")
+done
+UT_FAULTS_FORK_LINES="$(mktemp)"
+export UT_FAULTS_FORK_LINES
+bash test/evariops/unit/fork-lines.sh > "${UT_FAULTS_FORK_LINES}"
+if [[ ! -s "${UT_FAULTS_FORK_LINES}" ]]; then
+	echo "FATAL: nothing differs from upstream in this tree: whose lines are to be tested?" >&2
+	exit 1
+fi
+
 suites=()
 while IFS= read -r s; do
 	suites+=("${s}")
@@ -127,15 +144,35 @@ for s in "${suites[@]}"; do
 	fi
 done
 
-# ── Run ──
+# ── Run, side by side: each one is a process of its own, that no other knows of ──
+binary_of() {
+	local src
+	src="$(find "$1" -maxdepth 1 -name '*_ut.c' | head -n 1)"
+	echo "${src%.c}"
+}
+
 for s in "${suites[@]}"; do
-	src="$(find "${s}" -maxdepth 1 -name '*_ut.c' | head -n 1)"
-	if [[ -z "${src}" ]]; then
+	bin="$(binary_of "${s}")"
+	[[ -x "${bin}" ]] || continue
+	while (($(jobs -rp | wc -l) >= $(nproc))); do
+		wait -n || true
+	done
+	(
+		start=${SECONDS}
+		rc=0
+		timeout "${UNIT_TEST_TIMEOUT:-600}" "${bin}" > "${logs}/${s//\//_}.log" 2>&1 || rc=$?
+		echo "${rc} $((SECONDS - start))" > "${logs}/${s//\//_}.rc"
+	) &
+done
+wait
+
+for s in "${suites[@]}"; do
+	bin="$(binary_of "${s}")"
+	log="${logs}/${s//\//_}.log"
+	if [[ -z "${bin}" ]]; then
 		echo "FATAL: ${s} holds no *_ut.c" >&2
 		exit 1
 	fi
-	bin="${src%.c}"
-	log="${logs}/${s//\//_}.log"
 	if [[ ! -x "${bin}" ]]; then
 		# A build that failed is reported above; a build that "succeeded"
 		# without its binary (a skip) is reported here.
@@ -145,12 +182,12 @@ for s in "${suites[@]}"; do
 		}
 		continue
 	fi
-	start=${SECONDS}
-	if timeout "${UNIT_TEST_TIMEOUT:-600}" "${bin}" > "${log}" 2>&1; then
-		echo "PASS ${s} ($((SECONDS - start)) s)"
+	read -r rc seconds < "${logs}/${s//\//_}.rc"
+	if ((rc == 0)); then
+		echo "PASS ${s} (${seconds} s)"
 		grep -E '^\s+(suites|tests|asserts)\s' "${log}" | sed 's/^/     /' || true
 	else
-		echo "FAIL ${s} ($((SECONDS - start)) s)"
+		echo "FAIL ${s} (exit ${rc}, ${seconds} s)"
 		tail -n 80 "${log}" | sed 's/^/     /'
 		failed+=("${s}")
 	fi

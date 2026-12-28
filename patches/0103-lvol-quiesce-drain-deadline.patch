@@ -1,0 +1,560 @@
+diff --git a/include/spdk/bdev_module.h b/include/spdk/bdev_module.h
+index b56380c..87bc273 100644
+--- a/include/spdk/bdev_module.h
++++ b/include/spdk/bdev_module.h
+@@ -1968,6 +1968,21 @@ int spdk_bdev_unquiesce_range(struct spdk_bdev *bdev, struct spdk_bdev_module *m
+ 			      uint64_t offset, uint64_t length,
+ 			      spdk_bdev_quiesce_cb cb_fn, void *cb_arg);
+ 
++/**
++ * Evariops 0103: give up a quiesce whose callback has not been called yet, because an I/O to its
++ * range does not complete. The I/O it held is submitted, and its callback gets -ECANCELED; or 0,
++ * if the quiesce was obtained meanwhile, and the range is then to be unquiesced.
++ *
++ * \param bdev Block device.
++ * \param module The module that registered the bdev.
++ * \param offset The offset given to spdk_bdev_quiesce_range(), in blocks.
++ * \param length The length given to spdk_bdev_quiesce_range(), in blocks.
++ *
++ * \return 0 if the quiesce is being given up, -ENOENT if none waits for that range.
++ */
++int spdk_bdev_quiesce_range_cancel(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
++				   uint64_t offset, uint64_t length);
++
+ /* Evariops 0008: channel-owned LBA range lock. The lock is granted once in-flight
+  * I/O has drained; new I/O overlapping [offset, offset + length) is queued and
+  * replayed at unlock. The owning channel is exempt: an I/O submitted on ch whose
+diff --git a/lib/bdev/bdev.c b/lib/bdev/bdev.c
+index 07200a4..09cae86 100644
+--- a/lib/bdev/bdev.c
++++ b/lib/bdev/bdev.c
+@@ -10792,32 +10792,60 @@ struct locked_lba_range_ctx {
+ 	struct spdk_io_channel		*ch_ref;
+ 	lock_range_cb			cb_fn;
+ 	void				*cb_arg;
++	int				status;
++	/* Evariops 0103: under the bdev's lock. A lock that was obtained can no longer be given up. */
++	bool				cancelled;
++	bool				obtained;
+ };
+ 
++static void bdev_unlock_lba_range_get_channel(struct spdk_bdev_channel_iter *i,
++		struct spdk_bdev *bdev, struct spdk_io_channel *ch, void *_ctx);
++static void bdev_unlock_lba_range_cb(struct spdk_bdev *bdev, void *_ctx, int status);
++
+ static void
+ bdev_lock_error_cleanup_cb(struct spdk_bdev *bdev, void *_ctx, int status)
+ {
+ 	struct locked_lba_range_ctx *ctx = _ctx;
+ 
+-	ctx->cb_fn(&ctx->range, ctx->cb_arg, -ENOMEM);
+-	free(ctx);
++	bdev_unlock_lba_range_cb(bdev, ctx, ctx->status);
+ }
+ 
+-static void bdev_unlock_lba_range_get_channel(struct spdk_bdev_channel_iter *i,
+-		struct spdk_bdev *bdev, struct spdk_io_channel *ch, void *_ctx);
++static bool
++bdev_lock_lba_range_cancelled(struct spdk_bdev *bdev, struct locked_lba_range_ctx *ctx)
++{
++	bool cancelled;
++
++	spdk_spin_lock(&bdev->internal.spinlock);
++	cancelled = ctx->cancelled;
++	spdk_spin_unlock(&bdev->internal.spinlock);
++	return cancelled;
++}
+ 
+ static void
+ bdev_lock_lba_range_cb(struct spdk_bdev *bdev, void *_ctx, int status)
+ {
+ 	struct locked_lba_range_ctx *ctx = _ctx;
+ 
+-	if (status == -ENOMEM) {
+-		/* One of the channels could not allocate a range object.
++	spdk_spin_lock(&bdev->internal.spinlock);
++	if (status == 0 && ctx->cancelled) {
++		status = -ECANCELED;
++	}
++	if (status != 0) {
++		/* Evariops 0103: the bdev's list kept the range of a lock that failed, then freed. */
++		TAILQ_REMOVE(&bdev->internal.locked_ranges, &ctx->range, tailq);
++	} else {
++		ctx->obtained = true;
++	}
++	spdk_spin_unlock(&bdev->internal.spinlock);
++
++	if (status != 0) {
++		/* One of the channels could not allocate a range object, or the lock was given up.
+ 		 * So we have to go back and clean up any ranges that were
+ 		 * allocated successfully before we return error status to
+ 		 * the caller.  We can reuse the unlock function to do that
+ 		 * clean up.
+ 		 */
++		ctx->status = status;
+ 		spdk_bdev_for_each_channel(bdev, bdev_unlock_lba_range_get_channel, ctx,
+ 					   bdev_lock_error_cleanup_cb);
+ 		return;
+@@ -10849,6 +10877,7 @@ bdev_lock_lba_range_check_io(void *_i)
+ 	struct locked_lba_range_ctx *ctx = i->ctx;
+ 	struct lba_range *range = ctx->current_range;
+ 	struct spdk_bdev_io *bdev_io;
++	bool cancelled = bdev_lock_lba_range_cancelled(ctx->range.bdev, ctx);
+ 
+ 	spdk_poller_unregister(&ctx->poller);
+ 
+@@ -10857,6 +10886,9 @@ bdev_lock_lba_range_check_io(void *_i)
+ 	 * are completed.
+ 	 */
+ 	TAILQ_FOREACH(bdev_io, &ch->io_submitted, internal.ch_link) {
++		if (cancelled) {
++			break;
++		}
+ 		if (bdev_io_range_is_locked(bdev_io, range)) {
+ 			if (ctx->ch_ref == NULL) {
+ 				/* Take another reference to ch to prevent it getting freed while
+@@ -10874,7 +10906,7 @@ bdev_lock_lba_range_check_io(void *_i)
+ 		ctx->ch_ref = NULL;
+ 	}
+ 
+-	spdk_bdev_for_each_channel_continue(i, 0);
++	spdk_bdev_for_each_channel_continue(i, cancelled ? -ECANCELED : 0);
+ 	return SPDK_POLLER_BUSY;
+ }
+ 
+@@ -11300,6 +11332,46 @@ spdk_bdev_unquiesce_range(struct spdk_bdev *bdev, struct spdk_bdev_module *modul
+ 	return _spdk_bdev_quiesce(bdev, module, offset, length, cb_fn, cb_arg, true);
+ }
+ 
++static struct locked_lba_range_ctx *
++bdev_find_unobtained_quiesce(lba_range_tailq_t *ranges, uint64_t offset, uint64_t length)
++{
++	struct locked_lba_range_ctx *ctx;
++	struct lba_range *range;
++
++	TAILQ_FOREACH(range, ranges, tailq) {
++		ctx = SPDK_CONTAINEROF(range, struct locked_lba_range_ctx, range);
++		if (range->quiesce && !ctx->obtained && range->offset == offset &&
++		    range->length == length) {
++			return ctx;
++		}
++	}
++	return NULL;
++}
++
++int
++spdk_bdev_quiesce_range_cancel(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
++			       uint64_t offset, uint64_t length)
++{
++	struct locked_lba_range_ctx *ctx;
++
++	if (module != bdev->module) {
++		SPDK_ERRLOG("Bdev does not belong to specified module.\n");
++		return -EINVAL;
++	}
++
++	spdk_spin_lock(&bdev->internal.spinlock);
++	ctx = bdev_find_unobtained_quiesce(&bdev->internal.locked_ranges, offset, length);
++	if (ctx == NULL) {
++		/* It waits for another lock, and holds nothing yet: it ends as soon as its turn comes. */
++		ctx = bdev_find_unobtained_quiesce(&bdev->internal.pending_locked_ranges, offset, length);
++	}
++	if (ctx != NULL) {
++		ctx->cancelled = true;
++	}
++	spdk_spin_unlock(&bdev->internal.spinlock);
++	return ctx != NULL ? 0 : -ENOENT;
++}
++
+ /* Evariops 0008: expose the channel-owned LBA range lock already used by the
+  * COMPARE_AND_WRITE emulation. Unlike quiesce, the owning channel may keep
+  * submitting into the locked range as long as the I/O's cb_arg equals the lock's
+diff --git a/lib/bdev/spdk_bdev.map b/lib/bdev/spdk_bdev.map
+index eafa550..f865dfd 100644
+--- a/lib/bdev/spdk_bdev.map
++++ b/lib/bdev/spdk_bdev.map
+@@ -206,6 +206,7 @@
+ 	spdk_bdev_lock_lba_range;
+ 	spdk_bdev_unlock_lba_range;
+ 	spdk_bdev_unquiesce_range;
++	spdk_bdev_quiesce_range_cancel;
+ 	spdk_bdev_io_hide_metadata;
+ 	spdk_bdev_desc_hide_metadata;
+ 	spdk_bdev_io_get_block_size;
+diff --git a/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c b/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
+index 5b06f4d..740ed91 100644
+--- a/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
+@@ -17,6 +17,11 @@
+  * unquiesce must not leave the volume's I/O waiting forever. Past it the lvol is
+  * unquiesced, and the expiry is logged; the unquiesce that comes late answers
+  * -ENOENT, which tells the caller its cut may not hold.
++ *
++ * Evariops 0103: the ttl is the deadline of the wait for the I/O in flight too. One that does not
++ * complete held all the volume's other I/O for as long, whatever ttl was asked: past it the
++ * quiesce is given up and answers -ETIMEDOUT. An unquiesce that comes first gives it up as well
++ * (-ECANCELED), and answers -ENOENT, for nothing was ever held.
+  */
+ 
+ #include "spdk/rpc.h"
+@@ -37,6 +42,7 @@ struct lvol_quiesce {
+ 	/* Evariops 0093: a quiesce is released by the exact range it was taken with. With the size
+ 	 * the volume had taken since, it was not, and the volume's I/O was held for ever. */
+ 	uint64_t			num_blocks;
++	/* The quiesce, or the unquiesce, to answer; NULL once a quiesce was given up. */
+ 	struct spdk_jsonrpc_request	*request;
+ 	bool				held;
+ 	TAILQ_ENTRY(lvol_quiesce)	link;
+@@ -78,21 +84,17 @@ lvol_quiesce_expired_done(void *ctx, int status)
+ 	lvol_quiesce_free(q);
+ }
+ 
+-static int
+-lvol_quiesce_expired(void *ctx)
++static void
++lvol_quiesce_release(struct lvol_quiesce *q)
+ {
+-	struct lvol_quiesce *q = ctx;
+ 	struct spdk_bdev *bdev;
+ 	int rc;
+ 
+ 	spdk_poller_unregister(&q->ttl_poller);
+-	SPDK_WARNLOG("lvol %s: quiesce held past its ttl of %u ms, unquiescing (Evariops 0062)\n",
+-		     q->name, q->ttl_ms);
+-
+ 	bdev = spdk_bdev_get_by_name(q->name);
+ 	if (bdev == NULL) {
+ 		lvol_quiesce_free(q);
+-		return SPDK_POLLER_BUSY;
++		return;
+ 	}
+ 
+ 	q->held = false;
+@@ -101,6 +103,36 @@ lvol_quiesce_expired(void *ctx)
+ 	if (rc != 0) {
+ 		lvol_quiesce_expired_done(q, rc);
+ 	}
++}
++
++/* The quiesce waits for the I/O in flight. It is answered now, and rpc_bdev_lvol_quiesce_done()
++ * forgets it. */
++static void
++lvol_quiesce_give_up(struct lvol_quiesce *q, int error, const char *why)
++{
++	struct spdk_bdev *bdev = spdk_bdev_get_by_name(q->name);
++
++	SPDK_WARNLOG("lvol %s: %s (Evariops 0103)\n", q->name, why);
++	spdk_poller_unregister(&q->ttl_poller);
++	spdk_jsonrpc_send_error_response(q->request, error, why);
++	q->request = NULL;
++	if (bdev != NULL) {
++		spdk_bdev_quiesce_range_cancel(bdev, bdev->module, 0, q->num_blocks);
++	}
++}
++
++static int
++lvol_quiesce_expired(void *ctx)
++{
++	struct lvol_quiesce *q = ctx;
++
++	if (!q->held) {
++		lvol_quiesce_give_up(q, -ETIMEDOUT, "the I/O in flight did not complete within ttl_ms");
++		return SPDK_POLLER_BUSY;
++	}
++	SPDK_WARNLOG("lvol %s: quiesce held past its ttl of %u ms, unquiescing (Evariops 0062)\n",
++		     q->name, q->ttl_ms);
++	lvol_quiesce_release(q);
+ 	return SPDK_POLLER_BUSY;
+ }
+ 
+@@ -122,12 +154,20 @@ rpc_bdev_lvol_quiesce_done(void *ctx, int status)
+ 
+ 	q->request = NULL;
+ 	if (status != 0) {
+-		spdk_jsonrpc_send_error_response(request, status, spdk_strerror(-status));
++		if (request != NULL) {
++			spdk_jsonrpc_send_error_response(request, status, spdk_strerror(-status));
++		}
+ 		lvol_quiesce_free(q);
+ 		return;
+ 	}
++	if (request == NULL) {
++		/* Obtained just as it was given up: nobody will release it. */
++		lvol_quiesce_release(q);
++		return;
++	}
+ 
+ 	q->held = true;
++	spdk_poller_unregister(&q->ttl_poller);
+ 	q->ttl_poller = SPDK_POLLER_REGISTER(lvol_quiesce_expired, q, (uint64_t)q->ttl_ms * 1000);
+ 	spdk_jsonrpc_send_bool_response(request, true);
+ }
+@@ -173,6 +213,7 @@ rpc_bdev_lvol_quiesce(struct spdk_jsonrpc_request *request, const struct spdk_js
+ 	TAILQ_INSERT_TAIL(&g_lvol_quiesces, q, link);
+ 
+ 	q->num_blocks = spdk_bdev_get_num_blocks(bdev);
++	q->ttl_poller = SPDK_POLLER_REGISTER(lvol_quiesce_expired, q, (uint64_t)q->ttl_ms * 1000);
+ 	rc = spdk_bdev_quiesce_range(bdev, bdev->module, 0, q->num_blocks,
+ 				     rpc_bdev_lvol_quiesce_done, q);
+ 	if (rc != 0) {
+@@ -223,8 +264,11 @@ rpc_bdev_lvol_unquiesce(struct spdk_jsonrpc_request *request, const struct spdk_
+ 
+ 	bdev = spdk_bdev_get_by_name(req.name);
+ 	q = bdev != NULL ? lvol_quiesce_find(spdk_bdev_get_name(bdev)) : NULL;
++	if (q != NULL && !q->held && q->ttl_poller != NULL) {
++		lvol_quiesce_give_up(q, -ECANCELED, "unquiesced before the I/O in flight completed");
++	}
+ 	if (q == NULL || !q->held) {
+-		/* Never quiesced, still quiescing, or released at the end of its ttl. */
++		/* Never quiesced, given up, or released at the end of its ttl. */
+ 		spdk_jsonrpc_send_error_response(request, -ENOENT, "lvol is not quiesced");
+ 		goto cleanup;
+ 	}
+diff --git a/test/unit/lib/bdev/mt/bdev.c/bdev_ut.c b/test/unit/lib/bdev/mt/bdev.c/bdev_ut.c
+index 47d84fc..7bcdfc1 100644
+--- a/test/unit/lib/bdev/mt/bdev.c/bdev_ut.c
++++ b/test/unit/lib/bdev/mt/bdev.c/bdev_ut.c
+@@ -2849,6 +2849,101 @@ bdev_unregister_open_qos_data_race(void)
+ 	teardown_test();
+ }
+ 
++static void
++ut_quiesce_status(void *ctx, int status)
++{
++	*(int *)ctx = status;
++}
++
++/*
++ * Evariops 0103: an I/O in flight never completes. The quiesce that waits for it is given up: the
++ * I/O submitted since runs on every channel, and another quiesce can be asked.
++ */
++static void
++bdev_quiesce_cancel(void)
++{
++	struct spdk_bdev *bdev;
++	struct spdk_io_channel *io_ch[2];
++	struct spdk_bdev_channel *channel[2];
++	enum spdk_bdev_io_status io_status[2];
++	int status, waiting, i, rc;
++
++	setup_test();
++	bdev = &g_bdev.bdev;
++	for (i = 0; i < 2; i++) {
++		set_thread(i);
++		io_ch[i] = spdk_bdev_get_io_channel(g_desc);
++		SPDK_CU_ASSERT_FATAL(io_ch[i] != NULL);
++		channel[i] = spdk_io_channel_get_ctx(io_ch[i]);
++	}
++
++	/* The first channel is quiesced when the second one, whose I/O is stuck, gives up. */
++	rc = spdk_bdev_write_blocks(g_desc, io_ch[1], NULL, 20, 1, io_during_io_done, &io_status[1]);
++	CU_ASSERT(rc == 0);
++	set_thread(0);
++	status = 1;
++	rc = spdk_bdev_quiesce(bdev, &bdev_ut_if, ut_quiesce_status, &status);
++	CU_ASSERT(rc == 0);
++	poll_threads();
++	rc = spdk_bdev_write_blocks(g_desc, io_ch[0], NULL, 40, 1, io_during_io_done, &io_status[0]);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(!TAILQ_EMPTY(&channel[0]->io_locked));
++	spdk_delay_us(1000);
++	poll_threads();
++	CU_ASSERT(status == 1);
++
++	CU_ASSERT(spdk_bdev_quiesce_range_cancel(bdev, &bdev_ut_if, 0, 1) == -ENOENT);
++	rc = spdk_bdev_quiesce_range_cancel(bdev, &bdev_ut_if, 0, bdev->blockcnt);
++	CU_ASSERT(rc == 0);
++	spdk_delay_us(100);
++	poll_threads();
++	CU_ASSERT(status == -ECANCELED);
++	CU_ASSERT(TAILQ_EMPTY(&channel[0]->io_locked));
++	CU_ASSERT(TAILQ_EMPTY(&channel[0]->locked_ranges));
++	CU_ASSERT(TAILQ_EMPTY(&channel[1]->locked_ranges));
++	CU_ASSERT(TAILQ_EMPTY(&bdev->internal.locked_ranges));
++	CU_ASSERT(TAILQ_EMPTY(&bdev_ut_if.internal.quiesced_ranges));
++	rc = spdk_bdev_quiesce_range_cancel(bdev, &bdev_ut_if, 0, bdev->blockcnt);
++	CU_ASSERT(rc == -ENOENT);
++
++	for (i = 1; i >= 0; i--) {
++		set_thread(i);
++		CU_ASSERT(stub_complete_io(g_bdev.io_target, 1) == 1);
++	}
++	poll_threads();
++
++	/* One that was obtained is not given up, but unquiesced. */
++	status = 1;
++	rc = spdk_bdev_quiesce(bdev, &bdev_ut_if, ut_quiesce_status, &status);
++	CU_ASSERT(rc == 0);
++	poll_threads();
++	CU_ASSERT(status == 0);
++	rc = spdk_bdev_quiesce_range_cancel(bdev, &bdev_ut_if, 0, bdev->blockcnt);
++	CU_ASSERT(rc == -ENOENT);
++
++	/* One that waits for that one's end is given up when its turn comes. */
++	waiting = 1;
++	rc = spdk_bdev_quiesce_range(bdev, &bdev_ut_if, 0, 8, ut_quiesce_status, &waiting);
++	CU_ASSERT(rc == 0);
++	rc = spdk_bdev_quiesce_range_cancel(bdev, &bdev_ut_if, 0, 8);
++	CU_ASSERT(rc == 0);
++	poll_threads();
++	CU_ASSERT(waiting == 1);
++	rc = spdk_bdev_unquiesce(bdev, &bdev_ut_if, NULL, NULL);
++	CU_ASSERT(rc == 0);
++	poll_threads();
++	CU_ASSERT(waiting == -ECANCELED);
++	CU_ASSERT(TAILQ_EMPTY(&channel[0]->locked_ranges));
++	CU_ASSERT(TAILQ_EMPTY(&bdev->internal.locked_ranges));
++
++	for (i = 0; i < 2; i++) {
++		set_thread(i);
++		spdk_put_io_channel(io_ch[i]);
++	}
++	poll_threads();
++	set_thread(0);
++	teardown_test();
++}
+ 
+ int
+ main(int argc, char **argv)
+@@ -2886,6 +2981,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, reset_start_complete_race);
+ 	CU_ADD_TEST(suite, qos_bdev_open_close_data_race);
+ 	CU_ADD_TEST(suite, bdev_unregister_open_qos_data_race);
++	CU_ADD_TEST(suite, bdev_quiesce_cancel);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();
+diff --git a/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c b/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c
+index c33035b..59e6e75 100644
+--- a/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c
+@@ -56,6 +56,8 @@ static struct {
+ 	spdk_bdev_quiesce_cb	cb_fn;
+ 	void			*cb_arg;
+ 	int			status;		/* of the next quiesce */
++	bool			io_stuck;	/* an I/O in flight does not complete */
++	bool			obtained_late;	/* the quiesce is obtained as it is given up */
+ } g_ut_range;
+ 
+ static void
+@@ -75,10 +77,30 @@ spdk_bdev_quiesce_range(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+ 	g_ut_range.length = length;
+ 	g_ut_range.cb_fn = cb_fn;
+ 	g_ut_range.cb_arg = cb_arg;
+-	spdk_thread_send_msg(spdk_get_thread(), ut_range_done, NULL);
++	if (!g_ut_range.io_stuck) {
++		spdk_thread_send_msg(spdk_get_thread(), ut_range_done, NULL);
++	}
+ 	return 0;
+ }
+ 
++static void
++ut_range_given_up(void *arg)
++{
++	g_ut_range.held = false;
++	g_ut_range.cb_fn(g_ut_range.cb_arg, -ECANCELED);
++}
++
++int
++spdk_bdev_quiesce_range_cancel(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
++			       uint64_t offset, uint64_t length)
++{
++	CU_ASSERT(module == &g_ut_module);
++	CU_ASSERT(g_ut_range.held && offset == g_ut_range.offset && length == g_ut_range.length);
++	spdk_thread_send_msg(spdk_get_thread(),
++			     g_ut_range.obtained_late ? ut_range_done : ut_range_given_up, NULL);
++	return g_ut_range.obtained_late ? -ENOENT : 0;
++}
++
+ int
+ spdk_bdev_unquiesce_range(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+ 			  uint64_t offset, uint64_t length, spdk_bdev_quiesce_cb cb_fn, void *cb_arg)
+@@ -123,11 +145,9 @@ spdk_jsonrpc_send_error_response_fmt(struct spdk_jsonrpc_request *request, int e
+ 	spdk_jsonrpc_send_error_response(request, error_code, fmt);
+ }
+ 
+-/* Returns the error of the answer, 0 for a success. */
+-static int
+-ut_rpc(spdk_rpc_method_handler handler, const char *params)
++static void
++ut_rpc_start(struct spdk_jsonrpc_request *req, spdk_rpc_method_handler handler, const char *params)
+ {
+-	struct spdk_jsonrpc_request req = {};
+ 	struct spdk_json_val values[16];
+ 	char json[256];
+ 	void *end;
+@@ -135,8 +155,17 @@ ut_rpc(spdk_rpc_method_handler handler, const char *params)
+ 	snprintf(json, sizeof(json), "%s", params);
+ 	SPDK_CU_ASSERT_FATAL(spdk_json_parse(json, strlen(json), values, SPDK_COUNTOF(values), &end,
+ 					     SPDK_JSON_PARSE_FLAG_DECODE_IN_PLACE) > 0);
+-	handler(&req, values);
++	handler(req, values);
+ 	poll_threads();
++}
++
++/* Returns the error of the answer, 0 for a success. */
++static int
++ut_rpc(spdk_rpc_method_handler handler, const char *params)
++{
++	struct spdk_jsonrpc_request req = {};
++
++	ut_rpc_start(&req, handler, params);
+ 	CU_ASSERT(req.done);
+ 	return req.error;
+ }
+@@ -210,6 +239,47 @@ quiesce_survives_a_resize(void)
+ 	g_ut_range.held = false;
+ }
+ 
++/*
++ * Evariops 0103: an I/O in flight does not complete. The quiesce waited for it without a deadline,
++ * held all the I/O submitted since, and nothing could release it: not even an unquiesce.
++ */
++static void
++quiesce_that_cannot_drain_is_given_up(void)
++{
++	const char *params = "{\"name\":\"lvs/v\",\"ttl_ms\":100}";
++	struct spdk_jsonrpc_request req;
++	int late;
++
++	g_ut_range.io_stuck = true;
++	for (late = 0; late < 2; late++) {
++		g_ut_range.obtained_late = late;
++
++		req = (struct spdk_jsonrpc_request) {};
++		ut_rpc_start(&req, rpc_bdev_lvol_quiesce, params);
++		CU_ASSERT(!req.done && g_ut_range.held);
++		spdk_delay_us(99 * 1000);
++		poll_threads();
++		CU_ASSERT(!req.done && g_ut_range.held);
++		spdk_delay_us(1000);
++		poll_threads();
++		CU_ASSERT(req.done && req.error == -ETIMEDOUT);
++		CU_ASSERT(!g_ut_range.held);
++		CU_ASSERT(TAILQ_EMPTY(&g_lvol_quiesces));
++
++		req = (struct spdk_jsonrpc_request) {};
++		ut_rpc_start(&req, rpc_bdev_lvol_quiesce, params);
++		CU_ASSERT(!req.done && g_ut_range.held);
++		CU_ASSERT(UT_UNQUIESCE == -ENOENT);
++		CU_ASSERT(req.done && req.error == -ECANCELED);
++		CU_ASSERT(!g_ut_range.held);
++		CU_ASSERT(TAILQ_EMPTY(&g_lvol_quiesces));
++	}
++	g_ut_range.obtained_late = false;
++	g_ut_range.io_stuck = false;
++	CU_ASSERT(UT_QUIESCE == 0);
++	CU_ASSERT(UT_UNQUIESCE == 0);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -221,6 +291,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, quiesce_holds_until_unquiesced);
+ 	CU_ADD_TEST(suite, quiesce_ends_with_its_ttl);
+ 	CU_ADD_TEST(suite, quiesce_survives_a_resize);
++	CU_ADD_TEST(suite, quiesce_that_cannot_drain_is_given_up);
+ 
+ 	g_lvol_bdev.blockcnt = 1024;
+ 	allocate_threads(1);

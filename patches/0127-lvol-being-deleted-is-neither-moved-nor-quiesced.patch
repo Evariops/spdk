@@ -1,0 +1,128 @@
+diff --git a/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c b/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
+index c7f9649..d9d41d2 100644
+--- a/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_quiesce_rpc.c
+@@ -37,6 +37,9 @@
+ 
+ struct lvol_quiesce {
+ 	char				*name;
++	/* A volume whose deletion waits for its hosts lets no quiesce in, and a deletion that comes
++	 * later waits for the end of this one. */
++	struct spdk_bdev_desc		*desc;
+ 	struct spdk_poller		*ttl_poller;
+ 	uint32_t			ttl_ms;
+ 	/* Evariops 0093: a quiesce is released by the exact range it was taken with. With the size
+@@ -68,6 +71,9 @@ lvol_quiesce_free(struct lvol_quiesce *q)
+ {
+ 	TAILQ_REMOVE(&g_lvol_quiesces, q, link);
+ 	spdk_poller_unregister(&q->ttl_poller);
++	if (q->desc != NULL) {
++		spdk_bdev_close(q->desc);
++	}
+ 	free(q->name);
+ 	free(q);
+ }
+@@ -136,6 +142,12 @@ lvol_quiesce_expired(void *ctx)
+ 	return SPDK_POLLER_BUSY;
+ }
+ 
++static void
++lvol_quiesce_bdev_event(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *event_ctx)
++{
++	/* The descriptor is closed at the end of the quiesce. */
++}
++
+ struct rpc_lvol_quiesce {
+ 	char		*name;
+ 	uint32_t	ttl_ms;
+@@ -224,6 +236,9 @@ rpc_bdev_lvol_quiesce(struct spdk_jsonrpc_request *request, const struct spdk_js
+ 		/* Nothing would end the wait for the I/O in flight. */
+ 		rc = -ENOMEM;
+ 	} else {
++		rc = spdk_bdev_open_ext(q->name, false, lvol_quiesce_bdev_event, NULL, &q->desc);
++	}
++	if (rc == 0) {
+ 		rc = spdk_bdev_quiesce_range(bdev, bdev->module, 0, q->num_blocks,
+ 					     rpc_bdev_lvol_quiesce_done, q);
+ 	}
+diff --git a/module/bdev/lvol/vbdev_lvol_tier_rpc.c b/module/bdev/lvol/vbdev_lvol_tier_rpc.c
+index 82601c9..8f74602 100644
+--- a/module/bdev/lvol/vbdev_lvol_tier_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_tier_rpc.c
+@@ -159,6 +159,7 @@ struct relocate_ctx {
+ 	struct spdk_blob		*blob;
+ 	struct vbdev_tier		*tier;
+ 	struct spdk_bdev		*lvol_bdev;	/* quiesce target */
++	struct spdk_bdev_desc		*lvol_desc;	/* a deletion waits for us */
+ 	uint64_t			cluster_num;
+ 	uint64_t			old_lba;
+ 	uint64_t			new_lba;
+@@ -176,6 +177,9 @@ relocate_reply(struct relocate_ctx *c, int rc)
+ {
+ 	struct spdk_json_write_ctx *w;
+ 
++	if (c->lvol_desc != NULL) {
++		spdk_bdev_close(c->lvol_desc);
++	}
+ 	if (rc == 0) {
+ 		w = spdk_jsonrpc_begin_result(c->request);
+ 		spdk_json_write_object_begin(w);
+@@ -356,6 +360,12 @@ relocate_quiesced(void *cb_arg, int status)
+ 	}
+ }
+ 
++static void
++relocate_lvol_bdev_event(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *event_ctx)
++{
++	/* The descriptor is closed at the end of the relocation. */
++}
++
+ /* The blob pin is established — start the drained + frozen section. */
+ static void
+ relocate_blob_opened(void *cb_arg, struct spdk_blob *blob, int bserrno)
+@@ -369,6 +379,14 @@ relocate_blob_opened(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 	}
+ 	assert(blob == c->blob);
+ 	c->ref_held = true;
++	/* Refused if a deletion waits for the hosts of the volume: once they are gone, so is the
++	 * bdev, whatever quiesces it. */
++	rc = spdk_bdev_open_ext(spdk_bdev_get_name(c->lvol_bdev), false, relocate_lvol_bdev_event, NULL,
++				&c->lvol_desc);
++	if (rc != 0) {
++		relocate_finish(c, rc);
++		return;
++	}
+ 	/* Evariops 0093: a quiesce is released by the exact range it was taken with, and the
+ 	 * bdev may take a new size meanwhile. */
+ 	c->quiesced_blocks = spdk_bdev_get_num_blocks(c->lvol_bdev);
+diff --git a/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c b/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c
+index 59e6e75..0b60666 100644
+--- a/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol_quiesce.c/vbdev_lvol_quiesce_ut.c
+@@ -37,6 +37,26 @@ spdk_bdev_get_name(const struct spdk_bdev *bdev)
+ 	return bdev->name;
+ }
+ 
++/* Open while it is quiesced, and no longer. */
++static uint32_t g_ut_open;
++
++int
++spdk_bdev_open_ext(const char *bdev_name, bool write, spdk_bdev_event_cb_t event_cb,
++		   void *event_ctx, struct spdk_bdev_desc **desc)
++{
++	CU_ASSERT(!write && strcmp(bdev_name, g_lvol_bdev.name) == 0);
++	g_ut_open++;
++	*desc = (struct spdk_bdev_desc *)&g_ut_open;
++	return 0;
++}
++
++void
++spdk_bdev_close(struct spdk_bdev_desc *desc)
++{
++	CU_ASSERT(desc == (struct spdk_bdev_desc *)&g_ut_open && g_ut_open == 1);
++	g_ut_open--;
++}
++
+ uint64_t
+ spdk_bdev_get_num_blocks(const struct spdk_bdev *bdev)
+ {

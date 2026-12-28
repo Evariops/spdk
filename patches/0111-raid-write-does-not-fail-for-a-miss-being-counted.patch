@@ -1,0 +1,114 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 339e73c..bb56cef 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3036,19 +3036,29 @@ raid_bdev_held_write_complete(void *ctx)
+ }
+ 
+ /* Evariops 0098: answers the writes held, unless a record is still being written: a success
+- * once every miss is recorded, a failure when one cannot be. */
++ * once every miss is recorded, a failure when one cannot be.
++ * Evariops 0111: a miss that no member explains is being counted by the thread that met it, which
++ * asks again with raid_bdev_base_bdev_missed_write. */
+ static void
+ raid_bdev_answer_held_writes(struct raid_bdev *raid_bdev)
+ {
+ 	enum spdk_bdev_io_status status = SPDK_BDEV_IO_STATUS_SUCCESS;
+ 	struct raid_base_bdev_info *base_info;
+ 	struct raid_bdev_io *raid_io;
++	bool unrecorded = false;
+ 
+ 	if (__atomic_load_n(&raid_bdev->num_unrecorded_misses, __ATOMIC_ACQUIRE) != 0) {
+ 		RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+ 			if (base_info->miss_state == RAID_BASE_BDEV_MISS_RECORDING) {
+ 				return;
+ 			}
++			if (base_info->miss_state == RAID_BASE_BDEV_MISS_UNRECORDED &&
++			    __atomic_load_n(&base_info->missed_write, __ATOMIC_ACQUIRE)) {
++				unrecorded = true;
++			}
++		}
++		if (!unrecorded) {
++			return;
+ 		}
+ 		status = SPDK_BDEV_IO_STATUS_FAILED;
+ 	}
+@@ -3180,9 +3190,12 @@ raid_bdev_hold_write(void *ctx)
+ static void
+ raid_bdev_base_bdev_missed_write(void *ctx)
+ {
++	struct raid_base_bdev_info *base_info = ctx;
++
+ 	/* The removal first: the superblock is not written to a member that leaves */
+-	_raid_bdev_fail_base_bdev(ctx);
+-	raid_bdev_record_miss(ctx);
++	_raid_bdev_fail_base_bdev(base_info);
++	raid_bdev_record_miss(base_info);
++	raid_bdev_answer_held_writes(base_info->raid_bdev);
+ }
+ 
+ void
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index ba2b4c5..6e12b8e 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -5410,6 +5410,51 @@ test_raid_write_a_member_missed_is_acknowledged_once_recorded(void)
+ 	ut_view_teardown();
+ }
+ 
++/* Evariops 0111: a member fails several writes, each on its thread. While one of them counts the
++ * miss of a member already recorded, and before it finds it so, a write that ends elsewhere has no
++ * reason to fail: it is answered once that thread is done. */
++static void
++test_raid_write_held_while_a_miss_is_counted_does_not_fail(void)
++{
++	const char *const both[] = { "Nvme0n1", "Nvme1n1" };
++	struct raid_bdev *raid_bdev;
++	struct spdk_bdev_io *bdev_io;
++	struct spdk_io_channel *ch;
++
++	ut_view_setup();
++	g_ut_alloc_superblock = true;
++	g_ut_sb_writes_land = true;
++	create_base_bdevs(0);
++	SPDK_CU_ASSERT_FATAL(ut_view_create(5, "incarnation-1", both, 2, 0) == 0);
++	raid_bdev = ut_view_raid_online(2);
++	ch = spdk_get_io_channel(raid_bdev);
++	SPDK_CU_ASSERT_FATAL(ch != NULL);
++
++	/* recorded, and still there: its removal waits for the I/O it does not answer */
++	g_ut_hold_quiesce = true;
++	raid_bdev_fail_base_bdev(&raid_bdev->base_bdev_info[0]);
++	poll_app_thread();
++	CU_ASSERT(raid_bdev->num_unrecorded_misses == 0);
++
++	/* another thread is in raid_bdev_fail_base_bdev for it */
++	raid_bdev->num_unrecorded_misses++;
++	bdev_io = calloc(1, sizeof(struct spdk_bdev_io) + sizeof(struct raid_bdev_io));
++	SPDK_CU_ASSERT_FATAL(bdev_io != NULL);
++	ut_write(raid_bdev, ch, bdev_io);
++	CU_ASSERT(g_io_comp_status == UT_WRITE_UNANSWERED);
++	raid_bdev->num_unrecorded_misses--;
++	raid_bdev_base_bdev_missed_write(&raid_bdev->base_bdev_info[0]);
++	poll_app_thread();
++	CU_ASSERT(g_io_comp_status == true);
++	bdev_io_cleanup(bdev_io);
++
++	ut_quiesces_complete();
++	CU_ASSERT(ut_view_serves("Nvme1n1"));
++	spdk_put_io_channel(ch);
++	poll_app_thread();
++	ut_view_teardown();
++}
++
+ /* Evariops 0098: two members lost together, the second while the miss of the first is being
+  * recorded: the write is the third's, on which both misses are recorded, and succeeds. */
+ static void
+@@ -6587,6 +6632,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_claim_takes_the_identities_a_create_takes);
+ 	CU_ADD_TEST(suite, test_raid_heat_disable_without_memory_can_be_asked_again);
+ 	CU_ADD_TEST(suite, test_raid_write_a_member_missed_is_acknowledged_once_recorded);
++	CU_ADD_TEST(suite, test_raid_write_held_while_a_miss_is_counted_does_not_fail);
+ 	CU_ADD_TEST(suite, test_raid_write_two_members_missed_is_acknowledged);
+ 	CU_ADD_TEST(suite, test_raid_member_that_missed_a_write_is_not_promoted);
+ 	CU_ADD_TEST(suite, test_raid1_read_preference_names_one_configured_member);

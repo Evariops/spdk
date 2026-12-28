@@ -1,0 +1,150 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index b79ff64..037dc72 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -3294,6 +3294,8 @@ struct spdk_blob_copy_cluster_ctx {
+ 	uint32_t new_extent_page;
+ 	spdk_bs_sequence_t *seq;
+ 	struct spdk_blob_md_page *new_cluster_page;
++	/* The write that fills the whole cluster, done before the blob has it */
++	spdk_bs_user_op_t *covering_op;
+ };
+ 
+ struct spdk_blob_free_cluster_ctx {
+@@ -3321,7 +3323,7 @@ blob_allocate_and_copy_cluster_cpl(void *cb_arg, int bserrno)
+ 	while (!TAILQ_EMPTY(&requests)) {
+ 		op = TAILQ_FIRST(&requests);
+ 		TAILQ_REMOVE(&requests, op, link);
+-		if (bserrno == 0) {
++		if (bserrno == 0 && op != ctx->covering_op) {
+ 			bs_user_op_execute(op);
+ 		} else {
+ 			bs_user_op_abort(op, bserrno);
+@@ -3435,6 +3437,7 @@ blob_insert_cluster_cpl(void *cb_arg, int bserrno)
+ 			/* The metadata insert failed because another thread
+ 			 * allocated the cluster first. Clear and free our cluster
+ 			 * but continue without error. */
++			ctx->covering_op = NULL;	/* to be written in the other cluster */
+ 			blob_insert_cluster_clear(ctx);
+ 			return;
+ 		}
+@@ -3446,7 +3449,7 @@ blob_insert_cluster_cpl(void *cb_arg, int bserrno)
+ }
+ 
+ static void
+-blob_write_copy_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++blob_new_cluster_durable(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+ 	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
+ 	uint32_t cluster_number;
+@@ -3464,6 +3467,26 @@ blob_write_copy_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 					 ctx->new_extent_page, ctx->new_cluster_page, blob_insert_cluster_cpl, ctx);
+ }
+ 
++static void
++blob_write_copy_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
++	spdk_bs_batch_t *batch;
++
++	/*
++	 * The extent page may reach the media before what the cluster was cleared, copied or written
++	 * with, still in the device's volatile cache: after a power cut the blob then reads what an
++	 * earlier one left there. The metadata pages without extent table flush by themselves.
++	 */
++	if (bserrno != 0 || !ctx->blob->use_extent_table || ctx->blob->bs->dev->flush == NULL) {
++		blob_new_cluster_durable(seq, ctx, bserrno);
++		return;
++	}
++	batch = bs_sequence_to_batch(seq, blob_new_cluster_durable, ctx);
++	bs_batch_flush_dev(batch);
++	bs_batch_close(batch);
++}
++
+ static void
+ blob_write_copy(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+@@ -3508,7 +3531,8 @@ blob_copy(struct spdk_blob_copy_cluster_ctx *ctx, spdk_bs_user_op_t *op, uint64_
+ /*
+  * The write that triggered the allocation overwrites the whole cluster: no byte of what the
+  * device held there survives it, so clearing the cluster first would write it twice (a rebuild
+- * or a copy writes whole clusters).
++ * or a copy writes whole clusters). It is done before the blob has the cluster: done after, a
++ * write that failed left the blob with what an earlier blob wrote there.
+  */
+ static bool
+ blob_op_covers_cluster(struct spdk_blob *blob, spdk_bs_user_op_t *op, uint64_t cluster_start_io_unit)
+@@ -3524,6 +3548,32 @@ blob_op_covers_cluster(struct spdk_blob *blob, spdk_bs_user_op_t *op, uint64_t c
+ 	       args->offset + args->length >= cluster_start_io_unit + bs_io_units_per_cluster(blob);
+ }
+ 
++static void
++blob_write_covering_op(struct spdk_blob_copy_cluster_ctx *ctx, spdk_bs_user_op_t *op)
++{
++	struct spdk_bs_request_set *set = (struct spdk_bs_request_set *)op;
++	struct spdk_bs_user_op_args *args = &set->u.user_op;
++	uint64_t lba = bs_cluster_to_lba(ctx->blob->bs, ctx->new_cluster);
++	uint64_t lba_count = bs_cluster_to_lba(ctx->blob->bs, 1);
++
++	/* A longer one was split by cluster. */
++	assert(args->offset == ctx->io_unit);
++	ctx->covering_op = op;
++	switch (args->type) {
++	case SPDK_BLOB_WRITE:
++		bs_sequence_write_dev(ctx->seq, args->payload, lba, lba_count, blob_write_copy_cpl, ctx);
++		break;
++	case SPDK_BLOB_WRITEV:
++		ctx->seq->ext_io_opts = set->ext_io_opts;
++		bs_sequence_writev_dev(ctx->seq, args->payload, args->iovcnt, lba, lba_count,
++				       blob_write_copy_cpl, ctx);
++		break;
++	default:
++		bs_sequence_write_zeroes_dev(ctx->seq, lba, lba_count, blob_write_copy_cpl, ctx);
++		break;
++	}
++}
++
+ static void
+ bs_user_op_again(void *arg)
+ {
+@@ -3646,8 +3696,7 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 		}
+ 
+ 	} else if (blob_op_covers_cluster(blob, op, cluster_start_io_unit)) {
+-		blob_insert_cluster_on_md_thread(ctx->blob, cluster_number, ctx->new_cluster,
+-						 ctx->new_extent_page, ctx->new_cluster_page, blob_insert_cluster_cpl, ctx);
++		blob_write_covering_op(ctx, op);
+ 	} else {
+ 		/*
+ 		 * A cluster whose backing reads as zeroes is handed out as the device left it: the part
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 84ce970..6c677dd 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -6006,11 +6006,12 @@ blob_thin_prov_update_extpage_ordered(void)
+ 			poll_thread_times(1, 1);
+ 		}
+ 
++		/* The write flushes its new cluster first: the unmap may be over by then. */
+ 		tailq_len = 0;
+ 		TAILQ_FOREACH(cluster_op_ctx, &blob->cluster_op_queue, link) {
+ 			tailq_len++;
+ 		}
+-		CU_ASSERT(tailq_len == 1);
++		CU_ASSERT(tailq_len <= 1);
+ 
+ 		poll_threads();
+ 		CU_ASSERT(TAILQ_EMPTY(&blob->cluster_op_queue));
+@@ -6489,9 +6490,10 @@ blob_discarded_cluster_is_reused_once_its_extent_is_durable(void)
+ 		CU_ASSERT(written != given_up[i]);
+ 	}
+ 
+-	/* One flush, beside those of the persists of a blob without extent pages, and they are anybody's. */
++	/* One flush, beside that of the new cluster and those of the persists of a blob without extent
++	 * pages, and they are anybody's. */
+ 	flushes = g_power_failure_counters.flush_counter;
+-	CU_ASSERT(!g_use_extent_table || flushes == 0);
++	CU_ASSERT(!g_use_extent_table || flushes == 1);
+ 	spdk_delay_us(100000);
+ 	poll_threads();
+ 	CU_ASSERT(g_power_failure_counters.flush_counter == flushes + 1);

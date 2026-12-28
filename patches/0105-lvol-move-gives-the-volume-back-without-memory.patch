@@ -1,0 +1,172 @@
+diff --git a/module/bdev/lvol/vbdev_lvol_tier_rpc.c b/module/bdev/lvol/vbdev_lvol_tier_rpc.c
+index e2d33d4..f7a293b 100644
+--- a/module/bdev/lvol/vbdev_lvol_tier_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_tier_rpc.c
+@@ -219,12 +219,30 @@ relocate_unquiesced(void *cb_arg, int status)
+ 	relocate_close_ref(c);
+ }
+ 
++static void relocate_unfrozen(void *cb_arg, int status);
++
++/* Evariops 0105: an unfreeze is refused only for want of memory. Given up, it left the volume's
++ * I/O held until the target restarted: it is asked again until it is taken. */
++static void
++relocate_unfreeze(void *arg)
++{
++	struct relocate_ctx *c = arg;
++	int rc = spdk_blob_unfreeze_io(c->blob, relocate_unfrozen, c);
++
++	if (rc != 0) {
++		relocate_unfrozen(c, rc);
++	}
++}
++
+ static void
+ relocate_unfrozen(void *cb_arg, int status)
+ {
+ 	struct relocate_ctx *c = cb_arg;
+ 
+-	(void)status;	/* best-effort unfreeze completion; outcome is c->rc */
++	if (status != 0) {
++		spdk_thread_send_msg(spdk_get_thread(), relocate_unfreeze, c);
++		return;
++	}
+ 	/* Before the held host I/O runs: a trim gives no cluster back while the blob is held. */
+ 	spdk_blob_relocate_end(c->blob);
+ 	if (c->quiesced) {
+@@ -250,12 +268,8 @@ relocate_finish(struct relocate_ctx *c, int rc)
+ 	}
+ 	if (c->frozen) {
+ 		c->frozen = false;
+-		if (spdk_blob_unfreeze_io(c->blob, relocate_unfrozen, c) == 0) {
+-			return;
+-		}
+-		/* Unfreeze dispatch fails only on OOM. A leaked freeze stalls this
+-		 * blob's I/O forever; the only remediation is restarting the target. */
+-		SPDK_ERRLOG("relocate: UNFREEZE DISPATCH FAILED — blob I/O left frozen!\n");
++		relocate_unfreeze(c);
++		return;
+ 	}
+ 	relocate_unfrozen(c, 0);
+ }
+@@ -607,12 +621,29 @@ batch_unquiesced(void *cb_arg, int status)
+ 	batch_ref_close_or_reply(c);
+ }
+ 
++static void batch_unfrozen(void *cb_arg, int status);
++
++/* Evariops 0105: as relocate_unfreeze(). */
++static void
++batch_unfreeze(void *arg)
++{
++	struct batch_ctx *c = arg;
++	int rc = spdk_blob_unfreeze_io(c->blob, batch_unfrozen, c);
++
++	if (rc != 0) {
++		batch_unfrozen(c, rc);
++	}
++}
++
+ static void
+ batch_unfrozen(void *cb_arg, int status)
+ {
+ 	struct batch_ctx *c = cb_arg;
+ 
+-	(void)status;
++	if (status != 0) {
++		spdk_thread_send_msg(spdk_get_thread(), batch_unfreeze, c);
++		return;
++	}
+ 	/* Before the held host I/O runs: a trim gives no cluster back while the blob is held. */
+ 	if (c->blob_held) {
+ 		c->blob_held = false;
+@@ -639,14 +670,8 @@ batch_slice_stop(struct batch_ctx *c)
+ {
+ 	if (c->frozen) {
+ 		c->frozen = false;
+-		if (spdk_blob_unfreeze_io(c->blob, batch_unfrozen, c) == 0) {
+-			return;
+-		}
+-		SPDK_ERRLOG("relocate batch: UNFREEZE DISPATCH FAILED — blob I/O left frozen!\n");
+-		if (!c->over) {
+-			c->over = true;
+-			c->rc = -ENOMEM;
+-		}
++		batch_unfreeze(c);
++		return;
+ 	}
+ 	batch_unfrozen(c, 0);
+ }
+diff --git a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+index dd11bc0..a2bf254 100644
+--- a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+@@ -27,7 +27,23 @@
+ #include "blob/request.c"
+ #include "blob/zeroes.c"
+ #include "blob/blob_bs_dev.c"
++
++/* The next unfreezes find no memory. */
++static uint32_t g_ut_unfreeze_failures;
++
++static int
++ut_blob_unfreeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	if (g_ut_unfreeze_failures > 0) {
++		g_ut_unfreeze_failures--;
++		return -ENOMEM;
++	}
++	return spdk_blob_unfreeze_io(blob, cb_fn, cb_arg);
++}
++
++#define spdk_blob_unfreeze_io ut_blob_unfreeze_io
+ #include "bdev/lvol/vbdev_lvol_tier_rpc.c"
++#undef spdk_blob_unfreeze_io
+ #include "bdev/lvol/vbdev_lvol_ranges_rpc.c"
+ 
+ DEFINE_STUB(spdk_memory_domain_memzero, int, (struct spdk_memory_domain *src_domain,
+@@ -1079,6 +1095,36 @@ remap_batch_stops_at_the_first_refused_item(void)
+ 	CU_ASSERT(spdk_bs_free_cluster_count(g_bs) == free_clusters - 1);
+ }
+ 
++/* Evariops 0105: there is no memory for the unfreeze that ends a move. The volume serves again as
++ * soon as there is; its I/O was held until the target restarted. */
++static void
++relocate_without_memory_releases_the_volume(void)
++{
++	struct spdk_jsonrpc_request req;
++	struct ut_host_io *io;
++	uint32_t i;
++
++	CU_ASSERT(ut_host_write(0, UT_CLUSTER_BLOCKS, 'A') == 0);
++	for (i = 0; i < SPDK_COUNTOF(g_ut_moves); i++) {
++		if (g_ut_moves[i].remap) {
++			continue;
++		}
++		g_ut_unfreeze_failures = 3;
++		ut_rpc(&req, g_ut_moves[i].handler, g_ut_moves[i].fmt, 0, UT_BAND1_WINDOW);
++		CU_ASSERT(req.done && req.error == 0);
++		CU_ASSERT(g_ut_unfreeze_failures == 0);
++		io = ut_host_io_start(SPDK_BLOB_WRITE, 0, 1, 'B' + i);
++		CU_ASSERT(io->done && io->status == 0);
++		if (!io->done) {
++			/* The rest of the suite needs the volume. */
++			g_ut_unfreeze_failures = 0;
++			spdk_blob_unfreeze_io(g_blob, ut_op_complete, NULL);
++			poll_threads();
++		}
++		ut_io_free(io);
++	}
++}
++
+ static uint64_t
+ ut_result_u64(struct spdk_jsonrpc_request *req, const char *name)
+ {
+@@ -1169,6 +1215,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, relocate_batch_lets_the_host_through);
+ 	CU_ADD_TEST(suite, relocate_batch_gives_way);
+ 	CU_ADD_TEST(suite, map_is_read_in_bounded_steps);
++	CU_ADD_TEST(suite, relocate_without_memory_releases_the_volume);
+ 
+ 	allocate_threads(2);
+ 	set_thread(0);

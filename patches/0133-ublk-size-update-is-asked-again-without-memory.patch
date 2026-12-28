@@ -1,0 +1,90 @@
+diff --git a/lib/ublk/ublk.c b/lib/ublk/ublk.c
+index 0a9a991..b70799f 100644
+--- a/lib/ublk/ublk.c
++++ b/lib/ublk/ublk.c
+@@ -99,7 +99,8 @@ static int ublk_recovery_check_layout(struct spdk_ublk_dev *ublk);
+ static void ublk_recovery_failed(struct spdk_ublk_dev *ublk, int rc);
+ static void ublk_dev_check_write_cache(struct spdk_ublk_dev *ublk);
+ static void ublk_bdev_resize(struct spdk_ublk_dev *ublk);
+-static void ublk_bdev_resize_later(struct spdk_ublk_dev *ublk, uint64_t period_us);
++static void ublk_bdev_resize_later(struct spdk_ublk_dev *ublk, uint64_t delay_us);
++static void ublk_bdev_resize_due(void);
+ 
+ static int ublk_ctrl_cmd_submit(struct spdk_ublk_dev *ublk, uint32_t cmd_op);
+ 
+@@ -219,8 +220,9 @@ struct spdk_ublk_dev {
+ 	struct ublk_queue	queues[UBLK_DEV_MAX_QUEUES];
+ 
+ 	struct spdk_poller	*retry_poller;
+-	/* Evariops 0060: retries a size update that found another control command in flight. */
+-	struct spdk_poller	*resize_poller;
++	/* Evariops 0060: when to try again a size update that found another control command in
++	 * flight, or that the driver refused; 0: none waits. */
++	uint64_t		resize_tsc;
+ 	int			retry_count;
+ 	uint32_t		queues_closed;
+ 	ublk_ctrl_cb		ctrl_cb;
+@@ -759,6 +761,7 @@ ublk_ctrl_poller(void *arg)
+ 	const int max = 8;
+ 	int i, count = 0, rc;
+ 
++	ublk_bdev_resize_due();
+ 	if (!g_ublk_tgt.ctrl_ops_in_progress) {
+ 		return SPDK_POLLER_IDLE;
+ 	}
+@@ -2994,8 +2997,6 @@ ublk_bdev_hot_remove(struct spdk_ublk_dev *ublk)
+ 	ublk_close_dev(ublk);
+ }
+ 
+-static int ublk_bdev_resize_retry(void *arg);
+-
+ /* The sectors the disk serves: its bdev's from its offset on, none if the bdev shrank below it. */
+ static uint64_t
+ ublk_dev_served_sectors(struct spdk_ublk_dev *ublk)
+@@ -3103,23 +3104,28 @@ ublk_bdev_resize(struct spdk_ublk_dev *ublk)
+ 	}
+ }
+ 
++/* The target's control poller tries again: a poller of the disk's own could lack memory, and
++ * nothing else would ask for the size again. */
+ static void
+-ublk_bdev_resize_later(struct spdk_ublk_dev *ublk, uint64_t period_us)
++ublk_bdev_resize_later(struct spdk_ublk_dev *ublk, uint64_t delay_us)
+ {
+-	if (ublk->resize_poller == NULL) {
+-		ublk->resize_poller = SPDK_POLLER_REGISTER(ublk_bdev_resize_retry, ublk, period_us);
++	if (ublk->resize_tsc == 0) {
++		ublk->resize_tsc = spdk_get_ticks() + delay_us * spdk_get_ticks_hz() / SPDK_SEC_TO_USEC;
+ 	}
+ }
+ 
+-static int
+-ublk_bdev_resize_retry(void *arg)
++static void
++ublk_bdev_resize_due(void)
+ {
+-	struct spdk_ublk_dev *ublk = arg;
+-
+-	spdk_poller_unregister(&ublk->resize_poller);
+-	ublk_bdev_resize(ublk);
++	uint64_t now = spdk_get_ticks();
++	struct spdk_ublk_dev *ublk;
+ 
+-	return SPDK_POLLER_BUSY;
++	TAILQ_FOREACH(ublk, &g_ublk_devs, tailq) {
++		if (ublk->resize_tsc != 0 && now >= ublk->resize_tsc) {
++			ublk->resize_tsc = 0;
++			ublk_bdev_resize(ublk);
++		}
++	}
+ }
+ 
+ static void
+@@ -3509,7 +3515,6 @@ ublk_free_dev(struct spdk_ublk_dev *ublk)
+ 	void *cb_arg;
+ 	int rc;
+ 
+-	spdk_poller_unregister(&ublk->resize_poller);
+ 	spdk_poller_unregister(&ublk->quiesce_poller);
+ 
+ 	for (q_idx = 0; q_idx < ublk->num_queues; q_idx++) {

@@ -70,15 +70,19 @@ struct cbt_epoch {
 	 * that reuse the same epoch id. Empty when the opener supplied none. */
 	char                    nonce[CBT_NONCE_MAX];
 
-	/* Set when the base bdev is RESIZED while this epoch is live, or was since the
-	 * cbt was created: the growth zone is covered by no bitmap, so the delta is
-	 * incomplete and only a full rebuild is safe. Rebuilds of it are refused, and one
-	 * running at that moment fails (-ERANGE). Never cleared — it survives generation
-	 * takeovers and dies with the epoch. */
+	/* Set when the base bdev is RESIZED while this epoch is live, or was and the cbt's
+	 * bitmap has not followed yet: the delta does not cover the device, and only a full
+	 * rebuild is safe. Rebuilds of it are refused, and one running at that moment
+	 * fails (-ERANGE). Never cleared — it survives generation takeovers and dies with
+	 * the epoch. */
 	bool                    truncated;
 
-	/* Per-epoch frozen bitmap (allocated on freeze, freed on close). */
-	uint8_t                *bitmap_frozen;
+	/* Per-epoch frozen bitmap (allocated on freeze, freed on close), and the size of the
+	 * cbt when it was frozen, which may have grown since: words, chunks and blocks. */
+	uint64_t               *bitmap_frozen;
+	uint64_t                frozen_words;
+	uint64_t                frozen_bits;
+	uint64_t                frozen_blocks;
 
 	/* True while bitmap_frozen holds bits exchanged OUT of the live bitmap by a
 	 * snapshot-and-clear freeze and not yet proven copied by a COMPLETED rebuild.
@@ -275,17 +279,11 @@ int bdev_cbt_epoch_get_dirty_ranges(const char *cbt_name, const char *epoch_id,
  */
 int bdev_cbt_rotate(const char *cbt_name);
 
-/* ── Legacy aliases (deprecated, will be removed in v2) ────────────── */
-
-int bdev_cbt_start_tracking(const char *cbt_name);
-int bdev_cbt_stop_tracking(const char *cbt_name);
-int bdev_cbt_get_dirty_ranges(const char *cbt_name, uint32_t max_ranges,
-			      struct cbt_dirty_range **out_ranges,
-			      uint32_t *out_count,
-			      uint64_t *out_dirty_chunks,
-			      uint64_t *out_total_chunks,
-			      uint32_t *out_chunk_size_kb,
-			      bool *out_truncated);
+/**
+ * Forget every write so far: the caller vouches that every backend is in sync.
+ *
+ * \return 0; -EBUSY while an epoch is open, frozen or rebuilding; -ENODEV.
+ */
 int bdev_cbt_reset(const char *cbt_name);
 
 #ifdef __cplusplus

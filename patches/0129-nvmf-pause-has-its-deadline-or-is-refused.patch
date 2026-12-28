@@ -1,0 +1,111 @@
+diff --git a/lib/nvmf/nvmf_pause_rpc.c b/lib/nvmf/nvmf_pause_rpc.c
+index 57177e7..ab74833 100644
+--- a/lib/nvmf/nvmf_pause_rpc.c
++++ b/lib/nvmf/nvmf_pause_rpc.c
+@@ -17,6 +17,7 @@
+ 
+ #define PAUSE_TTL_DEFAULT_MS  30000u
+ #define PAUSE_TTL_MAX_MS      60000u    /* 60 s ceiling; keep below the host io_timeout */
++#define PAUSE_TTL_POLL_US     1000u
+ 
+ /* Standing-pause registry. Evariops 0078: it is the app thread's whatever the CPU
+  * mask, with no lock: the RPC handlers run there, the TTL poller is registered
+@@ -41,7 +42,10 @@ struct paused_subsystem {
+ 	bool                           lost;         /* stopped meanwhile: `subsystem` is gone */
+ 	struct rpc_pause_ctx          *pausing;      /* PSTATE_PAUSING: the pause to answer */
+ 	struct rpc_resume_ctx         *forcing;      /* the forced resume that gave its drain up */
++	/* Registered once, before the drain: to put a deadline off needs no memory. */
+ 	struct spdk_poller            *ttl_poller;
++	uint64_t                       deadline;     /* in ticks */
++	bool                           expired;      /* PSTATE_PAUSING: the deadline gave the drain up */
+ 	TAILQ_ENTRY(paused_subsystem)  link;
+ };
+ static TAILQ_HEAD(, paused_subsystem) g_paused = TAILQ_HEAD_INITIALIZER(g_paused);
+@@ -93,18 +97,16 @@ static void
+ paused_entry_free(struct paused_subsystem *p)
+ {
+ 	paused_on_app_thread();
+-	spdk_poller_unregister(&p->ttl_poller);   /* safe if already NULL */
++	spdk_poller_unregister(&p->ttl_poller);
+ 	TAILQ_REMOVE(&g_paused, p, link);
+ 	free(p);
+ }
+ 
+-static int ttl_expired(void *arg);
+-
+ static void
+ paused_arm_ttl(struct paused_subsystem *p)
+ {
+-	spdk_poller_unregister(&p->ttl_poller);   /* safe if already NULL */
+-	p->ttl_poller = SPDK_POLLER_REGISTER(ttl_expired, p, (uint64_t)p->ttl_ms * 1000);
++	p->deadline = spdk_get_ticks() + p->ttl_ms * spdk_get_ticks_hz() / 1000;
++	p->expired = false;
+ }
+ 
+ /* Initiate a resume of a standing-paused entry. The entry is NOT removed here: it
+@@ -119,8 +121,7 @@ paused_begin_resume(struct paused_subsystem *p,
+ {
+ 	int rc;
+ 
+-	spdk_poller_unregister(&p->ttl_poller);   /* resume supersedes the TTL timer */
+-	p->state = PSTATE_RESUMING;
++	p->state = PSTATE_RESUMING;               /* resume supersedes the TTL timer */
+ 	rc = nvmf_subsystem_release(p->subsystem, done, cb_arg);
+ 	if (rc) {
+ 		/* dispatch never started (cb won't fire) → not actually resuming;
+@@ -168,22 +169,24 @@ auto_resume_done(struct spdk_nvmf_subsystem *ss, void *cb_arg, int status)
+ }
+ 
+ static int
+-ttl_expired(void *arg)
++ttl_poll(void *arg)
+ {
+ 	struct paused_subsystem *p = arg;
+ 
++	if (p->state == PSTATE_RESUMING || p->expired || spdk_get_ticks() < p->deadline) {
++		return SPDK_POLLER_IDLE;
++	}
+ 	if (p->state == PSTATE_PAUSING) {
+ 		/* Evariops 0089: an I/O that its bdev does not complete held the drain, and with it
+ 		 * the host's other I/O, for as long as it liked. pause_done() answers. */
+ 		SPDK_WARNLOG("nvmf pause: %s did not drain within %u ms; giving the pause up\n",
+ 			     p->nqn, p->ttl_ms);
+-		spdk_poller_unregister(&p->ttl_poller);
++		p->expired = true;
+ 		nvmf_subsystem_hold_cancel(p->subsystem);
+ 		return SPDK_POLLER_BUSY;
+ 	}
+ 
+-	/* one-shot: paused_begin_resume unregisters this poller (or, on the rare
+-	 * dispatch failure, re-arms a fresh one). */
++	/* on the rare dispatch failure, paused_begin_resume puts the deadline off */
+ 	if (paused_begin_resume(p, auto_resume_done, p)) {
+ 		SPDK_ERRLOG("nvmf pause: TTL resume dispatch failed for %s\n", p->nqn);
+ 	}
+@@ -252,7 +255,7 @@ pause_done(struct spdk_nvmf_subsystem *ss, void *cb_arg, int status)
+ 		if (p->forcing != NULL) {
+ 			spdk_jsonrpc_send_error_response(ctx->request, -ECANCELED,
+ 				"pause given up while draining: forced resume");
+-		} else if (p->ttl_poller == NULL) {
++		} else if (p->expired) {
+ 			spdk_jsonrpc_send_error_response_fmt(ctx->request, -ETIMEDOUT,
+ 				"pause given up: no drain within ttl_ms (%u)", p->ttl_ms);
+ 		} else {
+@@ -379,8 +382,16 @@ rpc_nvmf_subsystem_pause(struct spdk_jsonrpc_request *request,
+ 	p->state = PSTATE_PAUSING;
+ 	p->pausing = ctx;
+ 	snprintf(p->nqn, sizeof(p->nqn), "%s", spdk_nvmf_subsystem_get_nqn(ss));
+-	TAILQ_INSERT_TAIL(&g_paused, p, link);
+ 	paused_arm_ttl(p);
++	p->ttl_poller = SPDK_POLLER_REGISTER(ttl_poll, p, PAUSE_TTL_POLL_US);
++	if (p->ttl_poller == NULL) {
++		spdk_jsonrpc_send_error_response(request,
++			SPDK_JSONRPC_ERROR_INTERNAL_ERROR, "out of memory");
++		free(p);
++		rpc_pause_ctx_free(ctx);
++		return;
++	}
++	TAILQ_INSERT_TAIL(&g_paused, p, link);
+ 
+ 	/* Evariops 0089: a hold, which the target's own pause/resume pairs leave standing. */
+ 	rc = nvmf_subsystem_hold(ss, ctx->nsid, pause_done, pause_lost, p);

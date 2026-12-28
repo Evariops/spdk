@@ -1,0 +1,101 @@
+diff --git a/lib/thread/iobuf.c b/lib/thread/iobuf.c
+index 879449c..a70ace6 100644
+--- a/lib/thread/iobuf.c
++++ b/lib/thread/iobuf.c
+@@ -39,7 +39,8 @@ struct iobuf_channel_node {
+ struct iobuf_channel {
+ 	struct iobuf_channel_node	node[SPDK_CONFIG_MAX_NUMA_NODES];
+ 	struct spdk_iobuf_channel	*channels[IOBUF_MAX_CHANNELS];
+-	/* Evariops 0077: takes buffers from the central pools while requests of this thread wait. */
++	/* Evariops 0077: takes buffers from the central pools while requests of this thread wait,
++	 * paused otherwise. */
+ 	struct spdk_poller		*retry_poller;
+ };
+ 
+@@ -86,6 +87,8 @@ struct iobuf_get_stats_ctx {
+ 	void				*cb_arg;
+ };
+ 
++static int iobuf_retry_poll(void *ctx);
++
+ static int
+ iobuf_channel_create_cb(void *io_device, void *ctx)
+ {
+@@ -99,6 +102,14 @@ iobuf_channel_create_cb(void *io_device, void *ctx)
+ 		STAILQ_INIT(&node->large_queue);
+ 	}
+ 
++	/* Registered here and not by the first request that waits: that one could not be told that
++	 * there is no memory for the poller, and would wait for ever. */
++	ch->retry_poller = SPDK_POLLER_REGISTER(iobuf_retry_poll, ch, IOBUF_RETRY_PERIOD_US);
++	if (ch->retry_poller == NULL) {
++		return -ENOMEM;
++	}
++	spdk_poller_pause(ch->retry_poller);
++
+ 	return 0;
+ }
+ 
+@@ -777,7 +788,7 @@ iobuf_retry_poll(void *ctx)
+ 	}
+ 
+ 	if (!waiting) {
+-		spdk_poller_unregister(&ch->retry_poller);
++		spdk_poller_pause(ch->retry_poller);
+ 	}
+ 
+ 	return served > 0 ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
+@@ -788,10 +799,7 @@ iobuf_retry_start(struct spdk_iobuf_channel *ch)
+ {
+ 	struct iobuf_channel *iobuf_ch = spdk_io_channel_get_ctx(ch->parent);
+ 
+-	if (iobuf_ch->retry_poller == NULL) {
+-		iobuf_ch->retry_poller = SPDK_POLLER_REGISTER(iobuf_retry_poll, iobuf_ch,
+-					 IOBUF_RETRY_PERIOD_US);
+-	}
++	spdk_poller_resume(iobuf_ch->retry_poller);
+ }
+ 
+ void *
+diff --git a/test/unit/lib/thread/iobuf.c/iobuf_ut.c b/test/unit/lib/thread/iobuf.c/iobuf_ut.c
+index 3245d25..a4d5208 100644
+--- a/test/unit/lib/thread/iobuf.c/iobuf_ut.c
++++ b/test/unit/lib/thread/iobuf.c/iobuf_ut.c
+@@ -9,6 +9,7 @@
+ 
+ #include "spdk/config.h"
+ #include "spdk/thread.h"
++#include "spdk_internal/thread.h"
+ 
+ #include "thread/iobuf.c"
+ 
+@@ -807,7 +808,7 @@ iobuf_served_across_threads(void)
+ 						ut_iobuf_get_buf_cb);
+ 		CU_ASSERT_PTR_NULL(waiting[i].buf);
+ 	}
+-	CU_ASSERT_PTR_NOT_NULL(iobuf_ch0->retry_poller);
++	CU_ASSERT_STRING_EQUAL(spdk_poller_get_state_str(iobuf_ch0->retry_poller), "waiting");
+ 
+ 	/* Thread 1 returns one: it goes to the central pool, and thread 0's first request gets it
+ 	 * at thread 0's next poll. Upstream left it in the pool. */
+@@ -826,16 +827,17 @@ iobuf_served_across_threads(void)
+ 	poll_threads();
+ 	CU_ASSERT_PTR_EQUAL(waiting[1].buf, held[1]);
+ 	CU_ASSERT_PTR_NULL(waiting[2].buf);
+-	CU_ASSERT_PTR_NOT_NULL(iobuf_ch0->retry_poller);
++	CU_ASSERT_STRING_EQUAL(spdk_poller_get_state_str(iobuf_ch0->retry_poller), "waiting");
+ 
+ 	/* A buffer returned on thread 0 still goes to its first request at once, and with nothing
+-	 * left waiting the poller stops. */
++	 * left waiting the poller pauses. */
+ 	set_thread(0);
+ 	spdk_iobuf_put(&ch[0], waiting[0].buf, LARGE_BUFSIZE);
+ 	CU_ASSERT_PTR_EQUAL(waiting[2].buf, held[0]);
+ 	spdk_delay_us(IOBUF_RETRY_PERIOD_US);
+ 	poll_threads();
+-	CU_ASSERT_PTR_NULL(iobuf_ch0->retry_poller);
++	poll_threads();
++	CU_ASSERT_STRING_EQUAL(spdk_poller_get_state_str(iobuf_ch0->retry_poller), "paused");
+ 
+ 	spdk_iobuf_put(&ch[0], waiting[1].buf, LARGE_BUFSIZE);
+ 	spdk_iobuf_put(&ch[0], waiting[2].buf, LARGE_BUFSIZE);
