@@ -418,9 +418,19 @@ struct tier_sb_read_ctx {
 	void			*buf;
 	uint32_t		sb_blocks;
 	uint32_t		blocklen;
+	struct spdk_bdev_io_wait_entry	io_wait;
 	void			(*cb)(void *cb_arg, const struct tier_superblock *sb, int rc);
 	void			*cb_arg;
 };
+
+static void
+tier_sb_read_finish(struct tier_sb_read_ctx *ctx, const struct tier_superblock *sb, int rc)
+{
+	ctx->cb(ctx->cb_arg, sb, rc);
+	spdk_put_io_channel(ctx->ch);
+	spdk_dma_free(ctx->buf);
+	free(ctx);
+}
 
 static void
 tier_sb_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
@@ -441,11 +451,34 @@ tier_sb_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 		}
 	}
 
-	rc_ctx->cb(rc_ctx->cb_arg, sb, rc);
+	tier_sb_read_finish(rc_ctx, sb, rc);
+}
 
-	spdk_put_io_channel(rc_ctx->ch);
-	spdk_dma_free(rc_ctx->buf);
-	free(rc_ctx);
+static int
+tier_sb_read_submit(struct tier_sb_read_ctx *ctx, spdk_bdev_io_wait_cb again)
+{
+	int rc;
+
+	rc = spdk_bdev_read_blocks(ctx->desc, ctx->ch, ctx->buf, 0, ctx->sb_blocks,
+				   tier_sb_read_done, ctx);
+	if (rc == -ENOMEM) {
+		/* the layer being short of bdev_ios says nothing of the disk */
+		ctx->io_wait.bdev = spdk_bdev_desc_get_bdev(ctx->desc);
+		ctx->io_wait.cb_fn = again;
+		ctx->io_wait.cb_arg = ctx;
+		rc = spdk_bdev_queue_io_wait(ctx->io_wait.bdev, ctx->ch, &ctx->io_wait);
+	}
+	return rc;
+}
+
+static void
+tier_sb_read_again(void *arg)
+{
+	int rc = tier_sb_read_submit(arg, tier_sb_read_again);
+
+	if (rc != 0) {
+		tier_sb_read_finish(arg, NULL, rc);
+	}
 }
 
 int
@@ -477,7 +510,7 @@ tier_sb_read_desc(struct spdk_bdev_desc *desc, uint32_t blocklen,
 		free(ctx);
 		return -ENOMEM;
 	}
-	rc = spdk_bdev_read_blocks(desc, ctx->ch, ctx->buf, 0, sb_blocks, tier_sb_read_done, ctx);
+	rc = tier_sb_read_submit(ctx, tier_sb_read_again);
 	if (rc != 0) {
 		spdk_put_io_channel(ctx->ch);
 		spdk_dma_free(ctx->buf);

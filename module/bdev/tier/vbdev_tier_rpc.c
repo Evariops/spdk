@@ -659,7 +659,8 @@ extern char g_tier_boot_id[];	/* minted at module init (vbdev_tier.c) */
  * emitted verbatim: each entry is filtered through the LIVE RPC registry
  * (spdk_rpc_get_method_state_mask), so methods[] reflects what this binary really
  * registers. The list scopes WHICH methods to report as fork capabilities; the
- * registry decides WHETHER each one is present. */
+ * registry decides WHETHER each one is present. scripts/rpc-methods.sh checks that it
+ * names every method of the fork. */
 static const char *g_evariops_methods[] = {
 	"bdev_tier_create", "bdev_tier_add_band", "bdev_tier_assemble_band",
 	"bdev_tier_register", "bdev_tier_delete", "bdev_tier_retire_band",
@@ -668,14 +669,22 @@ static const char *g_evariops_methods[] = {
 	"bdev_lvol_relocate_clusters", "bdev_lvol_remap_cluster",
 	"bdev_lvol_remap_clusters",
 	"bdev_lvol_get_allocated_ranges",
-	"bdev_raid_rebuild_ranges", "vbdev_nexus_enable_heat",
-	"vbdev_nexus_disable_heat", "vbdev_nexus_get_heat",
+	"bdev_lvol_quiesce", "bdev_lvol_unquiesce", "bdev_lvol_inflate_step",
+	"bdev_raid_rebuild_ranges", "bdev_raid_start_seeded_rebuild",
+	"bdev_raid_start_seeded_rebuild_from_epoch", "bdev_raid_get_rebuild_outcomes",
+	"bdev_raid_verify_ranges", "bdev_raid_restamp_copied_member",
+	"bdev_raid_claim", "bdev_raid_clear_superblock", "bdev_raid_journal_view_epoch",
+	"bdev_raid_get_envelopes", "bdev_raid_set_envelopes",
+	"bdev_raid_set_read_preference",
+	"vbdev_nexus_enable_heat", "vbdev_nexus_disable_heat", "vbdev_nexus_get_heat",
 	"nvmf_subsystem_pause", "nvmf_subsystem_resume",
+	"ublk_get_target", "ublk_quiesce_disk",
 	"bdev_cbt_create", "bdev_cbt_delete", "bdev_cbt_epoch_open",
 	"bdev_cbt_epoch_freeze", "bdev_cbt_epoch_close", "bdev_cbt_epoch_invalidate",
-	"bdev_cbt_epoch_get_dirty_ranges", "bdev_cbt_partial_rebuild",
+	"bdev_cbt_epoch_get_dirty_ranges", "bdev_cbt_epoch_list",
+	"bdev_cbt_reset", "bdev_cbt_rotate", "bdev_cbt_partial_rebuild",
 	"bdev_cbt_start_rebuild", "bdev_cbt_get_rebuild_status",
-	"bdev_cbt_cancel_rebuild", "bdev_cbt_reset",
+	"bdev_cbt_update_rebuild_options", "bdev_cbt_cancel_rebuild",
 	"evariops_get_capabilities",
 };
 
@@ -708,9 +717,8 @@ rpc_evariops_get_capabilities(struct spdk_jsonrpc_request *request,
 	for (i = 0; i < SPDK_COUNTOF(g_evariops_methods); i++) {
 		uint32_t state_mask;
 
-		/* Emit only methods present in the LIVE registry. A method built in but
-		 * missing from the candidate list is a false NEGATIVE, and harmless: the
-		 * CSI falls back to its per-call -32601 probe. A false POSITIVE is not. */
+		/* Emit only methods present in the LIVE registry: a method that is
+		 * reported and then fails -32601 is worse than one that is not reported. */
 		if (spdk_rpc_get_method_state_mask(g_evariops_methods[i], &state_mask) == 0) {
 			spdk_json_write_string(w, g_evariops_methods[i]);
 		}

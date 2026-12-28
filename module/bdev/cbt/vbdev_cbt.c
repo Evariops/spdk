@@ -41,7 +41,6 @@ static void vbdev_cbt_finish(void);
 static int  vbdev_cbt_get_ctx_size(void);
 static void vbdev_cbt_examine(struct spdk_bdev *bdev);
 static int  vbdev_cbt_config_json(struct spdk_json_write_ctx *w);
-static uint64_t cbt_count_dirty_bits(const uint8_t *bitmap, uint64_t size_bytes);
 
 /* ================================================================== */
 /* Module registration                                                */
@@ -89,36 +88,91 @@ struct cbt_bdev_io {
 /* Helpers                                                            */
 /* ================================================================== */
 
-/* Dirty-chunk count is computed on demand (pollers, RPCs), never on the IO hot
- * path — no per-chunk counter is maintained. */
-uint64_t
-cbt_popcount_bitmap(const struct vbdev_cbt *cbt)
+/* A bitmap has one bit per chunk, in 64-bit words: bit i is bit i % 64 of word i / 64. The live
+ * one is shared with the I/O threads, which only ever add bits; the app thread takes them out
+ * a word at a time with an atomic exchange, never with a copy then a clear, between which a
+ * bit would be lost. Nearly every word of a large volume is zero, and an exchange costs a
+ * locked operation: a zero word is only read. */
+
+static uint64_t
+cbt_bits(const struct vbdev_cbt *cbt, uint64_t num_blocks)
 {
-	const uint8_t *src = cbt->bitmap;
-	uint64_t n = cbt->bitmap_size_bytes / 8;
-	uint64_t tail = cbt->bitmap_size_bytes % 8;
+	return SPDK_CEIL_DIV(num_blocks, cbt->chunk_size_blocks);
+}
+
+/* Moves the bits of src to dst, which they overwrite. */
+static void
+cbt_bitmap_take(uint64_t *dst, uint64_t *src, uint64_t words)
+{
+	for (uint64_t i = 0; i < words; i++) {
+		dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED) == 0 ? 0 :
+			 __atomic_exchange_n(&src[i], 0, __ATOMIC_ACQ_REL);
+	}
+}
+
+/* Copies the live bitmap, which the I/O threads mark meanwhile. */
+static void
+cbt_bitmap_copy(uint64_t *dst, const uint64_t *src, uint64_t words)
+{
+	for (uint64_t i = 0; i < words; i++) {
+		dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+	}
+}
+
+/* Adds the bits of src to dst; returns how many src had. */
+static uint64_t
+cbt_bitmap_merge(uint64_t *dst, const uint64_t *src, uint64_t words)
+{
 	uint64_t count = 0;
 
-	/* The reactors mark it meanwhile */
-	for (uint64_t i = 0; i < n; i++) {
-		count += (uint64_t)__builtin_popcountll(__atomic_load_n((const uint64_t *)src + i,
-				__ATOMIC_RELAXED));
-	}
-	if (tail > 0) {
-		const uint8_t *rest = src + n * 8;
-		for (uint64_t i = 0; i < tail; i++) {
-			count += (uint64_t)__builtin_popcount(__atomic_load_n(&rest[i], __ATOMIC_RELAXED));
+	for (uint64_t i = 0; i < words; i++) {
+		uint64_t word = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+
+		if (word != 0) {
+			__atomic_fetch_or(&dst[i], word, __ATOMIC_ACQ_REL);
+			count += (uint64_t)__builtin_popcountll(word);
 		}
 	}
 	return count;
 }
 
-static void
-cbt_copy_live_bitmap(uint8_t *dst, const struct vbdev_cbt *cbt)
+static uint64_t
+cbt_bitmap_count(const uint64_t *bitmap, uint64_t words)
 {
-	for (uint64_t i = 0; i < cbt->bitmap_size_bytes; i++) {
-		dst[i] = __atomic_load_n(&cbt->bitmap[i], __ATOMIC_RELAXED);
+	uint64_t count = 0;
+
+	for (uint64_t i = 0; i < words; i++) {
+		count += (uint64_t)__builtin_popcountll(__atomic_load_n(&bitmap[i], __ATOMIC_RELAXED));
 	}
+	return count;
+}
+
+/* The first bit from `from` on that is set, or that is clear; bits if there is none. */
+static uint64_t
+cbt_bitmap_next(const uint64_t *bitmap, uint64_t bits, uint64_t from, bool set)
+{
+	uint64_t flip = set ? 0 : UINT64_MAX;
+	uint64_t i = from / 64;
+	uint64_t word;
+
+	if (from >= bits) {
+		return bits;
+	}
+	word = (bitmap[i] ^ flip) & (UINT64_MAX << (from % 64));
+	while (word == 0) {
+		if (++i * 64 >= bits) {
+			return bits;
+		}
+		word = bitmap[i] ^ flip;
+	}
+	return spdk_min(i * 64 + (uint64_t)__builtin_ctzll(word), bits);
+}
+
+/* Counted on demand, never on the I/O path: no counter is kept. */
+uint64_t
+cbt_popcount_bitmap(const struct vbdev_cbt *cbt)
+{
+	return cbt_bitmap_count(cbt->bitmap, cbt->bitmap_words);
 }
 
 struct vbdev_cbt *
@@ -185,23 +239,19 @@ cbt_has_other_active_epoch(struct vbdev_cbt *cbt, struct cbt_epoch *self)
  * in bitmap_frozen until a rebuild COMPLETES, and freeing that buffer without
  * this merge-back loses the chunks for good. Pessimistic by design — chunks the
  * aborted rebuild did copy are re-marked and re-copied, costing bandwidth, never
- * data. Lock-free per-byte atomic OR; the caller is the app thread and every call
- * site is guarded against a RUNNING rebuild, so bitmap_frozen has no reader. */
+ * data. The caller
+ * is the app thread and every call site is guarded against a RUNNING rebuild, so
+ * bitmap_frozen has no reader. */
 static void
 cbt_epoch_restore_unconsumed_delta(struct vbdev_cbt *cbt, struct cbt_epoch *ep)
 {
-	uint64_t restored = 0;
+	uint64_t restored;
 
 	if (!ep->frozen_live_consumed || ep->bitmap_frozen == NULL) {
 		return;
 	}
-	for (uint64_t i = 0; i < cbt->bitmap_size_bytes; i++) {
-		uint8_t b = ep->bitmap_frozen[i];
-		if (b != 0) {
-			__atomic_fetch_or(&cbt->bitmap[i], b, __ATOMIC_RELAXED);
-			restored += (uint64_t)__builtin_popcount(b);
-		}
-	}
+	/* The live bitmap only grows: it holds the frozen one's size. */
+	restored = cbt_bitmap_merge(cbt->bitmap, ep->bitmap_frozen, ep->frozen_words);
 	ep->frozen_live_consumed = false;
 	SPDK_NOTICELOG("CBT: epoch '%s' unconsumed delta merged back into live bitmap "
 		       "(%lu chunks)\n", ep->epoch_id, (unsigned long)restored);
@@ -213,60 +263,57 @@ cbt_epoch_restore_unconsumed_delta(struct vbdev_cbt *cbt, struct cbt_epoch *ep)
 /* replaces division (chunk size is rounded up to a power of two).    */
 /* ================================================================== */
 
-/* Core bit-setter, shared by the submit-time mark and the completion-time
- * re-mark. No statistics side effect. */
+/* A write marks its chunks twice, and mostly chunks marked already: a bit that is there costs
+ * a read of a line every reactor can share, not a locked write that takes it from them. */
 static inline void
-cbt_mark_dirty_bits(struct vbdev_cbt *cbt, uint64_t offset_blocks, uint64_t num_blocks)
+cbt_set_bits(uint64_t *word, uint64_t mask)
 {
-	uint64_t chunk_start, chunk_end;
+	if ((__atomic_load_n(word, __ATOMIC_RELAXED) & mask) != mask) {
+		__atomic_fetch_or(word, mask, __ATOMIC_RELAXED);
+	}
+}
 
-	/* Reject zero-length (would underflow chunk_end). */
-	if (num_blocks == 0 || cbt->bitmap_size_bits == 0) {
+static inline void
+cbt_mark_dirty(uint64_t *marks, uint32_t chunk_shift, uint64_t offset_blocks, uint64_t num_blocks)
+{
+	uint64_t first, last, i, first_mask, last_mask;
+
+	/* A zero length would wrap last. */
+	if (num_blocks == 0) {
 		return;
 	}
 
-	chunk_start = offset_blocks >> cbt->chunk_shift;
-	chunk_end   = (offset_blocks + num_blocks - 1) >> cbt->chunk_shift;
+	first = offset_blocks >> chunk_shift;
+	last = (offset_blocks + num_blocks - 1) >> chunk_shift;
+	first_mask = UINT64_MAX << (first % 64);
+	last_mask = UINT64_MAX >> (63 - last % 64);
 
-	if (chunk_end >= cbt->bitmap_size_bits) {
-		chunk_end = cbt->bitmap_size_bits - 1;
+	if (first / 64 == last / 64) {
+		cbt_set_bits(&marks[first / 64], first_mask & last_mask);
+		return;
 	}
-
-	uint64_t byte_start = chunk_start >> 3;
-	uint64_t byte_end   = chunk_end >> 3;
-
-	if (byte_start == byte_end) {
-		uint8_t mask = 0;
-		for (uint64_t i = chunk_start; i <= chunk_end; i++) {
-			mask |= (uint8_t)(1u << (i & 7));
-		}
-		__atomic_fetch_or(&cbt->bitmap[byte_start], mask, __ATOMIC_RELAXED);
-	} else {
-		uint8_t first_mask = (uint8_t)(0xFF << (chunk_start & 7));
-		__atomic_fetch_or(&cbt->bitmap[byte_start], first_mask, __ATOMIC_RELAXED);
-
-		/* A store is safe here even against concurrent ORs on the same byte: those
-		 * can only add bits. */
-		for (uint64_t i = byte_start + 1; i < byte_end; i++) {
-			__atomic_store_n(&cbt->bitmap[i], 0xFF, __ATOMIC_RELAXED);
-		}
-
-		uint8_t last_mask = (uint8_t)(0xFF >> (7 - (chunk_end & 7)));
-		__atomic_fetch_or(&cbt->bitmap[byte_end], last_mask, __ATOMIC_RELAXED);
+	cbt_set_bits(&marks[first / 64], first_mask);
+	for (i = first / 64 + 1; i < last / 64; i++) {
+		cbt_set_bits(&marks[i], UINT64_MAX);
 	}
+	cbt_set_bits(&marks[last / 64], last_mask);
 }
 
+/* On the thread of the I/O's channel. */
 static inline void
-cbt_mark_dirty(struct vbdev_cbt *cbt, uint64_t offset_blocks, uint64_t num_blocks)
+cbt_mark_io(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
 {
-	cbt_mark_dirty_bits(cbt, offset_blocks, num_blocks);
-	__atomic_fetch_add(&cbt->total_writes_tracked, 1, __ATOMIC_RELAXED);
+	struct cbt_io_channel *cbt_ch = spdk_io_channel_get_ctx(ch);
+	struct vbdev_cbt *cbt = SPDK_CONTAINEROF(bdev_io->bdev, struct vbdev_cbt, cbt_bdev);
+
+	cbt_mark_dirty(cbt_ch->marks, cbt->chunk_shift, bdev_io->u.bdev.offset_blocks,
+		       bdev_io->u.bdev.num_blocks);
 }
 
-/* Rebuild registry lookup, defined below — used by the epoch state guards. */
+/* Rebuild registry lookup, defined below with the rebuild engine. */
 struct cbt_rebuild_ctx;
 static struct cbt_rebuild_ctx *cbt_rebuild_find_active_for_epoch(const struct vbdev_cbt *cbt,
-								 const char *epoch_id);
+		const char *epoch_id);
 
 /* ================================================================== */
 /* IO forwarding (passthrough + tracking)                             */
@@ -302,9 +349,7 @@ _cbt_complete_io(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
 	case SPDK_BDEV_IO_TYPE_UNMAP:
 	case SPDK_BDEV_IO_TYPE_COPY:
-		cbt_mark_dirty_bits(SPDK_CONTAINEROF(orig_io->bdev, struct vbdev_cbt, cbt_bdev),
-				    orig_io->u.bdev.offset_blocks,
-				    orig_io->u.bdev.num_blocks);
+		cbt_mark_io(spdk_bdev_io_get_io_channel(orig_io), orig_io);
 		break;
 	default:
 		break;
@@ -389,8 +434,7 @@ vbdev_cbt_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
 		break;
 
 	case SPDK_BDEV_IO_TYPE_WRITE:
-		cbt_mark_dirty(cbt_node, bdev_io->u.bdev.offset_blocks,
-			       bdev_io->u.bdev.num_blocks);
+		cbt_mark_io(ch, bdev_io);
 		{
 			struct spdk_bdev_ext_io_opts io_opts;
 			cbt_init_ext_io_opts(bdev_io, &io_opts);
@@ -404,8 +448,7 @@ vbdev_cbt_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
 		break;
 
 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
-		cbt_mark_dirty(cbt_node, bdev_io->u.bdev.offset_blocks,
-			       bdev_io->u.bdev.num_blocks);
+		cbt_mark_io(ch, bdev_io);
 		rc = spdk_bdev_write_zeroes_blocks(cbt_node->base_desc, cbt_ch->base_ch,
 						   bdev_io->u.bdev.offset_blocks,
 						   bdev_io->u.bdev.num_blocks,
@@ -413,8 +456,7 @@ vbdev_cbt_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
 		break;
 
 	case SPDK_BDEV_IO_TYPE_UNMAP:
-		cbt_mark_dirty(cbt_node, bdev_io->u.bdev.offset_blocks,
-			       bdev_io->u.bdev.num_blocks);
+		cbt_mark_io(ch, bdev_io);
 		rc = spdk_bdev_unmap_blocks(cbt_node->base_desc, cbt_ch->base_ch,
 					    bdev_io->u.bdev.offset_blocks,
 					    bdev_io->u.bdev.num_blocks,
@@ -441,8 +483,7 @@ vbdev_cbt_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
 
 	case SPDK_BDEV_IO_TYPE_COPY:
 		/* Copy implies destination is modified. */
-		cbt_mark_dirty(cbt_node, bdev_io->u.bdev.offset_blocks,
-			       bdev_io->u.bdev.num_blocks);
+		cbt_mark_io(ch, bdev_io);
 		rc = spdk_bdev_copy_blocks(cbt_node->base_desc, cbt_ch->base_ch,
 					   bdev_io->u.bdev.offset_blocks,
 					   bdev_io->u.bdev.copy.src_offset_blocks,
@@ -564,11 +605,7 @@ vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id)
 	/* The member may have missed writes from just before a rotation: those moved
 	 * to the previous window, and come back into the delta here. With no live
 	 * epoch, no rotation runs until this epoch closes. */
-	for (uint64_t i = 0; i < cbt->bitmap_size_bytes; i++) {
-		if (cbt->bitmap_prev[i] != 0) {
-			__atomic_fetch_or(&cbt->bitmap[i], cbt->bitmap_prev[i], __ATOMIC_ACQ_REL);
-		}
-	}
+	cbt_bitmap_merge(cbt->bitmap, cbt->bitmap_prev, cbt->bitmap_words);
 
 	cbt_name = spdk_bdev_get_name(&cbt->cbt_bdev);
 	snprintf(epoch_id, sizeof(epoch_id), "auto-%016" PRIx64, ticks);
@@ -721,7 +758,8 @@ vbdev_cbt_dump_info_json(void *ctx, struct spdk_json_write_ctx *w)
 	spdk_json_write_named_string(w, "base_bdev_name",
 				     spdk_bdev_get_name(cbt_node->base_bdev));
 	spdk_json_write_named_uint32(w, "chunk_size_kb", cbt_node->chunk_size_kb);
-	spdk_json_write_named_uint64(w, "dirty_chunks", cbt_popcount_bitmap(cbt_node));
+	/* Not the dirty chunks: counting them reads the whole bitmap, at each poll of every
+	 * bdev. bdev_cbt_epoch_list has them. */
 	spdk_json_write_named_uint64(w, "total_chunks", cbt_node->bitmap_size_bits);
 
 	/* The control-plane observes epochs through get_bdevs, never through a
@@ -765,6 +803,8 @@ _cbt_device_unregister_cb(void *io_device)
 
 	free(cbt_node->bitmap);
 	free(cbt_node->bitmap_prev);
+	free(cbt_node->growth.bitmap);
+	free(cbt_node->growth.bitmap_prev);
 	free(cbt_node->cbt_bdev.name);
 
 	struct cbt_epoch *ep;
@@ -789,6 +829,7 @@ vbdev_cbt_destruct(void *ctx)
 	struct vbdev_cbt *cbt_node = ctx;
 
 	TAILQ_REMOVE(&g_cbt_nodes, cbt_node, link);
+	cbt_node->destructed = true;
 
 	spdk_bdev_module_release_bdev(cbt_node->base_bdev);
 
@@ -828,6 +869,12 @@ cbt_bdev_ch_create_cb(void *io_device, void *ctx_buf)
 		SPDK_ERRLOG("CBT: failed to get base IO channel\n");
 		return -ENOMEM;
 	}
+	/* While the cbt grows, the bitmap to come: the pass that moves the channels to it may
+	 * be past this thread. The order of the two reads is the reverse of cbt_grow_done's. */
+	cbt_ch->marks = __atomic_load_n(&cbt_node->growth.bitmap, __ATOMIC_ACQUIRE);
+	if (cbt_ch->marks == NULL) {
+		cbt_ch->marks = __atomic_load_n(&cbt_node->bitmap, __ATOMIC_ACQUIRE);
+	}
 	return 0;
 }
 
@@ -840,7 +887,85 @@ cbt_bdev_ch_destroy_cb(void *io_device, void *ctx_buf)
 }
 
 /* ================================================================== */
-/* Hot-remove callback                                                */
+/* Growth                                                             */
+/* ================================================================== */
+
+static void cbt_grow(struct vbdev_cbt *cbt);
+
+static void
+cbt_grow_channel(struct spdk_io_channel_iter *i)
+{
+	struct vbdev_cbt *cbt = spdk_io_channel_iter_get_io_device(i);
+	struct cbt_io_channel *cbt_ch = spdk_io_channel_get_ctx(spdk_io_channel_iter_get_channel(i));
+
+	cbt_ch->marks = cbt->growth.bitmap;
+	spdk_for_each_channel_continue(i, 0);
+}
+
+static void
+cbt_grow_done(struct spdk_io_channel_iter *i, int status)
+{
+	struct vbdev_cbt *cbt = spdk_io_channel_iter_get_io_device(i);
+	uint64_t *old = cbt->bitmap;
+
+	if (cbt->destructed) {
+		return;	/* the device's unregister, which waited for this, frees it all */
+	}
+
+	/* No channel marks the old bitmap any more. */
+	cbt_bitmap_merge(cbt->growth.bitmap, old, cbt->bitmap_words);
+	memcpy(cbt->growth.bitmap_prev, cbt->bitmap_prev, cbt->bitmap_words * sizeof(*old));
+	free(cbt->bitmap_prev);
+	cbt->bitmap_prev = cbt->growth.bitmap_prev;
+	cbt->growth.bitmap_prev = NULL;
+	__atomic_store_n(&cbt->bitmap, cbt->growth.bitmap, __ATOMIC_RELEASE);
+	__atomic_store_n(&cbt->growth.bitmap, NULL, __ATOMIC_RELEASE);
+	free(old);
+	cbt->total_blocks = cbt->growth.total_blocks;
+	cbt->bitmap_size_bits = cbt_bits(cbt, cbt->total_blocks);
+	cbt->bitmap_words = SPDK_CEIL_DIV(cbt->bitmap_size_bits, 64);
+
+	SPDK_NOTICELOG("CBT: '%s' grew to %" PRIu64 " blocks (%" PRIu64 " chunks)\n",
+		       spdk_bdev_get_name(&cbt->cbt_bdev), cbt->total_blocks, cbt->bitmap_size_bits);
+	/* Every write of the new blocks is marked from the first one on. */
+	status = spdk_bdev_notify_blockcnt_change(&cbt->cbt_bdev, cbt->total_blocks);
+	if (status != 0) {
+		SPDK_ERRLOG("CBT: cannot announce the size of '%s': %s\n",
+			    spdk_bdev_get_name(&cbt->cbt_bdev), spdk_strerror(-status));
+	}
+	cbt_grow(cbt);	/* the base may have grown again */
+}
+
+/* Follows the growth of the base: larger bitmaps first, which every channel marks before the
+ * new blocks are announced. The I/O goes on meanwhile. The epochs of before stay truncated. */
+static void
+cbt_grow(struct vbdev_cbt *cbt)
+{
+	uint64_t total_blocks = spdk_bdev_get_num_blocks(cbt->base_bdev);
+	uint64_t words = SPDK_CEIL_DIV(cbt_bits(cbt, total_blocks), 64);
+	uint64_t *bitmap, *bitmap_prev;
+
+	if (total_blocks <= cbt->total_blocks || cbt->growth.bitmap != NULL) {
+		return;
+	}
+	bitmap = calloc(words, sizeof(*bitmap));
+	bitmap_prev = calloc(words, sizeof(*bitmap_prev));
+	if (bitmap == NULL || bitmap_prev == NULL) {
+		SPDK_ERRLOG("CBT: no memory for the bitmaps of '%s' at %" PRIu64 " blocks: it keeps "
+			    "its size until the base bdev is resized again\n",
+			    spdk_bdev_get_name(&cbt->cbt_bdev), total_blocks);
+		free(bitmap);
+		free(bitmap_prev);
+		return;
+	}
+	cbt->growth.total_blocks = total_blocks;
+	cbt->growth.bitmap_prev = bitmap_prev;
+	__atomic_store_n(&cbt->growth.bitmap, bitmap, __ATOMIC_RELEASE);
+	spdk_for_each_channel(cbt, cbt_grow_channel, NULL, cbt_grow_done);
+}
+
+/* ================================================================== */
+/* Base bdev events                                                   */
 /* ================================================================== */
 
 static void
@@ -848,9 +973,8 @@ vbdev_cbt_base_bdev_event_cb(enum spdk_bdev_event_type type,
 			     struct spdk_bdev *bdev, void *event_ctx)
 {
 	if (type == SPDK_BDEV_EVENT_RESIZE) {
-		/* The live bitmap was sized at create, so a grown base leaves the growth
-		 * zone tracked by nothing. Mark every live epoch truncated: its delta is
-		 * incomplete and only a full rebuild is safe. */
+		/* A live epoch is about a member that left when the bdev was smaller: what it
+		 * is owed is more than a delta. Only a full rebuild is safe. */
 		struct vbdev_cbt *rnode;
 		struct cbt_epoch *rep;
 
@@ -867,6 +991,7 @@ vbdev_cbt_base_bdev_event_cb(enum spdk_bdev_event_type type,
 						     spdk_bdev_get_name(bdev), rep->epoch_id);
 				}
 			}
+			cbt_grow(rnode);
 		}
 		return;
 	}
@@ -960,17 +1085,15 @@ vbdev_cbt_register(const char *bdev_name)
 		}
 		cbt_node->chunk_shift = (uint32_t)__builtin_ctzll(cbt_node->chunk_size_blocks);
 
-		cbt_node->bitmap_size_bits  = (bdev->blockcnt + cbt_node->chunk_size_blocks - 1) /
-					      cbt_node->chunk_size_blocks;
-		cbt_node->bitmap_size_bytes = (cbt_node->bitmap_size_bits + 7) / 8;
-
 		cbt_node->total_blocks = bdev->blockcnt;
+		cbt_node->bitmap_size_bits = cbt_bits(cbt_node, cbt_node->total_blocks);
+		cbt_node->bitmap_words = SPDK_CEIL_DIV(cbt_node->bitmap_size_bits, 64);
 
-		cbt_node->bitmap = calloc(1, cbt_node->bitmap_size_bytes);
-		cbt_node->bitmap_prev = calloc(1, cbt_node->bitmap_size_bytes);
+		cbt_node->bitmap = calloc(cbt_node->bitmap_words, sizeof(uint64_t));
+		cbt_node->bitmap_prev = calloc(cbt_node->bitmap_words, sizeof(uint64_t));
 		if (!cbt_node->bitmap || !cbt_node->bitmap_prev) {
 			SPDK_ERRLOG("CBT: bitmap allocation failed (2 x %lu bytes)\n",
-				    (unsigned long)cbt_node->bitmap_size_bytes);
+				    (unsigned long)(cbt_node->bitmap_words * sizeof(uint64_t)));
 			spdk_bdev_close(cbt_node->base_desc);
 			free(cbt_node->bitmap);
 			free(cbt_node->bitmap_prev);
@@ -1050,7 +1173,7 @@ vbdev_cbt_register(const char *bdev_name)
 			       "(chunk=%u KB, bitmap=%lu bytes, %lu chunks)\n",
 			       name->vbdev_name, bdev_name,
 			       cbt_node->chunk_size_kb,
-			       (unsigned long)cbt_node->bitmap_size_bytes,
+			       (unsigned long)(cbt_node->bitmap_words * sizeof(uint64_t)),
 			       (unsigned long)cbt_node->bitmap_size_bits);
 	}
 
@@ -1287,7 +1410,7 @@ bdev_cbt_epoch_open(const char *cbt_name, const char *epoch_id,
 	ep->generation = generation;
 	ep->opened_ticks = spdk_get_ticks();
 	ep->state = CBT_EPOCH_OPEN;
-	/* The base bdev grew since the bitmap was sized. */
+	/* The base bdev grew, and the bitmap has not followed yet. */
 	ep->truncated = spdk_bdev_get_num_blocks(cbt->base_bdev) > cbt->total_blocks;
 
 	TAILQ_INSERT_TAIL(&cbt->epochs, ep, link);
@@ -1328,7 +1451,7 @@ bdev_cbt_epoch_freeze(const char *cbt_name, const char *epoch_id)
 
 	/* Allocate the new snapshot BEFORE touching the old one: an ENOMEM must
 	 * leave the epoch exactly as it was, previous delta included. */
-	uint8_t *new_frozen = malloc(cbt->bitmap_size_bytes);
+	uint64_t *new_frozen = malloc(cbt->bitmap_words * sizeof(*new_frozen));
 	if (!new_frozen) {
 		return -ENOMEM;
 	}
@@ -1341,9 +1464,12 @@ bdev_cbt_epoch_freeze(const char *cbt_name, const char *epoch_id)
 		free(ep->bitmap_frozen);
 	}
 	ep->bitmap_frozen = new_frozen;
+	ep->frozen_words = cbt->bitmap_words;
+	ep->frozen_bits = cbt->bitmap_size_bits;
+	ep->frozen_blocks = cbt->total_blocks;
 
 	/* IO threads set bits with atomic OR; this snapshot runs on the app thread
-	 * and a byte read is atomic, so no byte is ever torn. A write still in flight
+	 * and a word read is atomic, so none is ever torn. A write still in flight
 	 * may lose its submit-time bit to the exchange below — harmless, the
 	 * completion path re-marks it before acking the host. No host-I/O drain is
 	 * required around freeze. */
@@ -1352,19 +1478,14 @@ bdev_cbt_epoch_freeze(const char *cbt_name, const char *epoch_id)
 	if (!cbt_has_other_active_epoch(cbt, ep)) {
 		/* Snapshot-AND-CLEAR: each freeze captures the DELTA since the previous
 		 * freeze, so iterative partial rebuilds converge once the copy rate
-		 * exceeds the dirty rate. Per-byte exchange, not memcpy+memset: a bit
-		 * OR-ed by an IO thread between a copy and a clear would be lost, and a
-		 * missed chunk is silent data divergence. */
-		for (uint64_t i = 0; i < cbt->bitmap_size_bytes; i++) {
-			ep->bitmap_frozen[i] =
-				__atomic_exchange_n(&cbt->bitmap[i], 0, __ATOMIC_ACQ_REL);
-		}
+		 * exceeds the dirty rate. */
+		cbt_bitmap_take(ep->bitmap_frozen, cbt->bitmap, cbt->bitmap_words);
 		/* These bits now exist ONLY here until a rebuild COMPLETES. */
 		ep->frozen_live_consumed = true;
 	} else {
 		/* Another epoch still consumes the accumulated live view — snapshot only.
 		 * Convergence is degraded (residual includes prior deltas) but correct. */
-		cbt_copy_live_bitmap(ep->bitmap_frozen, cbt);
+		cbt_bitmap_copy(ep->bitmap_frozen, cbt->bitmap, cbt->bitmap_words);
 		ep->frozen_live_consumed = false;	/* live bitmap untouched */
 		SPDK_NOTICELOG("CBT: epoch_freeze '%s' without clear (other active epochs)\n",
 			       epoch_id);
@@ -1374,8 +1495,7 @@ bdev_cbt_epoch_freeze(const char *cbt_name, const char *epoch_id)
 
 	SPDK_NOTICELOG("CBT: epoch_freeze '%s' (dirty=%lu/%lu, live_after=%lu)\n",
 		       epoch_id,
-		       (unsigned long)cbt_count_dirty_bits(ep->bitmap_frozen,
-				       cbt->bitmap_size_bytes),
+		       (unsigned long)cbt_bitmap_count(ep->bitmap_frozen, ep->frozen_words),
 		       (unsigned long)cbt->bitmap_size_bits,
 		       (unsigned long)cbt_popcount_bitmap(cbt));
 	return 0;
@@ -1498,8 +1618,7 @@ bdev_cbt_epoch_get_dirty_ranges(const char *cbt_name, const char *epoch_id,
 {
 	struct vbdev_cbt *cbt;
 	struct cbt_epoch *ep;
-	const uint8_t    *bmap;
-	uint64_t          i;
+	uint64_t          start, end;
 	uint32_t          count = 0;
 	uint64_t          dirty = 0;
 	bool              truncated = false;
@@ -1524,7 +1643,6 @@ bdev_cbt_epoch_get_dirty_ranges(const char *cbt_name, const char *epoch_id,
 		return -EINVAL;
 	}
 
-	bmap = ep->bitmap_frozen;
 	cap  = max_ranges ? max_ranges : 4096;
 	if (cap > CBT_MAX_RANGES_LIMIT) {
 		cap = CBT_MAX_RANGES_LIMIT;
@@ -1534,48 +1652,27 @@ bdev_cbt_epoch_get_dirty_ranges(const char *cbt_name, const char *epoch_id,
 		return -ENOMEM;
 	}
 
-	/* Walk the frozen bitmap and coalesce contiguous dirty chunks. */
-	int64_t run_start = -1;
-
-	for (i = 0; i < cbt->bitmap_size_bits; i++) {
-		bool is_dirty = (bmap[i / 8] & (1u << (i % 8))) != 0;
-
-		if (is_dirty) {
-			dirty++;
-			if (run_start < 0) {
-				run_start = (int64_t)i;
-			}
+	/* A range is a run of dirty chunks. */
+	for (start = cbt_bitmap_next(ep->bitmap_frozen, ep->frozen_bits, 0, true);
+	     start < ep->frozen_bits;
+	     start = cbt_bitmap_next(ep->bitmap_frozen, ep->frozen_bits, end, true)) {
+		end = cbt_bitmap_next(ep->bitmap_frozen, ep->frozen_bits, start, false);
+		dirty += end - start;
+		if (count == cap) {
+			truncated = true;	/* and still count the rest */
+			continue;
 		}
-
-		if (!is_dirty || i == cbt->bitmap_size_bits - 1) {
-			if (run_start >= 0) {
-				uint64_t end = is_dirty ? i : i - 1;
-
-				if (count < cap) {
-					uint64_t offset = (uint64_t)run_start * cbt->chunk_size_blocks;
-					uint64_t length = (end - (uint64_t)run_start + 1) *
-							   cbt->chunk_size_blocks;
-
-					/* Clamp the tail range to actual device size. */
-					if (offset + length > cbt->total_blocks) {
-						length = cbt->total_blocks - offset;
-					}
-
-					ranges[count].offset_blocks = offset;
-					ranges[count].length_blocks = length;
-					count++;
-				} else {
-					truncated = true;
-				}
-				run_start = -1;
-			}
-		}
+		ranges[count].offset_blocks = start * cbt->chunk_size_blocks;
+		/* The last chunk may be a short one. */
+		ranges[count].length_blocks = spdk_min(end * cbt->chunk_size_blocks,
+						       ep->frozen_blocks) - ranges[count].offset_blocks;
+		count++;
 	}
 
 	*out_ranges       = ranges;
 	*out_count        = count;
 	*out_dirty_chunks = dirty;
-	*out_total_chunks = cbt->bitmap_size_bits;
+	*out_total_chunks = ep->frozen_bits;
 	*out_chunk_size_kb = cbt->chunk_size_kb;
 	*out_truncated    = truncated;
 
@@ -1615,7 +1712,7 @@ struct cbt_rebuild_ctx {
 	struct spdk_io_channel   *dst_ch;
 
 	/* The epoch's frozen bitmap */
-	const uint8_t            *bitmap;
+	const uint64_t           *bitmap;
 
 	/* Bitmap scan position */
 	uint64_t                  current_bit;
@@ -1758,23 +1855,6 @@ cbt_rebuild_gc_poller_fn(void *arg)
 	return SPDK_POLLER_IDLE;
 }
 
-static uint64_t
-cbt_count_dirty_bits(const uint8_t *bitmap, uint64_t size_bytes)
-{
-	uint64_t count = 0;
-	uint64_t n = size_bytes / 8;
-	uint64_t tail = size_bytes % 8;
-	for (uint64_t i = 0; i < n; i++) {
-		uint64_t word;
-		memcpy(&word, bitmap + i * 8, sizeof(word));
-		count += (uint64_t)__builtin_popcountll(word);
-	}
-	for (uint64_t i = 0; i < tail; i++) {
-		count += (uint64_t)__builtin_popcount(bitmap[n * 8 + i]);
-	}
-	return count;
-}
-
 static void cbt_rebuild_submit_next(struct cbt_rebuild_ctx *ctx);
 static void cbt_rebuild_finish(struct cbt_rebuild_ctx *ctx);
 
@@ -1826,45 +1906,20 @@ static bool
 cbt_rebuild_find_next_dirty_run(struct cbt_rebuild_ctx *ctx,
 				uint64_t *out_start_bit, uint64_t *out_run_len)
 {
-	const uint8_t *bmap = ctx->bitmap;
-	uint64_t total = ctx->cbt->bitmap_size_bits;
-	uint64_t start;
-	uint64_t run;
+	uint64_t total = ctx->epoch->frozen_bits;
+	uint64_t start, end;
 
-	while (ctx->current_bit < total) {
-		uint64_t byte_idx = ctx->current_bit >> 3;
-		uint8_t byte_val = bmap[byte_idx];
-
-		if (byte_val == 0) {
-			ctx->current_bit = (byte_idx + 1) << 3;
-			continue;
-		}
-
-		uint8_t bit_pos = ctx->current_bit & 7;
-		if (byte_val & (1u << bit_pos)) {
-			goto found_start;
-		}
-		ctx->current_bit++;
+	start = cbt_bitmap_next(ctx->bitmap, total, ctx->current_bit, true);
+	if (start == total) {
+		ctx->current_bit = total;
+		return false;
 	}
-	return false;
-
-found_start:
-	start = ctx->current_bit;
-	run = 1;
-	ctx->current_bit++;
-
-	while (run < CBT_REBUILD_MAX_COALESCE_CHUNKS && ctx->current_bit < total) {
-		uint64_t byte_idx = ctx->current_bit >> 3;
-		uint8_t bit_pos = ctx->current_bit & 7;
-		if (!(bmap[byte_idx] & (1u << bit_pos))) {
-			break;
-		}
-		run++;
-		ctx->current_bit++;
-	}
+	end = cbt_bitmap_next(ctx->bitmap, spdk_min(total, start + CBT_REBUILD_MAX_COALESCE_CHUNKS),
+			      start, false);
+	ctx->current_bit = end;
 
 	*out_start_bit = start;
-	*out_run_len = run;
+	*out_run_len = end - start;
 	return true;
 }
 
@@ -2068,8 +2123,8 @@ cbt_rebuild_submit_next(struct cbt_rebuild_ctx *ctx)
 		offset_blocks = start_bit * ctx->cbt->chunk_size_blocks;
 		length_blocks = run_len * ctx->cbt->chunk_size_blocks;
 		/* Clamp to device size. */
-		if (offset_blocks + length_blocks > ctx->cbt->total_blocks) {
-			length_blocks = ctx->cbt->total_blocks - offset_blocks;
+		if (offset_blocks + length_blocks > ctx->epoch->frozen_blocks) {
+			length_blocks = ctx->epoch->frozen_blocks - offset_blocks;
 		}
 		ctx->ios_coalesced += run_len - 1;
 
@@ -2191,17 +2246,16 @@ cbt_rebuild_finalize(struct cbt_rebuild_ctx *ctx)
 		       (unsigned long)(result.bytes_copied / 1024 / 1024 * 1000 /
 				       result.duration_ms) : 0);
 
-	if (result.completed && ctx->cbt->bitmap_size_bits > 0) {
+	if (result.completed && ctx->epoch->frozen_bits > 0) {
 		/* Every chunk of the exchanged delta is now proven copied. Clear the flag
 		 * before the copy below repurposes the buffer as a residual snapshot of
 		 * the live bitmap, so a later discard does not merge stale bits back. */
 		ctx->epoch->frozen_live_consumed = false;
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		cbt_copy_live_bitmap(ctx->epoch->bitmap_frozen, ctx->cbt);
-		new_dirty = cbt_count_dirty_bits(ctx->epoch->bitmap_frozen,
-						 ctx->cbt->bitmap_size_bytes);
-		result.residual_dirty_ratio = (double)new_dirty /
-					      (double)ctx->cbt->bitmap_size_bits;
+		cbt_bitmap_copy(ctx->epoch->bitmap_frozen, ctx->cbt->bitmap,
+				ctx->epoch->frozen_words);
+		new_dirty = cbt_bitmap_count(ctx->epoch->bitmap_frozen, ctx->epoch->frozen_words);
+		result.residual_dirty_ratio = (double)new_dirty / (double)ctx->epoch->frozen_bits;
 	}
 
 	/* A finished rebuild deliberately LEAVES the epoch in REBUILDING; only close
@@ -2390,8 +2444,7 @@ cbt_rebuild_start(const char *cbt_name, const char *epoch_id,
 	}
 
 	/* Precompute total dirty chunks for progress reporting. */
-	ctx->total_dirty_chunks = cbt_count_dirty_bits(ep->bitmap_frozen,
-						       cbt->bitmap_size_bytes);
+	ctx->total_dirty_chunks = cbt_bitmap_count(ep->bitmap_frozen, ep->frozen_words);
 
 	ctx->state = CBT_REBUILD_RUNNING;
 	TAILQ_INSERT_TAIL(&g_rebuild_registry, ctx, registry_link);
@@ -2555,35 +2608,8 @@ bdev_cbt_cancel_rebuild(const char *rebuild_id, uint64_t *out_chunks_copied)
 }
 
 /* ================================================================== */
-/* Legacy aliases                                                     */
+/* Public API: history                                                */
 /* ================================================================== */
-
-int
-bdev_cbt_start_tracking(const char *cbt_name)
-{
-	return bdev_cbt_epoch_open(cbt_name, "__legacy__", "__legacy__", 0, NULL);
-}
-
-int
-bdev_cbt_stop_tracking(const char *cbt_name)
-{
-	return bdev_cbt_epoch_freeze(cbt_name, "__legacy__");
-}
-
-int
-bdev_cbt_get_dirty_ranges(const char *cbt_name, uint32_t max_ranges,
-			  struct cbt_dirty_range **out_ranges,
-			  uint32_t *out_count,
-			  uint64_t *out_dirty_chunks,
-			  uint64_t *out_total_chunks,
-			  uint32_t *out_chunk_size_kb,
-			  bool *out_truncated)
-{
-	return bdev_cbt_epoch_get_dirty_ranges(cbt_name, "__legacy__", max_ranges,
-					       out_ranges, out_count,
-					       out_dirty_chunks, out_total_chunks,
-					       out_chunk_size_kb, out_truncated);
-}
 
 int
 bdev_cbt_reset(const char *cbt_name)
@@ -2601,13 +2627,10 @@ bdev_cbt_reset(const char *cbt_name)
 		return -EBUSY;
 	}
 
-	/* A write under way marks its chunks again as it completes. */
-	for (uint64_t i = 0; i < cbt->bitmap_size_bytes; i++) {
-		__atomic_store_n(&cbt->bitmap[i], 0, __ATOMIC_RELAXED);
-	}
 	/* The caller vouches every backend in sync through now: the history window
-	 * goes with the rest. */
-	memset(cbt->bitmap_prev, 0, cbt->bitmap_size_bytes);
+	 * goes with the rest. What a growth has gathered so far stays. */
+	cbt_bitmap_take(cbt->bitmap_prev, cbt->bitmap, cbt->bitmap_words);
+	memset(cbt->bitmap_prev, 0, cbt->bitmap_words * sizeof(uint64_t));
 	return 0;
 }
 
@@ -2631,11 +2654,7 @@ bdev_cbt_rotate(const char *cbt_name)
 		return -EAGAIN;
 	}
 
-	/* Per-byte exchange, as at freeze: an I/O thread OR-ing a bit between a copy
-	 * and a clear would lose it. */
-	for (uint64_t i = 0; i < cbt->bitmap_size_bytes; i++) {
-		cbt->bitmap_prev[i] = __atomic_exchange_n(&cbt->bitmap[i], 0, __ATOMIC_ACQ_REL);
-	}
+	cbt_bitmap_take(cbt->bitmap_prev, cbt->bitmap, cbt->bitmap_words);
 	cbt->rotated_at = now;
 	return 0;
 }

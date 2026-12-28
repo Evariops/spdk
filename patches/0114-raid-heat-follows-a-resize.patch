@@ -1,0 +1,201 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 39e21d9..b57e259 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3268,6 +3268,8 @@ raid_bdev_resize_base_bdev(struct spdk_bdev *base_bdev)
+ 	SPDK_NOTICELOG("raid bdev '%s': block count was changed from %" PRIu64 " to %" PRIu64 "\n",
+ 		       raid_bdev->bdev.name, blockcnt_old, raid_bdev->bdev.blockcnt);
+ 
++	raid_tier_heat_resized(raid_bdev);
++
+ 	if (raid_bdev->superblock_enabled) {
+ 		struct raid_bdev_superblock *sb = raid_bdev->sb;
+ 		uint8_t i;
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 34dc40e..414fa89 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -963,5 +963,7 @@ int raid_bdev_set_opts(const struct spdk_raid_bdev_opts *opts);
+ void raid_tier_heat_record(void *heat, uint64_t offset_blocks, bool is_write);
+ void *raid_tier_heat_create(uint64_t num_blocks, uint64_t region_blocks);
+ void raid_tier_heat_destroy(void *heat);
++/* Evariops 0114: the raid was resized: what it gained is counted too. App thread. */
++void raid_tier_heat_resized(struct raid_bdev *raid_bdev);
+ 
+ #endif /* SPDK_BDEV_RAID_INTERNAL_H */
+diff --git a/module/bdev/raid/bdev_raid_heat.c b/module/bdev/raid/bdev_raid_heat.c
+index 04d94d4..482e09e 100644
+--- a/module/bdev/raid/bdev_raid_heat.c
++++ b/module/bdev/raid/bdev_raid_heat.c
+@@ -180,6 +180,40 @@ heat_disable_grace_iter(struct spdk_io_channel_iter *i)
+ 	spdk_for_each_channel_continue(i, 0);
+ }
+ 
++static void
++heat_resized_grace_done(struct spdk_io_channel_iter *i, int status)
++{
++	raid_tier_heat_destroy(spdk_io_channel_iter_get_ctx(i));
++}
++
++/* What is counted meanwhile may be lost: the counts are approximate. */
++void
++raid_tier_heat_resized(struct raid_bdev *raid_bdev)
++{
++	struct raid_tier_heat *old, *h;
++
++	old = __atomic_load_n(&raid_bdev->tier_heat, __ATOMIC_ACQUIRE);
++	if (old == NULL ||
++	    spdk_divide_round_up(raid_bdev->bdev.blockcnt, old->region_blocks) <= old->num_regions) {
++		return;
++	}
++
++	h = raid_tier_heat_create(raid_bdev->bdev.blockcnt, old->region_blocks);
++	if (h == NULL) {
++		SPDK_ERRLOG("raid bdev '%s': no memory to count the heat of what it gained\n",
++			    raid_bdev->bdev.name);
++		return;
++	}
++	memcpy(h->regions, old->regions, old->num_regions * sizeof(*h->regions));
++	__atomic_store_n(&raid_bdev->tier_heat, h, __ATOMIC_RELEASE);
++	if (raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE) {
++		spdk_for_each_channel(raid_bdev, heat_disable_grace_iter, old,
++				      heat_resized_grace_done);
++	} else {
++		raid_tier_heat_destroy(old);
++	}
++}
++
+ static void
+ heat_disable_grace_done(struct spdk_io_channel_iter *i, int status)
+ {
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index c412815..d9d476a 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -175,6 +175,19 @@ ut_raid1_stop(struct raid_bdev *raid_bdev)
+ 	return false;
+ }
+ 
++/* Evariops 0114: the size the raid takes when a base bdev is resized, 0 for none. */
++static uint64_t g_ut_resized_blockcnt;
++
++static bool
++ut_raid1_resize(struct raid_bdev *raid_bdev)
++{
++	if (g_ut_resized_blockcnt == 0) {
++		return false;
++	}
++	raid_bdev->bdev.blockcnt = g_ut_resized_blockcnt;
++	return true;
++}
++
+ /* Evariops 0053: a create in a view is raid1 only. This module carries raid1's
+  * constraint and the suite's I/O. */
+ static struct raid_bdev_module g_ut_raid1_module = {
+@@ -183,6 +196,7 @@ static struct raid_bdev_module g_ut_raid1_module = {
+ 	.base_bdevs_constraint = {CONSTRAINT_MIN_BASE_BDEVS_OPERATIONAL, 1},
+ 	.start = ut_raid_start,
+ 	.stop = ut_raid1_stop,
++	.resize = ut_raid1_resize,
+ 	.submit_rw_request = ut_raid_submit_rw_request,
+ 	.submit_null_payload_request = ut_raid_submit_null_payload_request,
+ 	.submit_process_request = ut_raid_submit_process_request,
+@@ -5359,6 +5373,78 @@ test_raid_heat_disable_without_memory_can_be_asked_again(void)
+ 	ut_view_teardown();
+ }
+ 
++/* Evariops 0114: what the RPC answers of the heat of the raid under this name. */
++static uint64_t
++ut_heat_value(const char *name)
++{
++	struct rpc_heat_get req = { .name = strdup("raid1"), .max_regions = 8 };
++
++	SPDK_CU_ASSERT_FATAL(req.name != NULL);
++	g_rpc_req = &req;
++	g_rpc_req_size = sizeof(req);
++	g_ut_json_name = name;
++	g_ut_json_value = UINT64_MAX;
++	rpc_vbdev_nexus_get_heat(NULL, NULL);
++	g_ut_json_name = NULL;
++	g_rpc_req = NULL;
++
++	return g_ut_json_value;
++}
++
++/* Evariops 0114: a raid that grows counts the heat of what it gained, and keeps the counts of the
++ * rest: the regions past its first size were never counted, and tiering took them for cold. */
++static void
++test_raid_heat_follows_the_raid_that_grows(void)
++{
++	const char *const one[] = { "Nvme0n1" };
++	struct rpc_heat_enable enable = { .name = strdup("raid1"), .region_mib = 64 };
++	struct raid_bdev *raid_bdev;
++	struct spdk_io_channel *ch;
++	uint64_t num_regions, region_blocks;
++
++	SPDK_CU_ASSERT_FATAL(enable.name != NULL);
++	ut_view_setup();
++	g_ut_alloc_superblock = true;
++	create_base_bdevs(0);
++	SPDK_CU_ASSERT_FATAL(ut_view_create(5, "incarnation-1", one, 1, 2) == 0);
++	raid_bdev = ut_view_raid_online(1);
++	raid_bdev->bdev.blockcnt = 1000000;
++	ch = spdk_get_io_channel(raid_bdev);
++	SPDK_CU_ASSERT_FATAL(ch != NULL);
++
++	g_json_decode_obj_create = 0;
++	g_json_decode_obj_err = 0;
++	g_test_multi_raids = 1;
++	g_rpc_err = 0;
++	g_rpc_req = &enable;
++	g_rpc_req_size = sizeof(enable);
++	rpc_vbdev_nexus_enable_heat(NULL, NULL);
++	CU_ASSERT(g_rpc_err == 0);
++	num_regions = ut_heat_value("num_regions");
++	region_blocks = ut_heat_value("region_blocks");
++	CU_ASSERT(num_regions == spdk_divide_round_up(1000000, region_blocks));
++	raid_tier_heat_record(raid_bdev->tier_heat, 0, true);
++	raid_tier_heat_record(raid_bdev->tier_heat, 0, true);
++	CU_ASSERT(ut_heat_value("writes") == 2);
++
++	g_ut_resized_blockcnt = 3000000;
++	raid_bdev_resize_base_bdev(spdk_bdev_get_by_name("Nvme0n1"));
++	g_ut_resized_blockcnt = 0;
++	poll_app_thread();
++	num_regions = ut_heat_value("num_regions");
++	CU_ASSERT(num_regions == spdk_divide_round_up(3000000, region_blocks));
++	CU_ASSERT(ut_heat_value("region_blocks") == region_blocks);
++	CU_ASSERT(ut_heat_value("writes") == 2);
++	raid_tier_heat_record(raid_bdev->tier_heat, 2999999, true);
++	CU_ASSERT(ut_heat_value("region") == num_regions - 1);
++	CU_ASSERT(ut_heat_value("writes") == 1);
++
++	g_test_multi_raids = 0;
++	spdk_put_io_channel(ch);
++	poll_app_thread();
++	ut_view_teardown();
++}
++
+ static void
+ ut_quiesces_complete(void)
+ {
+@@ -6693,6 +6779,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_clear_superblock_reports_a_read_that_failed);
+ 	CU_ADD_TEST(suite, test_raid_claim_takes_the_identities_a_create_takes);
+ 	CU_ADD_TEST(suite, test_raid_heat_disable_without_memory_can_be_asked_again);
++	CU_ADD_TEST(suite, test_raid_heat_follows_the_raid_that_grows);
+ 	CU_ADD_TEST(suite, test_raid_write_a_member_missed_is_acknowledged_once_recorded);
+ 	CU_ADD_TEST(suite, test_raid_write_held_while_a_miss_is_counted_does_not_fail);
+ 	CU_ADD_TEST(suite, test_raid_write_two_members_missed_is_acknowledged);
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c b/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
+index 2ec4ed1..f69e2fb 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
+@@ -22,6 +22,7 @@
+ 
+ DEFINE_STUB_V(raid_tier_heat_record, (void *heat, uint64_t offset_blocks, bool is_write));
+ DEFINE_STUB_V(raid_tier_heat_destroy, (void *heat));
++DEFINE_STUB_V(raid_tier_heat_resized, (struct raid_bdev *raid_bdev));
+ DEFINE_STUB(vbdev_cbt_query_latest_epoch, int, (const char *bdev_name,
+ 		struct vbdev_cbt_epoch_facts *out), -ENODEV);
+ DEFINE_STUB(vbdev_cbt_auto_epoch_open, int, (const char *base_bdev_name,

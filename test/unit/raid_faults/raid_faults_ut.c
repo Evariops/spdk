@@ -674,6 +674,10 @@ static void
 test_every_site_failed(void)
 {
 	static const struct ut_fault_excuse excuses[] = {
+		{
+			"SPDK_POLLER_REGISTER(raid_bdev_process_continue_poll,",
+			"upstream's, unchanged: the diff has it moved, for what was added around it"
+		},
 		{ NULL, NULL },
 	};
 

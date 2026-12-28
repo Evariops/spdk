@@ -7,6 +7,8 @@
 #
 #   docker run --rm -v "$PWD/images/spdk/local-functional.sh:/t.sh:ro" \
 #     --entrypoint bash ghcr.io/evariops/spdk-debug:<tag> /t.sh
+#
+# SPDK_TGT names another binary: CI runs it on the release image's too.
 set -uo pipefail
 
 WORK=$(mktemp -d)
@@ -128,8 +130,11 @@ CONFLICT=0/0x83
 # $1 bdev, $2 a distinct namespace identity: a bdev_nvme of the same process registers the
 # namespace's UUID as an alias, which the namespace's own bdev already holds.
 ns() { R nvmf_subsystem_add_ns "{\"nqn\":\"$3\",\"namespace\":{\"bdev_name\":\"$1\",\"uuid\":\"0b7a1f3e-1111-4c2d-9e8f-00000000000$2\",\"nguid\":\"0B7A1F3E11114C2D9E8F00000000000$2\"}}" > /dev/null; }
+# A paused subsystem holds a new queue's Connect until the resume. A release build gives up on it
+# after 0.5 s and resets the controller; a debug build never does: the limit is said, as the
+# operator says it.
 attach() { # $1 name, $2 subsystem, $3 host
-	R bdev_nvme_attach_controller "{\"name\":\"$1\",$L,\"subnqn\":\"$2\",\"hostnqn\":\"$3\",\"ctrlr_loss_timeout_sec\":2,\"reconnect_delay_sec\":1}" > /dev/null
+	R bdev_nvme_attach_controller "{\"name\":\"$1\",$L,\"subnqn\":\"$2\",\"hostnqn\":\"$3\",\"ctrlr_loss_timeout_sec\":2,\"reconnect_delay_sec\":1,\"fabrics_connect_timeout_us\":3000000}" > /dev/null
 }
 blocks() { R bdev_get_bdevs "{\"name\":\"$1\"}" 2> /dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["num_blocks"])'; }
 # A controller that cannot reconnect is deleted once its ctrlr_loss_timeout_sec has run.

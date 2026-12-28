@@ -47,11 +47,12 @@ ut_fini_start_done(void)
 #include "blob/bdev/blob_bdev.c"
 #include "bdev/lvol/vbdev_lvol_tier_rpc.c"
 #include "bdev/lvol/vbdev_lvol_quiesce_rpc.c"
+#include "bdev/lvol/vbdev_lvol_inflate_rpc.c"
 #include "bdev/lvol/vbdev_lvol_ranges_rpc.c"
 
 static const char *const g_scope[] = {
 	"blob/bdev/blob_bdev.c", "lvol/vbdev_lvol_tier_rpc.c", "lvol/vbdev_lvol_quiesce_rpc.c",
-	"ut_faulty_disk.h", NULL
+	"lvol/vbdev_lvol_inflate_rpc.c", "ut_faulty_disk.h", NULL
 };
 
 DEFINE_STUB(spdk_memory_domain_memzero, int, (struct spdk_memory_domain *src_domain,
@@ -743,6 +744,43 @@ quiesce_again(void)
 	CU_ASSERT(write_end(0) == 0);
 }
 
+/* Its last two clusters */
+static void
+inflate_start(struct spdk_jsonrpc_request *req)
+{
+	rpc_start(req, rpc_bdev_lvol_inflate_step, "{\"name\":\"lvs/v\",\"max_clusters\":1000}");
+}
+
+static void
+inflate_done(const struct spdk_jsonrpc_request *req)
+{
+	CU_ASSERT(strstr(req->text, "\"complete\":true") != NULL);
+	CU_ASSERT(answer_nth(req, "copied_clusters", 0) <= 2);
+	CU_ASSERT(!spdk_blob_is_thin_provisioned(v_blob()));
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(v_blob()) == V_CLUSTERS);
+}
+
+/* From where the one before stopped, until nothing is left */
+static void
+inflate_again(void)
+{
+	uint64_t next = 0;
+	uint32_t calls = 0;
+	bool complete;
+
+	do {
+		rpc_start(&g_req, rpc_bdev_lvol_inflate_step, "{\"name\":\"lvs/v\",\"max_clusters\":1,"
+			  "\"start_cluster\":%" PRIu64 "}", next);
+		poll_some_time();
+		SPDK_CU_ASSERT_FATAL(g_req.answers == 1 && g_req.error == 0);
+		complete = strstr(g_req.text, "\"complete\":true") != NULL;
+		next = answer_nth(&g_req, "next_cluster", 0);
+		CU_ASSERT(rpc_end(&g_req) == 0);
+	} while (!complete && ++calls < 10);
+	CU_ASSERT(complete && !spdk_blob_is_thin_provisioned(v_blob()));
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(v_blob()) == V_CLUSTERS);
+}
+
 static const struct act g_acts[] = {
 	{ "relocate", false, false, relocate_start, relocate_done, relocate_again },
 	{ "relocate batch", false, false, relocate_batch_start, relocate_batch_done, relocate_again },
@@ -750,6 +788,7 @@ static const struct act g_acts[] = {
 	{ "remap batch", true, false, remap_batch_start, remap_batch_done, remap_again },
 	/* its caller died: nobody lifts it */
 	{ "quiesce", false, true, quiesce_start, quiesce_done, quiesce_again },
+	{ "inflate", false, false, inflate_start, inflate_done, inflate_again },
 };
 
 /* Failures of an I/O of a disk so far */
@@ -960,6 +999,15 @@ test_refusals(void)
 		{ rpc_bdev_lvol_unquiesce, "{\"name\":\"none\"}", -ENOENT },
 		{ rpc_bdev_lvol_unquiesce, "{\"name\":\"lvs/v\"}", -ENOENT },
 		{ rpc_bdev_lvol_unquiesce, "{}", SPDK_JSONRPC_ERROR_INVALID_PARAMS },
+		{ rpc_bdev_lvol_inflate_step, "{\"name\":\"none\"}", -ENODEV },
+		{ rpc_bdev_lvol_inflate_step, "{\"name\":\"d0\"}", -ENODEV },
+		{ rpc_bdev_lvol_inflate_step, "{}", SPDK_JSONRPC_ERROR_INVALID_PARAMS },
+		{
+			rpc_bdev_lvol_inflate_step, "{\"name\":\"lvs/v\",\"max_clusters\":0}",
+			SPDK_JSONRPC_ERROR_INVALID_PARAMS
+		},
+		/* it has no parent */
+		{ rpc_bdev_lvol_inflate_step, "{\"name\":\"lvs/v\",\"decouple\":true}", -EINVAL },
 	};
 	int rc = -EINPROGRESS;
 	uint32_t i;
@@ -1366,10 +1414,13 @@ test_deleted_under_an_rpc(void)
 	static const struct {
 		const char	*name;
 		void		(*start)(struct spdk_jsonrpc_request *req);
+		/* whose I/O the RPC waits for: the volume's, or that of the metadata */
+		int		disk;
 	} t[] = {
-		{ "relocate", relocate_start }, { "relocate batch", relocate_batch_start },
-		{ "quiesce", quiesce_start },
+		{ "relocate", relocate_start, 2 }, { "relocate batch", relocate_batch_start, 2 },
+		{ "quiesce", quiesce_start, 2 }, { "inflate", inflate_start, 0 },
 	};
+	struct ut_disk *held;
 	const char *only = getenv("UT_ACT");
 	bool before;
 	uint32_t i;
@@ -1382,7 +1433,8 @@ test_deleted_under_an_rpc(void)
 		before = i % 2;
 		stack_setup();
 		rc = -EINPROGRESS;
-		g_d[2]->hold = true;
+		held = g_d[t[i / 2].disk];
+		held->hold = true;
 		if (before) {
 			t[i / 2].start(&g_req);
 			poll_threads();
@@ -1395,8 +1447,8 @@ test_deleted_under_an_rpc(void)
 			poll_threads();
 		}
 		hosts_close();
-		g_d[2]->hold = false;
-		ut_disk_release(g_d[2], 0);
+		held->hold = false;
+		ut_disk_release(held, 0);
 		poll_some_time();
 		poll_some_time();
 		rpc_end(&g_req);

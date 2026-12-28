@@ -5,9 +5,10 @@
 
 /*
  * JSON-RPC handlers for the CBT vbdev module: create and delete, the epoch
- * protocol (open, freeze, get_dirty_ranges, close, invalidate, list), the
- * rebuild controls, and the legacy tracking aliases. Each handler only decodes
- * and forwards; the rules live in vbdev_cbt.c.
+ * protocol (open, freeze, get_dirty_ranges, close, invalidate, list), reset and
+ * rotate, and the rebuild controls, which are tools for an operator at a shell:
+ * the control plane rebuilds through the raid. Each handler only decodes and
+ * forwards; the rules live in vbdev_cbt.c.
  */
 
 #include "vbdev_cbt_internal.h"
@@ -488,7 +489,6 @@ rpc_bdev_cbt_epoch_list(struct spdk_jsonrpc_request *request,
 	double dirty_ratio = (cbt->bitmap_size_bits > 0)
 		? (double)dirty_chunks / (double)cbt->bitmap_size_bits
 		: 0.0;
-	uint64_t writes_tracked = __atomic_load_n(&cbt->total_writes_tracked, __ATOMIC_RELAXED);
 
 	struct spdk_json_write_ctx *w = spdk_jsonrpc_begin_result(request);
 	spdk_json_write_object_begin(w);
@@ -496,7 +496,6 @@ rpc_bdev_cbt_epoch_list(struct spdk_jsonrpc_request *request,
 	spdk_json_write_named_uint64(w, "dirty_chunks", dirty_chunks);
 	spdk_json_write_named_uint64(w, "total_chunks", cbt->bitmap_size_bits);
 	spdk_json_write_named_double(w, "dirty_ratio", dirty_ratio);
-	spdk_json_write_named_uint64(w, "total_writes_tracked", writes_tracked);
 	/* The control-plane addresses an epoch by nonce and resolves its epoch_id
 	 * against this list, so nonce and truncated must ship here as well as in
 	 * get_bdevs. This list is the only view that also carries stale_backend_id. */
@@ -521,10 +520,9 @@ rpc_bdev_cbt_epoch_list(struct spdk_jsonrpc_request *request,
 SPDK_RPC_REGISTER("bdev_cbt_epoch_list", rpc_bdev_cbt_epoch_list, SPDK_RPC_RUNTIME)
 
 /* ================================================================== */
-/* Legacy RPCs                                                        */
+/* bdev_cbt_reset, bdev_cbt_rotate                                    */
 /* ================================================================== */
 
-/* bdev_cbt_start_tracking */
 struct rpc_cbt_name_only {
 	char *name;
 };
@@ -538,139 +536,6 @@ free_rpc_cbt_name_only(struct rpc_cbt_name_only *r)
 static const struct spdk_json_object_decoder rpc_cbt_name_only_decoders[] = {
 	{"name", offsetof(struct rpc_cbt_name_only, name), spdk_json_decode_string},
 };
-
-static void
-rpc_bdev_cbt_start_tracking(struct spdk_jsonrpc_request *request,
-			    const struct spdk_json_val *params)
-{
-	struct rpc_cbt_name_only req = {NULL};
-	int rc;
-
-	if (spdk_json_decode_object(params, rpc_cbt_name_only_decoders,
-				    SPDK_COUNTOF(rpc_cbt_name_only_decoders), &req)) {
-		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
-						 "Failed to decode parameters");
-		goto cleanup;
-	}
-
-	rc = bdev_cbt_start_tracking(req.name);
-	if (rc != 0) {
-		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
-		goto cleanup;
-	}
-
-	struct spdk_json_write_ctx *w = spdk_jsonrpc_begin_result(request);
-	spdk_json_write_bool(w, true);
-	spdk_jsonrpc_end_result(request, w);
-
-cleanup:
-	free_rpc_cbt_name_only(&req);
-}
-SPDK_RPC_REGISTER("bdev_cbt_start_tracking", rpc_bdev_cbt_start_tracking, SPDK_RPC_RUNTIME)
-
-/* bdev_cbt_stop_tracking */
-static void
-rpc_bdev_cbt_stop_tracking(struct spdk_jsonrpc_request *request,
-			   const struct spdk_json_val *params)
-{
-	struct rpc_cbt_name_only req = {NULL};
-	int rc;
-
-	if (spdk_json_decode_object(params, rpc_cbt_name_only_decoders,
-				    SPDK_COUNTOF(rpc_cbt_name_only_decoders), &req)) {
-		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
-						 "Failed to decode parameters");
-		goto cleanup;
-	}
-
-	rc = bdev_cbt_stop_tracking(req.name);
-	if (rc != 0) {
-		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
-		goto cleanup;
-	}
-
-	struct spdk_json_write_ctx *w = spdk_jsonrpc_begin_result(request);
-	spdk_json_write_bool(w, true);
-	spdk_jsonrpc_end_result(request, w);
-
-cleanup:
-	free_rpc_cbt_name_only(&req);
-}
-SPDK_RPC_REGISTER("bdev_cbt_stop_tracking", rpc_bdev_cbt_stop_tracking, SPDK_RPC_RUNTIME)
-
-/* bdev_cbt_get_dirty_ranges */
-struct rpc_cbt_get_dirty_legacy {
-	char     *name;
-	uint32_t  max_ranges;
-};
-
-static void
-free_rpc_cbt_get_dirty_legacy(struct rpc_cbt_get_dirty_legacy *r)
-{
-	free(r->name);
-}
-
-static const struct spdk_json_object_decoder rpc_cbt_get_dirty_legacy_decoders[] = {
-	{"name",       offsetof(struct rpc_cbt_get_dirty_legacy, name),       spdk_json_decode_string},
-	{"max_ranges", offsetof(struct rpc_cbt_get_dirty_legacy, max_ranges), spdk_json_decode_uint32, true},
-};
-
-static void
-rpc_bdev_cbt_get_dirty_ranges(struct spdk_jsonrpc_request *request,
-			      const struct spdk_json_val *params)
-{
-	struct rpc_cbt_get_dirty_legacy req = {NULL};
-	struct cbt_dirty_range *ranges = NULL;
-	uint32_t count = 0;
-	uint64_t dirty_chunks = 0, total_chunks = 0;
-	uint32_t chunk_size_kb = 0;
-	bool truncated = false;
-	int rc;
-
-	if (spdk_json_decode_object(params, rpc_cbt_get_dirty_legacy_decoders,
-				    SPDK_COUNTOF(rpc_cbt_get_dirty_legacy_decoders), &req)) {
-		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
-						 "Failed to decode parameters");
-		goto cleanup;
-	}
-
-	if (req.max_ranges > CBT_MAX_RANGES_LIMIT) {
-		req.max_ranges = CBT_MAX_RANGES_LIMIT;
-	}
-
-	rc = bdev_cbt_get_dirty_ranges(req.name, req.max_ranges,
-				       &ranges, &count,
-				       &dirty_chunks, &total_chunks,
-				       &chunk_size_kb, &truncated);
-	if (rc != 0) {
-		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
-		goto cleanup;
-	}
-
-	struct spdk_json_write_ctx *w = spdk_jsonrpc_begin_result(request);
-	spdk_json_write_object_begin(w);
-	spdk_json_write_named_uint64(w, "dirty_chunks", dirty_chunks);
-	spdk_json_write_named_uint64(w, "total_chunks", total_chunks);
-	spdk_json_write_named_uint32(w, "chunk_size_kb", chunk_size_kb);
-	spdk_json_write_named_bool(w, "truncated", truncated);
-
-	spdk_json_write_named_array_begin(w, "ranges");
-	for (uint32_t i = 0; i < count; i++) {
-		spdk_json_write_object_begin(w);
-		spdk_json_write_named_uint64(w, "offset_blocks", ranges[i].offset_blocks);
-		spdk_json_write_named_uint64(w, "length_blocks", ranges[i].length_blocks);
-		spdk_json_write_object_end(w);
-	}
-	spdk_json_write_array_end(w);
-
-	spdk_json_write_object_end(w);
-	spdk_jsonrpc_end_result(request, w);
-
-cleanup:
-	free(ranges);
-	free_rpc_cbt_get_dirty_legacy(&req);
-}
-SPDK_RPC_REGISTER("bdev_cbt_get_dirty_ranges", rpc_bdev_cbt_get_dirty_ranges, SPDK_RPC_RUNTIME)
 
 /* bdev_cbt_reset */
 static void

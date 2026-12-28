@@ -1,0 +1,281 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index d98f094..39e21d9 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -4256,11 +4256,23 @@ enum raid_process_verify_phase {
+ 	RAID_PROCESS_VERIFY_REREAD,
+ };
+ 
++/* Evariops 0113: a read or a write of the window under verify, and its wait for a bdev_io. */
++struct raid_process_verify_io {
++	struct raid_bdev_process	*process;
++	struct raid_base_bdev_info	*base_info;
++	struct spdk_io_channel		*ch;
++	struct iovec			*iov;
++	bool				write;
++	struct spdk_bdev_io_wait_entry	wait;
++};
++
+ struct raid_process_verify {
+ 	void				*buf_src;
+ 	void				*buf_tgt;
+ 	struct iovec			iov_src;
+ 	struct iovec			iov_tgt;
++	struct raid_process_verify_io	io_src;
++	struct raid_process_verify_io	io_tgt;
+ 	/* Nominal verify window (blocks) — process->max_window_size shrinks on
+ 	 * the last copy window, so it cannot be reused here. */
+ 	uint64_t			window_size;
+@@ -4357,15 +4369,12 @@ raid_bdev_process_verify_unlock(struct raid_bdev_process *process)
+ static void raid_bdev_process_verify_window_io_done(struct raid_bdev_process *process);
+ 
+ static void
+-raid_bdev_process_verify_io_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++raid_bdev_process_verify_io_ended(struct raid_bdev_process *process, int status)
+ {
+-	struct raid_bdev_process *process = cb_arg;
+ 	struct raid_process_verify *verify = process->verify;
+ 
+-	spdk_bdev_free_io(bdev_io);
+-
+-	if (!success && verify->status == 0) {
+-		verify->status = -EIO;
++	if (verify->status == 0) {
++		verify->status = status;
+ 	}
+ 
+ 	assert(verify->ios_remaining > 0);
+@@ -4376,13 +4385,63 @@ raid_bdev_process_verify_io_cb(struct spdk_bdev_io *bdev_io, bool success, void
+ 	raid_bdev_process_verify_window_io_done(process);
+ }
+ 
++static void
++raid_bdev_process_verify_io_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	spdk_bdev_free_io(bdev_io);
++	raid_bdev_process_verify_io_ended(cb_arg, success ? 0 : -EIO);
++}
++
++/* Evariops 0113: the host's I/O may have every bdev_io of the thread. The window waits for one:
++ * failed for that, the rebuild was, and its target left with all that had been copied. */
++static void
++_raid_bdev_process_verify_io_submit(void *ctx)
++{
++	struct raid_process_verify_io *io = ctx;
++	struct raid_process_verify *verify = io->process->verify;
++	int rc;
++
++	if (io->write) {
++		rc = raid_bdev_writev_blocks_ext(io->base_info, io->ch, io->iov, 1,
++						 verify->window_offset, verify->window_blocks,
++						 raid_bdev_process_verify_io_cb, io->process, NULL);
++	} else {
++		rc = raid_bdev_readv_blocks_ext(io->base_info, io->ch, io->iov, 1,
++						verify->window_offset, verify->window_blocks,
++						raid_bdev_process_verify_io_cb, io->process, NULL);
++	}
++	if (rc == -ENOMEM) {
++		io->wait.bdev = spdk_bdev_desc_get_bdev(io->base_info->desc);
++		io->wait.cb_fn = _raid_bdev_process_verify_io_submit;
++		io->wait.cb_arg = io;
++		io->wait.dep_unblock = true;
++		rc = spdk_bdev_queue_io_wait(io->wait.bdev, io->ch, &io->wait);
++	}
++	if (rc != 0) {
++		raid_bdev_process_verify_io_ended(io->process, rc);
++	}
++}
++
++static void
++raid_bdev_process_verify_io_submit(struct raid_bdev_process *process,
++				   struct raid_process_verify_io *io,
++				   struct raid_base_bdev_info *base_info,
++				   struct spdk_io_channel *ch, struct iovec *iov, bool write)
++{
++	io->process = process;
++	io->base_info = base_info;
++	io->ch = ch;
++	io->iov = iov;
++	io->write = write;
++	_raid_bdev_process_verify_io_submit(io);
++}
++
+ static void
+ raid_bdev_process_verify_window_io_done(struct raid_bdev_process *process)
+ {
+ 	struct raid_process_verify *verify = process->verify;
+ 	struct raid_bdev *raid_bdev = process->raid_bdev;
+ 	uint64_t len = verify->window_blocks * raid_bdev->bdev.blocklen;
+-	int rc;
+ 
+ 	assert(spdk_get_thread() == process->thread);
+ 
+@@ -4427,30 +4486,18 @@ raid_bdev_process_verify_window_io_done(struct raid_bdev_process *process)
+ 		verify->recopied = true;
+ 		verify->phase = RAID_PROCESS_VERIFY_RECOPY_WRITE;
+ 		verify->ios_remaining = 1;
+-		rc = raid_bdev_writev_blocks_ext(process->target,
+-						 process->raid_ch->process.target_ch,
+-						 &verify->iov_src, 1, verify->window_offset,
+-						 verify->window_blocks,
+-						 raid_bdev_process_verify_io_cb, process, NULL);
+-		if (rc != 0) {
+-			verify->status = rc;
+-			raid_bdev_process_verify_unlock(process);
+-		}
++		raid_bdev_process_verify_io_submit(process, &verify->io_tgt, process->target,
++						   process->raid_ch->process.target_ch,
++						   &verify->iov_src, true);
+ 		return;
+ 	case RAID_PROCESS_VERIFY_RECOPY_WRITE:
+ 		/* The re-copy is a real copy — it counts (registry bytes). */
+ 		raid_rebuild_outcome_add_bytes(process->outcome, len);
+ 		verify->phase = RAID_PROCESS_VERIFY_REREAD;
+ 		verify->ios_remaining = 1;
+-		rc = raid_bdev_readv_blocks_ext(process->target,
+-						process->raid_ch->process.target_ch,
+-						&verify->iov_tgt, 1, verify->window_offset,
+-						verify->window_blocks,
+-						raid_bdev_process_verify_io_cb, process, NULL);
+-		if (rc != 0) {
+-			verify->status = rc;
+-			raid_bdev_process_verify_unlock(process);
+-		}
++		raid_bdev_process_verify_io_submit(process, &verify->io_tgt, process->target,
++						   process->raid_ch->process.target_ch,
++						   &verify->iov_tgt, false);
+ 		return;
+ 	default:
+ 		assert(false);
+@@ -4485,7 +4532,6 @@ raid_bdev_process_verify_range_locked(void *ctx, int status)
+ 	struct raid_process_verify *verify = process->verify;
+ 	struct raid_base_bdev_info *source;
+ 	struct spdk_io_channel *src_ch;
+-	int rc;
+ 
+ 	if (status != 0) {
+ 		verify->status = status;
+@@ -4513,28 +4559,11 @@ raid_bdev_process_verify_range_locked(void *ctx, int status)
+ 
+ 	src_ch = raid_bdev_channel_get_base_channel(process->raid_ch,
+ 			raid_bdev_base_bdev_slot(source));
+-	rc = raid_bdev_readv_blocks_ext(source, src_ch, &verify->iov_src, 1,
+-					verify->window_offset, verify->window_blocks,
+-					raid_bdev_process_verify_io_cb, process, NULL);
+-	if (rc != 0) {
+-		verify->status = rc;
+-		verify->ios_remaining = 0;
+-		raid_bdev_process_verify_unlock(process);
+-		return;
+-	}
+-
+-	rc = raid_bdev_readv_blocks_ext(process->target, process->raid_ch->process.target_ch,
+-					&verify->iov_tgt, 1, verify->window_offset,
+-					verify->window_blocks,
+-					raid_bdev_process_verify_io_cb, process, NULL);
+-	if (rc != 0) {
+-		if (verify->status == 0) {
+-			verify->status = rc;
+-		}
+-		/* The source read is in flight — its completion routes through
+-		 * io_done, which sees status != 0 and unlocks. */
+-		verify->ios_remaining = 1;
+-	}
++	raid_bdev_process_verify_io_submit(process, &verify->io_src, source, src_ch,
++					   &verify->iov_src, false);
++	raid_bdev_process_verify_io_submit(process, &verify->io_tgt, process->target,
++					   process->raid_ch->process.target_ch, &verify->iov_tgt,
++					   false);
+ }
+ 
+ static void
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index c37b033..c412815 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -243,8 +243,19 @@ spdk_json_write_named_uint64(struct spdk_json_write_ctx *w, const char *name, ui
+ DEFINE_STUB(spdk_json_write_named_string_fmt, int, (struct spdk_json_write_ctx *w,
+ 		const char *name, const char *fmt, ...), 0);
+ DEFINE_STUB(spdk_strerror, const char *, (int errnum), NULL);
+-DEFINE_STUB(spdk_bdev_queue_io_wait, int, (struct spdk_bdev *bdev, struct spdk_io_channel *ch,
+-		struct spdk_bdev_io_wait_entry *entry), 0);
++/* Evariops 0113: the I/O to come that find no bdev_io, and how many waited for one. */
++static uint32_t g_ut_no_bdev_io;
++static uint32_t g_ut_io_waits;
++
++int
++spdk_bdev_queue_io_wait(struct spdk_bdev *bdev, struct spdk_io_channel *ch,
++			struct spdk_bdev_io_wait_entry *entry)
++{
++	g_ut_io_waits++;
++	spdk_thread_send_msg(spdk_get_thread(), entry->cb_fn, entry->cb_arg);
++
++	return 0;
++}
+ /* Evariops 0088: the domains each member declares: none, unless a test names it. */
+ static struct {
+ 	struct spdk_bdev		*bdev;
+@@ -346,6 +357,10 @@ spdk_bdev_readv_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel *
+ {
+ 	int i;
+ 
++	if (g_ut_no_bdev_io > 0) {
++		g_ut_no_bdev_io--;
++		return -ENOMEM;
++	}
+ 	if (g_ut_base_reads_zeroes) {
+ 		SPDK_CU_ASSERT_FATAL(desc != NULL && ch != NULL);
+ 		for (i = 0; i < iovcnt; i++) {
+@@ -371,6 +386,10 @@ spdk_bdev_writev_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel
+ 			    uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg,
+ 			    struct spdk_bdev_ext_io_opts *opts)
+ {
++	if (g_ut_no_bdev_io > 0) {
++		g_ut_no_bdev_io--;
++		return -ENOMEM;
++	}
+ 	if (g_ut_base_heals) {
+ 		SPDK_CU_ASSERT_FATAL(g_ut_base_diverges == (void *)desc);
+ 		g_ut_base_diverges = NULL;
+@@ -5021,6 +5040,33 @@ test_raid_rebuild_outcome_counts_what_its_verify_repaired(void)
+ 	ut_verify_teardown();
+ }
+ 
++/* Evariops 0113: the verify phase of a rebuild waits for the bdev_io that its reads, and the copy
++ * of a window that differs, do not find: the host's I/O has them, for a while. */
++static void
++test_raid_process_verify_waits_for_a_bdev_io(void)
++{
++	struct raid_bdev *raid_bdev;
++
++	raid_bdev = ut_verify_setup(2);
++	ut_leg_joins_write_only("Nvme2n1");
++	g_ut_base_diverges = spdk_bdev_get_by_name("Nvme2n1");
++	g_ut_base_diverges_from = 0;
++	g_ut_base_heals = true;
++	g_ut_no_bdev_io = 5;
++	g_ut_io_waits = 0;
++	CU_ASSERT(ut_seeded_rebuild("Nvme2n1", "rebuild-ut") == 0);
++	poll_app_thread();
++	ut_run_process(raid_bdev);
++	g_ut_base_heals = false;
++	CU_ASSERT(g_ut_no_bdev_io == 0);
++	CU_ASSERT(g_ut_io_waits == 5);
++	CU_ASSERT(raid_rebuild_outcome_find("rebuild-ut")->state == RAID_REBUILD_OUTCOME_SUCCEEDED);
++	CU_ASSERT(raid_rebuild_outcome_find("rebuild-ut")->verified);
++	CU_ASSERT(ut_view_serves("Nvme2n1"));
++	g_ut_no_bdev_io = 0;
++	ut_verify_teardown();
++}
++
+ /* Evariops 0098: a member without a stamp may have been out when its raid joined a
+  * lineage. Discovery that starts with it finds its stamped peer next: that one is left to
+  * a create in its view too, and so is the member, whose raid is let go. */
+@@ -6639,6 +6685,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_outcome_proves_its_own_members);
+ 	CU_ADD_TEST(suite, test_raid_process_verify_outlives_its_source);
+ 	CU_ADD_TEST(suite, test_raid_rebuild_outcome_counts_what_its_verify_repaired);
++	CU_ADD_TEST(suite, test_raid_process_verify_waits_for_a_bdev_io);
+ 	CU_ADD_TEST(suite, test_raid_discovery_leaves_a_stamped_peer_to_a_create_in_view);
+ 	CU_ADD_TEST(suite, test_raid_outlives_its_superblock_writes);
+ 	CU_ADD_TEST(suite, test_raid_superblock_rpcs_flush_what_they_write);

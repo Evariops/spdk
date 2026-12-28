@@ -83,6 +83,9 @@ jobs:
       - name: Every patch has its row in patches/README.md
         run: scripts/patches.sh index
 
+      - name: evariops_get_capabilities names every RPC of the fork
+        run: scripts/rpc-methods.sh check
+
       - name: SBOM enrichment
         run: .github/scripts/test-enrich-sbom.sh
 
@@ -441,6 +444,23 @@ jobs:
             -v "$PWD/images/spdk/local-functional.sh:/local-functional.sh:ro" \
             --entrypoint bash "$IMAGE" /local-functional.sh
 
+      # The binary that ships has no asserts, and its own timeouts: a debug build gives a
+      # Connect no limit where a release build gives it half a second. The release image has
+      # no shell, so its binary runs in the debug image, which has the same Fedora libraries.
+      - name: The same, on the release binary
+        env:
+          IMAGE: ghcr.io/evariops/spdk-debug:${{ needs.compute-tag.outputs.tag }}-amd64
+          RELEASE: ghcr.io/evariops/spdk:${{ needs.compute-tag.outputs.tag }}-amd64
+        run: |
+          set -euo pipefail
+          id="$(docker create "$RELEASE")"
+          docker cp "${id}:/usr/local/bin/spdk_tgt" spdk_tgt.release
+          docker rm "$id" > /dev/null
+          docker run --rm --user 0:0 -e SPDK_TGT=/spdk_tgt.release \
+            -v "$PWD/spdk_tgt.release:/spdk_tgt.release:ro" \
+            -v "$PWD/images/spdk/local-functional.sh:/local-functional.sh:ro" \
+            --entrypoint bash "$IMAGE" /local-functional.sh
+
       - name: Write, verify, repair and degrade a raid5f
         env:
           IMAGE: ghcr.io/evariops/spdk-debug:${{ needs.compute-tag.outputs.tag }}-amd64
@@ -493,14 +513,15 @@ jobs:
             --annotation "index:org.opencontainers.image.version=${TAG}" \
             --annotation "index:org.opencontainers.image.source=https://github.com/Evariops/spdk" \
             -t "${IMAGE}:${TAG}" \
-            -t "${IMAGE}:latest" \
             "${IMAGE}:${TAG}-amd64" \
             "${IMAGE}:${TAG}-arm64"
 
-          # Floating minor tag (e.g. v26.09 from v26.09.0)
+          # The floating tags, v26.09 and latest, follow vX.Y.Z only: a pre-release
+          # (v26.09.0-rc1) moves neither.
           if [[ -n "${MINOR_TAG}" ]]; then
             docker buildx imagetools create \
               -t "${IMAGE}:${MINOR_TAG}" \
+              -t "${IMAGE}:latest" \
               "${IMAGE}:${TAG}-amd64" \
               "${IMAGE}:${TAG}-arm64"
           fi

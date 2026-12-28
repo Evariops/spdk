@@ -281,6 +281,77 @@ host_reads(uint64_t lba, uint64_t num, uint8_t c)
 	return true;
 }
 
+/* ── Being short of bdev_ios ───────────────────────────────────────── */
+
+/* Takes every bdev_io of the thread, on a disk of its own that answers nothing, and gives
+ * them back one at a time. */
+struct hog {
+	struct ut_disk			*disk;
+	struct ut_host			host;
+	struct spdk_bdev_io_wait_entry	wait;
+	bool				waiting;
+};
+
+static bool
+hog_take(struct hog *h)
+{
+	if (spdk_bdev_read_blocks(h->host.desc, h->host.ch, h->host.buf, 0, 1, ut_host_done,
+				  &h->host) != 0) {
+		return false;
+	}
+	h->host.outstanding++;
+	return true;
+}
+
+static void
+hog_start(struct hog *h)
+{
+	memset(h, 0, sizeof(*h));
+	h->disk = ut_disk_create("hog", 8);
+	h->disk->hold = true;
+	ut_host_open(&h->host, "hog", false);
+	ut_nomem(true);
+	while (hog_take(h)) {}
+}
+
+static void
+hog_take_next(void *arg)
+{
+	struct hog *h = arg;
+
+	h->waiting = false;
+	CU_ASSERT(hog_take(h));
+}
+
+/* Gives a bdev_io back to whoever waits, and takes it again right after its first use. */
+static void
+hog_step(struct hog *h)
+{
+	if (!h->waiting) {
+		h->waiting = true;
+		h->wait = (struct spdk_bdev_io_wait_entry) {
+			.bdev = &h->disk->bdev, .cb_fn = hog_take_next, .cb_arg = h
+		};
+		CU_ASSERT(spdk_bdev_queue_io_wait(h->wait.bdev, h->host.ch, &h->wait) == 0);
+	}
+	ut_disk_release(h->disk, 1);
+	poll_threads();
+}
+
+static void
+hog_stop(struct hog *h)
+{
+	ut_nomem(false);
+	h->disk->hold = false;
+	ut_disk_release(h->disk, 0);
+	poll_threads();
+	ut_disk_release(h->disk, 0);
+	poll_threads();
+	CU_ASSERT(!h->waiting);
+	ut_host_close(&h->host);
+	ut_disk_free(h->disk);
+}
+
 /* ── Layout and routing ────────────────────────────────────────────── */
 
 static void
@@ -559,6 +630,140 @@ test_md_leg_failure_in_wide_flush(void)
 	/* a data band's part has no mirror */
 	CU_ASSERT(host_mgmt(spdk_bdev_unmap_blocks, 0, BAND2) == -EIO);
 	g_d[1]->fail[SPDK_BDEV_IO_TYPE_UNMAP] = false;
+	tier_teardown();
+}
+
+/* A mirror taken down after it took a write, by another write that failed on it, does not
+ * serve that write: it is not acknowledged when the mirror that serves refused it. */
+static void
+test_md_write_only_the_down_leg_took(void)
+{
+	struct ut_host other;
+
+	tier_setup(3);
+	ut_host_open(&other, "tc", true);
+	CU_ASSERT(ut_host_write(&g_host, 0, 2, '1') == 0);
+
+	g_d[0]->hold = true;
+	g_d[1]->hold = true;
+	ut_host_write_start(&g_host, 0, 1, 'x');
+	ut_host_write_start(&other, 1, 1, '2');
+	poll_threads();
+	CU_ASSERT(g_d[0]->held == 2 && g_d[1]->held == 2);
+	g_d[0]->fail_next_writes = 1;
+	ut_disk_release(g_d[0], 1);
+	poll_threads();
+	CU_ASSERT(band_state(0) == TIER_BAND_DEGRADED);
+	ut_disk_release(g_d[0], 0);
+	ut_disk_release(g_d[1], 1);
+	poll_threads();
+	g_d[1]->fail_next_writes = 1;
+	ut_disk_release(g_d[1], 1);
+	g_d[0]->hold = false;
+	g_d[1]->hold = false;
+	ut_disk_release(g_d[1], 0);
+	poll_threads();
+	CU_ASSERT(band_state(1) == TIER_BAND_ACTIVE);
+	CU_ASSERT(g_host.outstanding == 0 && g_host.last_status == 0);
+	CU_ASSERT(host_reads(0, 1, 'x'));
+	CU_ASSERT(other.outstanding == 0 && other.last_status == -EIO);
+	CU_ASSERT(host_reads(1, 1, '1'));
+	ut_host_close(&other);
+	tier_teardown();
+}
+
+/* A second resync is refused while one runs. */
+static void
+test_md_resync_one_at_a_time(void)
+{
+	int rc = -EINPROGRESS, second = -EINPROGRESS;
+
+	tier_setup(3);
+	CU_ASSERT(ut_host_write(&g_host, 0, MD, '1') == 0);
+	g_d[1]->fail_next_writes = 1;
+	CU_ASSERT(ut_host_write(&g_host, 0, 1, '2') == 0);
+	g_d[1]->hold = true;
+	CU_ASSERT(vbdev_tier_resync_md(tc(), 1, done_cb, &rc) == 0);
+	poll_threads();
+	CU_ASSERT(g_d[1]->held == 1);
+	CU_ASSERT(vbdev_tier_resync_md(tc(), 1, done_cb, &second) == -EBUSY);
+	g_d[1]->hold = false;
+	ut_disk_release(g_d[1], 0);
+	poll_threads();
+	CU_ASSERT(rc == 0 && second == -EINPROGRESS);
+	CU_ASSERT(band_state(1) == TIER_BAND_ACTIVE);
+	/* over, it leaves the way free */
+	CU_ASSERT(resync_md(1) == 0);
+	tier_teardown();
+}
+
+/* A resync short of bdev_ios at each of its steps goes on when there are some. */
+static void
+test_md_resync_no_bdev_io(void)
+{
+	int i, rc = -EINPROGRESS;
+	struct hog hog;
+
+	tier_setup(3);
+	CU_ASSERT(ut_host_write(&g_host, 0, MD, '1') == 0);
+	g_d[1]->fail_next_writes = 1;
+	CU_ASSERT(ut_host_write(&g_host, 0, 1, '2') == 0);
+	hog_start(&hog);
+	CU_ASSERT(vbdev_tier_resync_md(tc(), 1, done_cb, &rc) == 0);
+	poll_threads();
+	for (i = 0; i < 40 && rc == -EINPROGRESS; i++) {
+		hog_step(&hog);
+	}
+	CU_ASSERT(i > 3);
+	hog_stop(&hog);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(band_state(1) == TIER_BAND_ACTIVE);
+	CU_ASSERT(ut_holds(g_d[1], SB, 1, '2') && ut_holds(g_d[1], SB + 1, MD - 1, '1'));
+	tier_teardown();
+}
+
+/* A reset reaches every disk even when it runs short of bdev_ios on its way. */
+static void
+test_reset(void)
+{
+	struct hog hog;
+	int i;
+
+	tier_setup(4);
+	g_host.outstanding++;
+	CU_ASSERT(spdk_bdev_reset(g_host.desc, g_host.ch, ut_host_done, &g_host) == 0);
+	poll_threads();
+	CU_ASSERT(g_host.outstanding == 0 && g_host.last_status == 0);
+	for (i = 0; i < 4; i++) {
+		CU_ASSERT(g_d[i]->count[SPDK_BDEV_IO_TYPE_RESET] == 1);
+	}
+
+	/* one for the composite's reset, and one for the disks, in turn */
+	hog_start(&hog);
+	ut_disk_release(hog.disk, 2);
+	g_host.outstanding++;
+	g_host.last_status = -EINPROGRESS;
+	CU_ASSERT(spdk_bdev_reset(g_host.desc, g_host.ch, ut_host_done, &g_host) == 0);
+	poll_threads();
+	hog_stop(&hog);
+	CU_ASSERT(g_host.outstanding == 0 && g_host.last_status == 0);
+	for (i = 0; i < 4; i++) {
+		CU_ASSERT(g_d[i]->count[SPDK_BDEV_IO_TYPE_RESET] == 2);
+	}
+
+	/* a disk that does not reset fails it; one that is gone is not asked */
+	g_d[2]->fail[SPDK_BDEV_IO_TYPE_RESET] = true;
+	g_host.outstanding++;
+	CU_ASSERT(spdk_bdev_reset(g_host.desc, g_host.ch, ut_host_done, &g_host) == 0);
+	poll_threads();
+	CU_ASSERT(g_host.outstanding == 0 && g_host.last_status == -EIO);
+	g_d[2]->fail[SPDK_BDEV_IO_TYPE_RESET] = false;
+	ut_disk_unplug(g_d[2]);
+	g_host.outstanding++;
+	CU_ASSERT(spdk_bdev_reset(g_host.desc, g_host.ch, ut_host_done, &g_host) == 0);
+	poll_threads();
+	CU_ASSERT(g_host.outstanding == 0 && g_host.last_status == 0);
+	ut_disk_plug(g_d[2]);
 	tier_teardown();
 }
 
@@ -1412,6 +1617,50 @@ test_relocate_copy(void)
 	tier_teardown();
 }
 
+/* A copy short of bdev_ios at each of its steps goes on when there are some. */
+static void
+test_relocate_no_bdev_io(void)
+{
+	int i, rc = -EINPROGRESS;
+	struct hog hog;
+
+	tier_setup(4);
+	CU_ASSERT(ut_host_write(&g_host, BAND0, CLUSTER, 'a') == 0);
+	hog_start(&hog);
+	CU_ASSERT(vbdev_tier_relocate_copy(tc(), BAND0, BAND2, CLUSTER, true, done_cb, &rc) == 0);
+	poll_threads();
+	for (i = 0; i < 40 && rc == -EINPROGRESS; i++) {
+		hog_step(&hog);
+	}
+	/* a read, a write, a flush, a read back */
+	CU_ASSERT(i == 4);
+	hog_stop(&hog);
+	CU_ASSERT(rc == 0);
+	ut_disk_power_cut(g_d[2]);
+	CU_ASSERT(host_reads(BAND2, CLUSTER, 'a'));
+	tier_teardown();
+}
+
+/* So does the registration, which reads every disk's superblock. */
+static void
+test_register_no_bdev_io(void)
+{
+	int i, rc = -EINPROGRESS;
+	struct hog hog;
+
+	tier_disks();
+	SPDK_CU_ASSERT_FATAL(vbdev_tier_create("tc", MD, CLUSTER) != NULL);
+	for (i = 0; i < NUM_DISKS; i++) {
+		SPDK_CU_ASSERT_FATAL(add_band(i) == 0);
+	}
+	hog_start(&hog);
+	CU_ASSERT(vbdev_tier_register(tc(), done_cb, &rc) == 0);
+	poll_threads();
+	hog_stop(&hog);
+	CU_ASSERT(rc == 0);
+	tier_teardown();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1429,6 +1678,10 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_no_bdev_io);
 	CU_ADD_TEST(suite, test_md_last_leg_stays);
 	CU_ADD_TEST(suite, test_md_leg_failure_in_wide_flush);
+	CU_ADD_TEST(suite, test_md_write_only_the_down_leg_took);
+	CU_ADD_TEST(suite, test_md_resync_one_at_a_time);
+	CU_ADD_TEST(suite, test_md_resync_no_bdev_io);
+	CU_ADD_TEST(suite, test_reset);
 	CU_ADD_TEST(suite, test_md_ack_waits_for_the_degrade);
 	CU_ADD_TEST(suite, test_md_resync_not_durable);
 	CU_ADD_TEST(suite, test_md_resync_of_an_unplugged_leg);
@@ -1446,6 +1699,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_register_is_durable);
 	CU_ADD_TEST(suite, test_admission);
 	CU_ADD_TEST(suite, test_relocate_copy);
+	CU_ADD_TEST(suite, test_relocate_no_bdev_io);
+	CU_ADD_TEST(suite, test_register_no_bdev_io);
 
 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
 	CU_cleanup_registry();

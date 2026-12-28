@@ -1,0 +1,211 @@
+diff --git a/module/bdev/nvme/nvme_rpc.c b/module/bdev/nvme/nvme_rpc.c
+index fc322f0..cc71ebb 100644
+--- a/module/bdev/nvme/nvme_rpc.c
++++ b/module/bdev/nvme/nvme_rpc.c
+@@ -41,6 +41,9 @@ struct rpc_bdev_nvme_send_cmd_tmp {
+ 	struct rpc_bdev_nvme_send_cmd_resp	resp;
+ 	struct nvme_ctrlr		*nvme_ctrlr;
+ 	struct spdk_io_channel		*ctrlr_io_ch;
++	/* Evariops 0119 */
++	struct spdk_poller		*timeout_poller;
++	bool				timed_out;
+ };
+ 
+ /* TODO: replace with free_rpc_bdev_nvme_send_cmd */
+@@ -134,10 +137,48 @@ nvme_rpc_bdev_nvme_cb(void *ref, const struct spdk_nvme_cpl *cpl)
+ 		spdk_put_io_channel(ctx->ctrlr_io_ch);
+ 		ctx->ctrlr_io_ch = NULL;
+ 	}
++	spdk_poller_unregister(&ctx->timeout_poller);
++	if (ctx->timed_out) {
++		free_rpc_bdev_nvme_send_cmd_tmp(ctx);
++		return;
++	}
+ 
+ 	rpc_bdev_nvme_send_cmd_complete(ctx, cpl);
+ }
+ 
++static void
++rpc_bdev_nvme_send_cmd_aborted(void *cb_arg, const struct spdk_nvme_cpl *cpl)
++{
++}
++
++/* Evariops 0119: timeout_ms was read and forgotten: a controller that does not answer held the
++ * caller for as long. The caller learns that nobody knows what became of the command, whose
++ * buffers stay with it until it comes back. */
++static int
++rpc_bdev_nvme_send_cmd_timed_out(void *arg)
++{
++	struct rpc_bdev_nvme_send_cmd_tmp *ctx = arg;
++	struct spdk_nvme_qpair *io_qpair = NULL;
++
++	spdk_poller_unregister(&ctx->timeout_poller);
++	ctx->timed_out = true;
++	SPDK_WARNLOG("%s: no answer to command 0x%x after %u ms\n", ctx->req.name,
++		     ctx->req.cmdbuf->opc, ctx->req.timeout_ms);
++	spdk_jsonrpc_send_error_response(ctx->jsonrpc_request, -ETIMEDOUT, spdk_strerror(ETIMEDOUT));
++
++	if (ctx->ctrlr_io_ch != NULL) {
++		io_qpair = bdev_nvme_get_io_qpair(ctx->ctrlr_io_ch);
++		if (io_qpair == NULL) {
++			/* its disconnect brings the command back */
++			return SPDK_POLLER_BUSY;
++		}
++	}
++	spdk_nvme_ctrlr_cmd_abort_ext(ctx->nvme_ctrlr->ctrlr, io_qpair, ctx,
++				      rpc_bdev_nvme_send_cmd_aborted, NULL);
++
++	return SPDK_POLLER_BUSY;
++}
++
+ static int
+ nvme_rpc_admin_cmd_bdev_nvme(struct rpc_bdev_nvme_send_cmd_tmp *ctx, struct spdk_nvme_cmd *cmd,
+ 			     void *buf, uint32_t nbytes, uint32_t timeout_ms)
+@@ -191,6 +232,14 @@ rpc_bdev_nvme_send_cmd_exec(struct rpc_bdev_nvme_send_cmd_tmp *ctx)
+ 	struct rpc_bdev_nvme_send_cmd_req *req = &ctx->req;
+ 	int ret = -EINVAL;
+ 
++	if (req->timeout_ms > 0) {
++		ctx->timeout_poller = SPDK_POLLER_REGISTER(rpc_bdev_nvme_send_cmd_timed_out, ctx,
++				      req->timeout_ms * SPDK_MSEC_TO_USEC);
++		if (ctx->timeout_poller == NULL) {
++			return -ENOMEM;
++		}
++	}
++
+ 	switch (req->cmd_type) {
+ 	case RPC_BDEV_NVME_CMD_TYPE_ADMIN:
+ 		ret = nvme_rpc_admin_cmd_bdev_nvme(ctx, req->cmdbuf, req->data,
+@@ -201,6 +250,9 @@ rpc_bdev_nvme_send_cmd_exec(struct rpc_bdev_nvme_send_cmd_tmp *ctx)
+ 						req->data_len, req->md, req->md_len, req->timeout_ms);
+ 		break;
+ 	}
++	if (ret < 0) {
++		spdk_poller_unregister(&ctx->timeout_poller);
++	}
+ 
+ 	return ret;
+ }
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index cdf669c..e8f4da0 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -68,12 +68,25 @@ DEFINE_RETURN_MOCK(spdk_nvme_ctrlr_get_memory_domains, int);
+ DEFINE_STUB(spdk_memory_domain_get_dma_device_type, enum spdk_dma_device_type,
+ 	    (struct spdk_memory_domain *domain), SPDK_DMA_DEVICE_TYPE_RDMA);
+ 
+-DEFINE_STUB_V(spdk_jsonrpc_send_error_response, (struct spdk_jsonrpc_request *request,
+-		int error_code, const char *msg));
+ DEFINE_STUB(spdk_jsonrpc_begin_result, struct spdk_json_write_ctx *,
+ 	    (struct spdk_jsonrpc_request *request), NULL);
+-DEFINE_STUB_V(spdk_jsonrpc_end_result,
+-	      (struct spdk_jsonrpc_request *request, struct spdk_json_write_ctx *w));
++
++/* What the RPCs of nvme_rpc.c answered. */
++static int g_ut_rpc_errors, g_ut_rpc_error, g_ut_rpc_results;
++
++void
++spdk_jsonrpc_send_error_response(struct spdk_jsonrpc_request *request, int error_code,
++				 const char *msg)
++{
++	g_ut_rpc_errors++;
++	g_ut_rpc_error = error_code;
++}
++
++void
++spdk_jsonrpc_end_result(struct spdk_jsonrpc_request *request, struct spdk_json_write_ctx *w)
++{
++	g_ut_rpc_results++;
++}
+ 
+ DEFINE_STUB_V(spdk_nvme_transport_get_opts, (struct spdk_nvme_transport_opts *opts,
+ 		size_t opts_size));
+@@ -8541,6 +8554,80 @@ test_nvme_rpc_io_cmd_needs_a_connected_qpair(void)
+ 	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
+ }
+ 
++static void
++ut_nvme_rpc_send_admin_cmd(struct nvme_ctrlr *nvme_ctrlr, uint32_t timeout_ms)
++{
++	struct rpc_bdev_nvme_send_cmd_tmp *ctx;
++
++	ctx = calloc(1, sizeof(*ctx));
++	SPDK_CU_ASSERT_FATAL(ctx != NULL);
++	ctx->nvme_ctrlr = nvme_ctrlr;
++	ctx->jsonrpc_request = (struct spdk_jsonrpc_request *)ctx;
++	ctx->req.cmd_type = RPC_BDEV_NVME_CMD_TYPE_ADMIN;
++	ctx->req.timeout_ms = timeout_ms;
++	ctx->req.name = strdup("nvme0");
++	ctx->req.cmdbuf = calloc(1, sizeof(*ctx->req.cmdbuf));
++	SPDK_CU_ASSERT_FATAL(ctx->req.cmdbuf != NULL);
++	ctx->req.cmdbuf->opc = SPDK_NVME_OPC_GET_LOG_PAGE;
++	g_ut_rpc_errors = g_ut_rpc_results = g_ut_rpc_error = 0;
++	CU_ASSERT(rpc_bdev_nvme_send_cmd_exec(ctx) == 0);
++}
++
++/* Evariops 0119: bdev_nvme_send_cmd answers after timeout_ms when the controller does not, once,
++ * and the command is aborted. */
++static void
++test_nvme_rpc_cmd_times_out(void)
++{
++	struct spdk_nvme_transport_id trid = {};
++	struct spdk_nvme_ctrlr ctrlr = {};
++	struct nvme_ctrlr *nvme_ctrlr;
++
++	ut_init_trid(&trid);
++	TAILQ_INIT(&ctrlr.adminq.outstanding_reqs);
++	TAILQ_INIT(&ctrlr.active_io_qpairs);
++	set_thread(0);
++	CU_ASSERT(nvme_ctrlr_create(&ctrlr, "nvme0", &trid, NULL) == 0);
++	nvme_ctrlr = nvme_ctrlr_get_by_name("nvme0");
++	SPDK_CU_ASSERT_FATAL(nvme_ctrlr != NULL);
++
++	/* the controller is polled by a poller of its own: held, it does not answer */
++	spdk_poller_pause(nvme_ctrlr->adminq_timer_poller);
++	ut_nvme_rpc_send_admin_cmd(nvme_ctrlr, 100);
++	spdk_delay_us(99 * 1000);
++	poll_threads();
++	CU_ASSERT(g_ut_rpc_errors == 0);
++	spdk_delay_us(1000);
++	poll_threads();
++	CU_ASSERT(g_ut_rpc_errors == 1);
++	CU_ASSERT(g_ut_rpc_error == -ETIMEDOUT);
++	spdk_delay_us(200 * 1000);
++	poll_threads();
++	spdk_poller_resume(nvme_ctrlr->adminq_timer_poller);
++	spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
++	poll_threads();
++	spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
++	poll_threads();
++	CU_ASSERT(g_ut_rpc_errors == 1);
++	CU_ASSERT(g_ut_rpc_results == 0);
++	CU_ASSERT(ctrlr.adminq.num_outstanding_reqs == 0);
++
++	/* answered in time: nothing comes after */
++	ut_nvme_rpc_send_admin_cmd(nvme_ctrlr, 100);
++	spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
++	poll_threads();
++	CU_ASSERT(g_ut_rpc_results == 1);
++	spdk_delay_us(200 * 1000);
++	poll_threads();
++	CU_ASSERT(g_ut_rpc_errors == 0);
++	CU_ASSERT(g_ut_rpc_results == 1);
++
++	CU_ASSERT(spdk_bdev_nvme_delete("nvme0", &g_any_path, NULL, NULL) == 0);
++	poll_threads();
++	spdk_delay_us(1000);
++	poll_threads();
++	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
++}
++
+ static void
+ ut_secondary_trid_done(void *cb_ctx, size_t bdev_count, int rc)
+ {
+@@ -8761,6 +8848,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_multipath_opts_validation);
+ 	CU_ADD_TEST(suite, test_bdev_nvme_ctrlr_iterators);
+ 	CU_ADD_TEST(suite, test_nvme_rpc_io_cmd_needs_a_connected_qpair);
++	CU_ADD_TEST(suite, test_nvme_rpc_cmd_times_out);
+ 	CU_ADD_TEST(suite, test_add_secondary_trid_detaches_async);
+ 	CU_ADD_TEST(suite, test_discovery_over_local_is_refused);
+ 	CU_ADD_TEST(suite, test_io_timeout_over_local_reads_no_register);
