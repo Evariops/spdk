@@ -4,7 +4,7 @@ Out-of-tree patches applied on top of upstream SPDK during the container build (
 
 ## Application order
 
-Patches are applied in **lexicographic order of filename** (`0001` … `0151`) — the Dockerfile globs `patches/*.patch` and `git apply`s each. The numeric prefix IS the contract; do not rely on any other ordering. Order matters:
+Patches are applied in **lexicographic order of filename** (`0001` … `0152`) — the Dockerfile globs `patches/*.patch` and `git apply`s each. The numeric prefix IS the contract; do not rely on any other ordering. Order matters:
 
 | # | Patch | Touches | Depends on |
 |--:|:------|:--------|:-----------|
@@ -158,6 +158,7 @@ Patches are applied in **lexicographic order of filename** (`0001` … `0151`) �
 | 0149 | the flush of a volume reads nothing of its blob. It looked for the channel of an external snapshot, that it has no use for, while a snapshot of the volume, which does not hold a flush, was changing the blob. `blob_ut`, `stack-races` | blobstore | 0085 |
 | 0150 | an iobuf module stays until its last user goes. Two NVMe-oF transports of a type register one name. When both agents of a node created the TCP transport at once, the second was refused, and as it went it freed the module that the channels of the first point to: the next `iobuf_get_stats` read freed memory, and the target died. SPDK's own. `iobuf_ut`, `test_reactors.py` | lib/thread | 0077 |
 | 0151 | a volume is not deleted while an operation runs on it, or on the one clone of a snapshot: `bdev_lvol_delete` answers `-EBUSY`, and the volume stays. The blobstore was asked once the bdev was gone. When it refused, the volume had left its store with its clusters still taken: a second deletion found no such volume, and the next load brought it back. A copy that fails no longer reads the name of a volume that has gone. SPDK's own. `blob_ut`, `vbdev_lvol_ut`, `test_rpc_tier.py` | lib/blob, lib/lvol, bdev_lvol | 0121 |
+| 0152 | the buffers of a zero-copy send that is given up go back to their owner once the kernel no longer reads them. With `MSG_ZEROCOPY` it reads them until the peer has acknowledged them, `close()` or not. A connection that ended with sends under way gave them back at once, others wrote in them, and the peer received those bytes as an answer. The connection is now reset, which empties its send queue, and the notification of each send is waited for: packets already with the network device leave before the reset. The posix module only; uring's is as it was. SPDK's own. `posix_ut`, `test_zero_copy.py` | module/sock/posix, sock_module.h | — |
 
 0005 `#include`s `vbdev_tier.h` and adds `-I module/bdev/tier` to the lvol module CFLAGS via its own Makefile hunk; the Dockerfile injects the module dirs before applying patches (copy-before-apply ordering matters).
 

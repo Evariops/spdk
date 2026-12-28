@@ -25,6 +25,7 @@ Real `spdk_tgt` processes, on files, driven over their RPC socket by [`stack/sta
 | `test_tier_lvol.py` | moves under load, quiesce, retirement of a disk, crashes, a metadata disk that leaves and comes back |
 | `test_parity.py` | raid5f: corruption on data and on parity, a missing member, a crash |
 | `test_reactors.py` | several hosts that write on every reactor while members leave, clusters move, snapshots are taken |
+| `test_zero_copy.py` | a host disconnected with reads under way receives its own data or nothing. Goes by the address of a real interface: SPDK copies what it sends to the loopback |
 | `test_rpc_*.py` | the contract of each RPC of the fork ([`stack/contract.py`](stack/contract.py)) |
 
 The host remembers each write it was acknowledged, and reads them all back: `Volume.check()`.
