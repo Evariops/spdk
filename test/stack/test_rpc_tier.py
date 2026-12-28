@@ -314,6 +314,9 @@ class Tier(ContractTest):
         ms = 1000
         self.rpc("bdev_delay_create", base_bdev_name="d1", name="slow", avg_read_latency=0,
                  p99_read_latency=0, avg_write_latency=400 * ms, p99_write_latency=400 * ms)
+        # bdev_delay_create answers while the bdev is still examined, open for writing: a copy to it
+        # is refused until then, -EPERM.
+        self.rpc("bdev_wait_for_examine")
         copy = self.rpc("bdev_lvol_start_shallow_copy", src_lvol_name="lvs/s2",
                         dst_bdev_name="slow")["operation_id"]
         for name in ("lvs/s2", "lvs/s1"):
