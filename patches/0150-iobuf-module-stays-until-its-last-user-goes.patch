@@ -1,0 +1,136 @@
+diff --git a/include/spdk/thread.h b/include/spdk/thread.h
+index f83adc8..ea9cb40 100644
+--- a/include/spdk/thread.h
++++ b/include/spdk/thread.h
+@@ -1221,6 +1221,9 @@ void spdk_iobuf_get_opts(struct spdk_iobuf_opts *opts, size_t opts_size);
+  * Register a module as an iobuf pool user.  Only registered users can request buffers from the
+  * iobuf pool.
+  *
++ * Evariops 0150: a name may be registered several times. It is one user, there until each of its
++ * registrations is undone.
++ *
+  * \name Name of the module.
+  *
+  * \return 0 on success, negative errno otherwise.
+diff --git a/lib/thread/iobuf.c b/lib/thread/iobuf.c
+index a70ace6..843222c 100644
+--- a/lib/thread/iobuf.c
++++ b/lib/thread/iobuf.c
+@@ -46,6 +46,8 @@ struct iobuf_channel {
+ 
+ struct iobuf_module {
+ 	char				*name;
++	/* Evariops 0150: the registrations under this name that are not undone. */
++	uint32_t			registrations;
+ 	TAILQ_ENTRY(iobuf_module)	tailq;
+ };
+ 
+@@ -617,7 +619,11 @@ spdk_iobuf_register_module(const char *name)
+ 
+ 	TAILQ_FOREACH(module, &g_iobuf.modules, tailq) {
+ 		if (strcmp(name, module->name) == 0) {
+-			return -EEXIST;
++			/* Evariops 0150: two NVMe-oF transports of a type have one name, and the
++			 * channels of both point here. Refused, which nobody read, the second one
++			 * still took the module away from the first as it went. */
++			module->registrations++;
++			return 0;
+ 		}
+ 	}
+ 
+@@ -632,6 +638,7 @@ spdk_iobuf_register_module(const char *name)
+ 		return -ENOMEM;
+ 	}
+ 
++	module->registrations = 1;
+ 	TAILQ_INSERT_TAIL(&g_iobuf.modules, module, tailq);
+ 
+ 	return 0;
+@@ -644,6 +651,9 @@ spdk_iobuf_unregister_module(const char *name)
+ 
+ 	TAILQ_FOREACH(module, &g_iobuf.modules, tailq) {
+ 		if (strcmp(name, module->name) == 0) {
++			if (--module->registrations > 0) {
++				return 0;
++			}
+ 			TAILQ_REMOVE(&g_iobuf.modules, module, tailq);
+ 			free(module->name);
+ 			free(module);
+diff --git a/test/unit/lib/thread/iobuf.c/iobuf_ut.c b/test/unit/lib/thread/iobuf.c/iobuf_ut.c
+index a4d5208..5c77ea8 100644
+--- a/test/unit/lib/thread/iobuf.c/iobuf_ut.c
++++ b/test/unit/lib/thread/iobuf.c/iobuf_ut.c
+@@ -855,6 +855,65 @@ iobuf_served_across_threads(void)
+ 	free_cores();
+ }
+ 
++static void
++ut_iobuf_stats_cb(struct spdk_iobuf_module_stats *modules, uint32_t num_modules, void *cb_arg)
++{
++	int *ut_modules = cb_arg;
++	uint32_t i;
++
++	*ut_modules = 0;
++	for (i = 0; i < num_modules; i++) {
++		*ut_modules += strcmp(modules[i].module, "ut_module") == 0;
++	}
++}
++
++/* Evariops 0150: two users of one name, as two NVMe-oF transports of a type. The first to go takes
++ * nothing from the channels of the other. */
++static void
++iobuf_module_registered_twice(void)
++{
++	struct spdk_iobuf_opts opts = {
++		.small_pool_count = 2,
++		.large_pool_count = 2,
++		.small_bufsize = SMALL_BUFSIZE,
++		.large_bufsize = LARGE_BUFSIZE,
++	};
++	struct spdk_iobuf_channel ch[2];
++	int rc, finish = 0, found = -1;
++
++	allocate_cores(1);
++	allocate_threads(1);
++
++	set_thread(0);
++	g_iobuf.opts = opts;
++	rc = spdk_iobuf_initialize();
++	CU_ASSERT_EQUAL(rc, 0);
++	CU_ASSERT_EQUAL(spdk_iobuf_register_module("ut_module"), 0);
++	CU_ASSERT_EQUAL(spdk_iobuf_register_module("ut_module"), 0);
++	CU_ASSERT_EQUAL(spdk_iobuf_channel_init(&ch[0], "ut_module", 0, 0), 0);
++	CU_ASSERT_EQUAL(spdk_iobuf_channel_init(&ch[1], "ut_module", 0, 0), 0);
++
++	spdk_iobuf_channel_fini(&ch[1]);
++	CU_ASSERT_EQUAL(spdk_iobuf_unregister_module("ut_module"), 0);
++
++	/* The statistics read the module of each channel. It is listed once. */
++	CU_ASSERT_EQUAL(spdk_iobuf_get_stats(ut_iobuf_stats_cb, &found), 0);
++	poll_threads();
++	CU_ASSERT_EQUAL(found, 1);
++
++	spdk_iobuf_channel_fini(&ch[0]);
++	CU_ASSERT_EQUAL(spdk_iobuf_unregister_module("ut_module"), 0);
++	CU_ASSERT_EQUAL(spdk_iobuf_unregister_module("ut_module"), -ENOENT);
++	CU_ASSERT_EQUAL(spdk_iobuf_channel_init(&ch[0], "ut_module", 0, 0), -ENODEV);
++
++	spdk_iobuf_finish(ut_iobuf_finish_cb, &finish);
++	poll_threads();
++	CU_ASSERT_EQUAL(finish, 1);
++
++	free_threads();
++	free_cores();
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -869,6 +928,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, iobuf_priority);
+ 	CU_ADD_TEST(suite, iobuf_pool_free);
+ 	CU_ADD_TEST(suite, iobuf_served_across_threads);
++	CU_ADD_TEST(suite, iobuf_module_registered_twice);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();
