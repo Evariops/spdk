@@ -42,7 +42,9 @@ REPORTS = ("ERROR: AddressSanitizer", "ERROR: LeakSanitizer", "runtime error:", 
 
 
 PR_SET_PDEATHSIG = 1
-LIBC = ctypes.CDLL(None)
+# The same number on every architecture
+IO_URING_SETUP = 425
+LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 def die_with_the_test():
@@ -237,6 +239,16 @@ class Disk:
         fd = os.open(self.path, os.O_RDONLY)
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         os.close(fd)
+
+
+def io_uring():
+    """Whether the kernel gives rings here. Docker's seccomp profile refuses them, in an image build
+    too: local-functional sets STACK_IO_URING, for a test that must have them."""
+    if os.environ.get("STACK_IO_URING"):
+        return True
+    ctypes.set_errno(0)
+    LIBC.syscall(IO_URING_SETUP, 0, None)
+    return ctypes.get_errno() not in (errno.EPERM, errno.ENOSYS)
 
 
 def free_port():

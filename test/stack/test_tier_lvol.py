@@ -9,7 +9,7 @@ import unittest
 
 from node import ACTIVE, DEGRADED, RETIRED, Node
 from nvmf_tcp import WRITE, Host, NvmeError, Volume, export
-from stack import BLOCK, MIB, StackTest, bdev, free_port
+from stack import BLOCK, MIB, RpcError, StackTest, bdev, free_port, io_uring
 
 CLUSTER = MIB
 PER_CLUSTER = CLUSTER // BLOCK
@@ -203,11 +203,17 @@ class TierLvol(StackTest):
 
     def test_zeroes_of_a_file(self):
         """The zeroes and the trims of bdev_uring are the filesystem's: they read as zeroes, where
-        it takes both ways of it (ext4, xfs) and where it takes one (tmpfs)."""
+        it takes both ways of it (ext4, xfs) and where it takes one (tmpfs). Where the kernel
+        refuses io_uring, as in an image build, so is the disk, and the target lives."""
         rpc = self.node.rpc
         for where in (self.dir, "/dev/shm"):
             with tempfile.NamedTemporaryFile(dir=where) as f:
                 f.truncate(4 * MIB)
+                if not io_uring():
+                    with self.assertRaises(RpcError):
+                        rpc("bdev_uring_create", name="u", filename=f.name, block_size=BLOCK)
+                    self.assertIsNone(bdev(self.node.tgt, "u"))
+                    continue
                 rpc("bdev_uring_create", name="u", filename=f.name, block_size=BLOCK)
                 types = bdev(self.node.tgt, "u")["supported_io_types"]
                 self.assertEqual((types["write_zeroes"], types["unmap"]), (True, True), where)

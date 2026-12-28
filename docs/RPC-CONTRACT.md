@@ -230,6 +230,8 @@ It writes zeroes and unmaps without sending data, by `fallocate`. Both are annou
 
 **The volumes above announce them too, and hosts will send trims.** `bdev_lvol_create_lvstore` clears its data area by an unmap unless `clear_method` is `none`. On these disks that was nothing until now; on a drive, it is a Write Zeroes of its whole surface: measure it on the target's drives before the rollout, or pass `clear_method: "none"`.
 
+**`bdev_uring_create` fails where the kernel refuses io_uring** (0201), and the target goes on: Docker's default seccomp profile refuses it, and so may `kernel.io_uring_disabled`. The target used to crash.
+
 ## Pause barrier (patch 0003)
 
 - `nvmf_subsystem_pause {nqn, nsid?, ttl_ms?}` — a standing, drain-certified barrier: the 200 OK certifies the drain. Returns an opaque `token` (`<instance>:<epoch>`) and the applied `ttl_ms`, clamped to 60 s and logged when clamped. An idempotent re-pause of the same nsid refreshes the TTL; another nsid gets `-EBUSY`, an nsid the subsystem lacks `-EINVAL` (0089). The TTL auto-resumes a leaked pause. It is also the deadline of the drain: a pause that does not drain within `ttl_ms` is given up (`-ETIMEDOUT`) and host I/O flows again (0089). It restarts at the ack, so the longest freeze is 2 × `ttl_ms`, and the client's own timeout must exceed `ttl_ms`. While a pause drains, another pause gets `-EAGAIN`. The target's own operations (namespace resize, hot-remove, listing controllers) do not end the barrier (0089). Keep Alive is served during a pause (0089). Stopping or deleting the subsystem ends its pause (0089).

@@ -426,6 +426,7 @@ jobs:
           sparse-checkout: |
             images/spdk/local-functional.sh
             scripts/vec-smoke.sh
+            test/stack
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -468,6 +469,17 @@ jobs:
           docker run --rm --user 0:0 \
             -v "$PWD/scripts/vec-smoke.sh:/vec-smoke.sh:ro" \
             --entrypoint bash "$IMAGE" /vec-smoke.sh
+
+      # The other tests of the stack run in an image build, whose seccomp profile refuses
+      # io_uring: this one only sees bdev_uring refused there.
+      - name: Zero and trim a file through io_uring
+        env:
+          IMAGE: ghcr.io/evariops/spdk-debug:${{ needs.compute-tag.outputs.tag }}-amd64
+        run: |
+          docker run --rm --user 0:0 --security-opt seccomp=unconfined \
+            -v "$PWD/test/stack:/stack:ro" -w /stack -e PYTHONDONTWRITEBYTECODE=1 \
+            -e STACK_TGT=/usr/local/bin/spdk_tgt -e STACK_IO_URING=yes \
+            --entrypoint python3 "$IMAGE" -m unittest -v test_tier_lvol.TierLvol.test_zeroes_of_a_file
 
   # ────────────────────────────────────────────────────────────────
   # 4b. Release publish — multi-arch manifest + Sign + SBOM + Attest
