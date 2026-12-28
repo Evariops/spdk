@@ -128,8 +128,10 @@ class AfterACrash(ParityBench):
     def test_after_a_crash(self):
         """The process dies with stripes that a member did not get. The raid comes back from its
         superblocks and makes these add up again: a member lost after that takes nothing away."""
-        self.rpc("bdev_delay_update_latency", delay_bdev_name="slow", latency_type="avg_write",
-                 latency_us=60 * 1000 * 1000)
+        # one write in a hundred, at random, takes the p99
+        for which in ("p99_write", "avg_write"):
+            self.rpc("bdev_delay_update_latency", delay_bdev_name="slow", latency_type=which,
+                     latency_us=60 * 1000 * 1000)
         torn = [stripe * STRIPE_BLOCKS for stripe in range(100, 108)]
         self.assertEqual(self.vol.crash_writes(torn, STRIPE_BLOCKS, 0.5), 0)
         self.tgt.kill()
