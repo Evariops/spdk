@@ -1,0 +1,63 @@
+diff --git a/module/sock/posix/posix.c b/module/sock/posix/posix.c
+index 395d4ec..67f8a87 100644
+--- a/module/sock/posix/posix.c
++++ b/module/sock/posix/posix.c
+@@ -97,7 +97,9 @@ static struct spdk_sock_impl_opts g_posix_impl_opts = {
+ 	.enable_placement_id = PLACEMENT_NONE,
+ 	.enable_zerocopy_send_server = true,
+ 	.enable_zerocopy_send_client = false,
+-	.zerocopy_threshold = 0,
++	/* Evariops 0176: under a page, a copy costs less than the word of the kernel that it is
++	 * done with the buffer. The answer to a write has 24 bytes. */
++	.zerocopy_threshold = 4096,
+ 	.tls_version = 0,
+ 	.enable_ktls = false,
+ 	.psk_key = NULL,
+diff --git a/test/unit/lib/sock/posix.c/posix_ut.c b/test/unit/lib/sock/posix.c/posix_ut.c
+index 4e6ef78..96c44f5 100644
+--- a/test/unit/lib/sock/posix.c/posix_ut.c
++++ b/test/unit/lib/sock/posix.c/posix_ut.c
+@@ -349,6 +349,35 @@ flush_req_chunks_with_zero_copy_threshold(void)
+ 	free(req);
+ }
+ 
++/* Evariops 0176: by default the data of a read goes with no copy, and an answer is copied. */
++static void
++zero_copy_is_for_data(void)
++{
++	const int len[] = { 24, 24 + 4096 };
++	struct spdk_sock_request *req;
++	struct spdk_sock sock = { .impl_opts = g_posix_impl_opts };
++	struct iovec iovs[IOV_BATCH_SIZE];
++	bool req_completed;
++	uint32_t i;
++	int flags;
++
++	TAILQ_INIT(&sock.queued_reqs);
++	req = calloc(1, sizeof(struct spdk_sock_request) + sizeof(struct iovec));
++	SPDK_CU_ASSERT_FATAL(req != NULL);
++	req->iovcnt = 1;
++	req->cb_fn = _req_cb;
++	req->cb_arg = &req_completed;
++	spdk_sock_request_queue(&sock, req);
++	for (i = 0; i < SPDK_COUNTOF(len); i++) {
++		SPDK_SOCK_REQUEST_IOV(req, 0)->iov_base = (void *)100;
++		SPDK_SOCK_REQUEST_IOV(req, 0)->iov_len = len[i];
++		flags = MSG_ZEROCOPY;
++		CU_ASSERT(spdk_sock_prep_reqs(&sock, iovs, 0, NULL, &flags) == 1);
++		CU_ASSERT((flags != 0) == (len[i] > 4096));
++	}
++	free(req);
++}
++
+ static void
+ flush_two_reqs_chunks_with_zero_copy_threshold(void)
+ {
+@@ -530,6 +559,7 @@ main(int argc, char **argv)
+ 
+ 	CU_ADD_TEST(suite, flush);
+ 	CU_ADD_TEST(suite, flush_req_chunks_with_zero_copy_threshold);
++	CU_ADD_TEST(suite, zero_copy_is_for_data);
+ 	CU_ADD_TEST(suite, flush_two_reqs_chunks_with_zero_copy_threshold);
+ 	CU_ADD_TEST(suite, abort_with_zero_copy_in_flight);
+ 	CU_ADD_TEST(suite, test_posix_sock_is_connected);

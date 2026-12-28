@@ -1,0 +1,41 @@
+diff --git a/lib/nvmf/nvmf_pause_rpc.c b/lib/nvmf/nvmf_pause_rpc.c
+index ab74833..0f11f48 100644
+--- a/lib/nvmf/nvmf_pause_rpc.c
++++ b/lib/nvmf/nvmf_pause_rpc.c
+@@ -40,6 +40,7 @@ struct paused_subsystem {
+ 	uint64_t                       epoch;        /* identifies this standing pause (barrier token) */
+ 	enum paused_state              state;
+ 	bool                           lost;         /* stopped meanwhile: `subsystem` is gone */
++	bool                           thawed;       /* Evariops 0179: a resume failed half-way */
+ 	struct rpc_pause_ctx          *pausing;      /* PSTATE_PAUSING: the pause to answer */
+ 	struct rpc_resume_ctx         *forcing;      /* the forced resume that gave its drain up */
+ 	/* Registered once, before the drain: to put a deadline off needs no memory. */
+@@ -161,6 +162,7 @@ auto_resume_done(struct spdk_nvmf_subsystem *ss, void *cb_arg, int status)
+ 		SPDK_ERRLOG("nvmf pause: auto-resume of %s failed (%s); re-arming TTL\n",
+ 			    p->nqn, spdk_strerror(-status));
+ 		p->state = PSTATE_PAUSED;
++		p->thawed = true;
+ 		paused_arm_ttl(p);
+ 		return;
+ 	}
+@@ -467,8 +469,10 @@ resume_done(struct spdk_nvmf_subsystem *ss, void *cb_arg, int status)
+ 	}
+ 	if (status) {
+ 		/* resume failed; subsystem reverted to Paused. Keep the entry but
+-		 * re-arm its TTL so a lost retry still self-heals. */
++		 * re-arm its TTL so a lost retry still self-heals. Evariops 0179: poll groups may
++		 * have let writes through before another one failed: the barrier is broken. */
+ 		p->state = PSTATE_PAUSED;
++		p->thawed = true;
+ 		paused_arm_ttl(p);
+ 		spdk_jsonrpc_send_error_response_fmt(ctx->request, status,
+ 			"resume failed: %s", spdk_strerror(-status));
+@@ -636,7 +640,7 @@ rpc_nvmf_subsystem_resume(struct spdk_jsonrpc_request *request,
+ 		return;
+ 	}
+ 	ctx->entry = p;
+-	ctx->barrier_intact = intact;
++	ctx->barrier_intact = intact && !p->thawed;
+ 	rc = paused_begin_resume(p, resume_done, ctx);
+ 	if (rc) {
+ 		/* begin_resume already reverted the entry to Paused + re-armed its TTL */

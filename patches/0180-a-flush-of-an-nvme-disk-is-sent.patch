@@ -1,0 +1,61 @@
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index 140568c..aee0f60 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -296,7 +296,9 @@ static struct spdk_bdev_nvme_opts g_opts = {
+ 	.dhchap_digests = BDEV_NVME_DEFAULT_DIGESTS,
+ 	.dhchap_dhgroups = BDEV_NVME_DEFAULT_DHGROUPS,
+ 	.rdma_umr_per_io = false,
+-	.enable_flush = false,
++	/* Evariops 0180: upstream answers a flush without a word to the controller. A host is told that
++	 * its writes are safe, and an NVMe-oF member of a raid that they are in the drive. */
++	.enable_flush = true,
+ 	.multipath_policy = BDEV_NVME_MULTIPATH_POLICY_DEFAULT,
+ 	.multipath_selector = BDEV_NVME_MULTIPATH_SELECTOR_DEFAULT,
+ 	.multipath_min_io = BDEV_NVME_MULTIPATH_MIN_IO_DEFAULT,
+@@ -6576,7 +6578,7 @@ spdk_bdev_nvme_get_opts(struct spdk_bdev_nvme_opts *opts, size_t opts_size)
+ 	SET_FIELD(dhchap_dhgroups, 0);
+ 	SET_FIELD(rdma_umr_per_io, false);
+ 	SET_FIELD(tcp_connect_timeout_ms, 0);
+-	SET_FIELD(enable_flush, false);
++	SET_FIELD(enable_flush, true);
+ 	SET_FIELD(multipath_policy, BDEV_NVME_MULTIPATH_POLICY_DEFAULT);
+ 	SET_FIELD(multipath_selector, BDEV_NVME_MULTIPATH_SELECTOR_DEFAULT);
+ 	SET_FIELD(multipath_min_io, BDEV_NVME_MULTIPATH_MIN_IO_DEFAULT);
+@@ -6738,7 +6740,7 @@ spdk_bdev_nvme_set_opts(const struct spdk_bdev_nvme_opts *opts)
+ 	SET_FIELD(dhchap_digests, 0);
+ 	SET_FIELD(dhchap_dhgroups, 0);
+ 	SET_FIELD(tcp_connect_timeout_ms, 0);
+-	SET_FIELD(enable_flush, false);
++	SET_FIELD(enable_flush, true);
+ 	SET_FIELD(multipath_policy, BDEV_NVME_MULTIPATH_POLICY_DEFAULT);
+ 	SET_FIELD(multipath_selector, BDEV_NVME_MULTIPATH_SELECTOR_DEFAULT);
+ 	SET_FIELD(multipath_min_io, BDEV_NVME_MULTIPATH_MIN_IO_DEFAULT);
+diff --git a/schema/schema.yaml b/schema/schema.yaml
+index a4da009..51a35e0 100644
+--- a/schema/schema.yaml
++++ b/schema/schema.yaml
+@@ -2004,7 +2004,7 @@ methods:
+         description: 'Time to wait until TCP connection is done. Default: 0 (no timeout).'
+       - name: enable_flush
+         type: boolean
+-        description: 'If true, pass flush to nvme devices when volatile write cache is present. Default : `false`.'
++        description: 'If true, pass flush to nvme devices when volatile write cache is present. Default : `true` (Evariops 0180, `false` upstream).'
+       - name: multipath_opts
+         type: object
+         class: bdev_nvme_multipath_opts
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index 71c51ef..5717cef 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -2621,6 +2621,10 @@ test_submit_nvme_cmd(void)
+ 	ut_test_submit_nvme_cmd(ch, bdev_io, SPDK_BDEV_IO_TYPE_WRITE_UNCORRECTABLE);
+ 
+ 	ut_test_submit_nop(ch, bdev_io, SPDK_BDEV_IO_TYPE_FLUSH);
++	/* Evariops 0180: with a volatile cache, it goes to the controller */
++	nbdev->disk.write_cache = 1;
++	ut_test_submit_nvme_cmd(ch, bdev_io, SPDK_BDEV_IO_TYPE_FLUSH);
++	nbdev->disk.write_cache = 0;
+ 
+ 	ut_test_submit_fused_nvme_cmd(ch, bdev_io);
+ 

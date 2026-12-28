@@ -1,0 +1,499 @@
+diff --git a/lib/nvmf/ctrlr_bdev.c b/lib/nvmf/ctrlr_bdev.c
+index 3a14536..b14c5db 100644
+--- a/lib/nvmf/ctrlr_bdev.c
++++ b/lib/nvmf/ctrlr_bdev.c
+@@ -418,6 +418,73 @@ nvmf_bdev_ctrl_queue_io(struct spdk_nvmf_request *req, struct spdk_bdev *bdev,
+ 	req->qpair->group->stat.pending_bdev_io++;
+ }
+ 
++static void
++nvmf_bdev_ctrlr_fua_flush(void *arg)
++{
++	struct spdk_nvmf_request *req = arg;
++	struct spdk_nvme_cpl *rsp = &req->rsp->nvme_cpl;
++	struct spdk_bdev *bdev;
++	struct spdk_bdev_desc *desc;
++	struct spdk_io_channel *ch;
++	int rc = -ECANCELED;
++
++	/* A connection that goes has nobody to tell, and may be waiting for this request. */
++	if (spdk_nvmf_qpair_is_active(req->qpair)) {
++		rc = spdk_nvmf_request_get_bdev(req->cmd->nvme_cmd.nsid, req, &bdev, &desc, &ch);
++	}
++	if (rc == 0) {
++		rc = spdk_bdev_flush_blocks(desc, ch, 0, spdk_bdev_get_num_blocks(bdev),
++					    nvmf_bdev_ctrlr_complete_cmd, req);
++	}
++	if (rc == -ENOMEM) {
++		nvmf_bdev_ctrl_queue_io(req, bdev, ch, nvmf_bdev_ctrlr_fua_flush, req);
++	} else if (rc != 0) {
++		if (req->first_fused) {
++			/* the compare did succeed */
++			spdk_nvmf_request_complete(req->first_fused_req);
++			req->first_fused_req = NULL;
++			req->first_fused = false;
++		}
++		rsp->status.sct = SPDK_NVME_SCT_GENERIC;
++		rsp->status.sc = rc == -ECANCELED ? SPDK_NVME_SC_ABORTED_SQ_DELETION :
++				 SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++		spdk_nvmf_request_complete(req);
++	}
++}
++
++static void
++nvmf_bdev_ctrlr_complete_fua_cmd(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	if (!success) {
++		nvmf_bdev_ctrlr_complete_cmd(bdev_io, success, cb_arg);
++		return;
++	}
++	spdk_bdev_free_io(bdev_io);
++	nvmf_bdev_ctrlr_fua_flush(cb_arg);
++}
++
++/* Evariops 0168: a write with Force Unit Access is complete once its data are durable. No bdev
++ * takes the bit, not even bdev_nvme: over a volatile cache, a flush follows the write. */
++static inline bool
++nvmf_bdev_ctrlr_is_fua(const struct spdk_nvme_cmd *cmd)
++{
++	return (from_le32(&cmd->cdw12) & SPDK_NVME_IO_FLAGS_FORCE_UNIT_ACCESS) != 0;
++}
++
++static inline bool
++nvmf_bdev_ctrlr_fua_needs_flush(struct spdk_bdev *bdev, const struct spdk_nvme_cmd *cmd)
++{
++	return spdk_unlikely(nvmf_bdev_ctrlr_is_fua(cmd)) && spdk_bdev_has_write_cache(bdev) &&
++	       spdk_bdev_io_type_supported(bdev, SPDK_BDEV_IO_TYPE_FLUSH);
++}
++
++static inline spdk_bdev_io_completion_cb
++nvmf_bdev_ctrlr_write_cb(struct spdk_bdev *bdev, const struct spdk_nvme_cmd *cmd)
++{
++	return nvmf_bdev_ctrlr_fua_needs_flush(bdev, cmd) ? nvmf_bdev_ctrlr_complete_fua_cmd :
++	       nvmf_bdev_ctrlr_complete_cmd;
++}
++
+ bool
+ nvmf_bdev_zcopy_enabled(struct spdk_bdev *bdev)
+ {
+@@ -518,7 +585,7 @@ nvmf_bdev_ctrlr_write_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 	assert(!spdk_nvmf_request_using_zcopy(req));
+ 
+ 	rc = spdk_bdev_writev_blocks_ext(desc, ch, req->iov, req->iovcnt, start_lba, num_blocks,
+-					 nvmf_bdev_ctrlr_complete_cmd, req, &opts);
++					 nvmf_bdev_ctrlr_write_cb(bdev, cmd), req, &opts);
+ 	if (spdk_unlikely(rc)) {
+ 		if (rc == -ENOMEM) {
+ 			nvmf_bdev_ctrl_queue_io(req, bdev, ch, nvmf_ctrlr_process_io_cmd_resubmit, req);
+@@ -622,7 +689,8 @@ nvmf_bdev_ctrlr_compare_and_write_cmd(struct spdk_bdev *bdev, struct spdk_bdev_d
+ 	}
+ 
+ 	rc = spdk_bdev_comparev_and_writev_blocks(desc, ch, cmp_req->iov, cmp_req->iovcnt, write_req->iov,
+-			write_req->iovcnt, write_start_lba, write_num_blocks, nvmf_bdev_ctrlr_complete_cmd, write_req);
++			write_req->iovcnt, write_start_lba, write_num_blocks,
++			nvmf_bdev_ctrlr_write_cb(bdev, write_cmd), write_req);
+ 	if (spdk_unlikely(rc)) {
+ 		if (rc == -ENOMEM) {
+ 			nvmf_bdev_ctrl_queue_io(cmp_req, bdev, ch, nvmf_ctrlr_process_io_cmd_resubmit, cmp_req);
+@@ -681,7 +749,7 @@ nvmf_bdev_ctrlr_write_zeroes_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *
+ 	}
+ 
+ 	rc = spdk_bdev_write_zeroes_blocks(desc, ch, start_lba, num_blocks,
+-					   nvmf_bdev_ctrlr_complete_cmd, req);
++					   nvmf_bdev_ctrlr_write_cb(bdev, cmd), req);
+ 	if (spdk_unlikely(rc)) {
+ 		if (rc == -ENOMEM) {
+ 			nvmf_bdev_ctrl_queue_io(req, bdev, ch, nvmf_ctrlr_process_io_cmd_resubmit, req);
+@@ -946,7 +1014,7 @@ nvmf_bdev_ctrlr_copy_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 	spdk_iov_xfer_to_buf(&ix, &range, sizeof(range));
+ 
+ 	rc = spdk_bdev_copy_blocks(desc, ch, sdlba, range.slba, range.nlb + 1,
+-				   nvmf_bdev_ctrlr_complete_cmd, req);
++				   nvmf_bdev_ctrlr_write_cb(bdev, cmd), req);
+ 	if (spdk_unlikely(rc)) {
+ 		if (rc == -ENOMEM) {
+ 			nvmf_bdev_ctrl_queue_io(req, bdev, ch, nvmf_ctrlr_process_io_cmd_resubmit, req);
+@@ -1175,12 +1243,36 @@ nvmf_bdev_ctrlr_zcopy_end_complete(struct spdk_bdev_io *bdev_io, bool success,
+ 	spdk_nvmf_request_complete(req);
+ }
+ 
++static void
++nvmf_bdev_ctrlr_zcopy_commit_fua_complete(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	struct spdk_nvmf_request	*req = cb_arg;
++
++	if (!success) {
++		nvmf_bdev_ctrlr_zcopy_end_complete(bdev_io, success, req);
++		return;
++	}
++	req->zcopy_bdev_io = NULL;
++	nvmf_bdev_ctrlr_complete_fua_cmd(bdev_io, success, req);
++}
++
+ void
+ nvmf_bdev_ctrlr_zcopy_end(struct spdk_nvmf_request *req, bool commit)
+ {
+ 	int rc __attribute__((unused));
++	const struct spdk_nvme_cmd *cmd = &req->cmd->nvme_cmd;
++	spdk_bdev_io_completion_cb cb = nvmf_bdev_ctrlr_zcopy_end_complete;
++	struct spdk_bdev *bdev;
++	struct spdk_bdev_desc *desc;
++	struct spdk_io_channel *ch;
++
++	if (commit && spdk_unlikely(nvmf_bdev_ctrlr_is_fua(cmd)) &&
++	    spdk_nvmf_request_get_bdev(cmd->nsid, req, &bdev, &desc, &ch) == 0 &&
++	    nvmf_bdev_ctrlr_fua_needs_flush(bdev, cmd)) {
++		cb = nvmf_bdev_ctrlr_zcopy_commit_fua_complete;
++	}
+ 
+-	rc = spdk_bdev_zcopy_end(req->zcopy_bdev_io, commit, nvmf_bdev_ctrlr_zcopy_end_complete, req);
++	rc = spdk_bdev_zcopy_end(req->zcopy_bdev_io, commit, cb, req);
+ 
+ 	/* The only way spdk_bdev_zcopy_end() can fail is if we pass a bdev_io type that isn't ZCOPY */
+ 	assert(rc == 0);
+diff --git a/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c b/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
+index 8305e0f..b4949f0 100644
+--- a/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
++++ b/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
+@@ -28,6 +28,110 @@ spdk_nvmf_request_complete(struct spdk_nvmf_request *req)
+ 
+ DEFINE_STUB(spdk_bdev_get_name, const char *, (const struct spdk_bdev *bdev), "test");
+ 
++/* The last I/O sent to the bdev: the test completes it. */
++static struct {
++	enum spdk_bdev_io_type		type;
++	spdk_bdev_io_completion_cb	cb;
++	void				*cb_arg;
++	uint32_t			count;
++	struct spdk_bdev_io_wait_entry	*waiting;
++	bool				success;	/* the status it completed with */
++} g_io;
++
++#define UT_SEND(fn, io_type) \
++	HANDLE_RETURN_MOCK(fn); \
++	g_io.type = io_type; \
++	g_io.cb = cb; \
++	g_io.cb_arg = cb_arg; \
++	g_io.count++; \
++	return 0
++
++DEFINE_RETURN_MOCK(spdk_bdev_writev_blocks_ext, int);
++int
++spdk_bdev_writev_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++			    struct iovec *iov, int iovcnt, uint64_t offset_blocks, uint64_t num_blocks,
++			    spdk_bdev_io_completion_cb cb, void *cb_arg, struct spdk_bdev_ext_io_opts *opts)
++{
++	UT_SEND(spdk_bdev_writev_blocks_ext, SPDK_BDEV_IO_TYPE_WRITE);
++}
++
++DEFINE_RETURN_MOCK(spdk_bdev_comparev_and_writev_blocks, int);
++int
++spdk_bdev_comparev_and_writev_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++				     struct iovec *compare_iov, int compare_iovcnt,
++				     struct iovec *write_iov, int write_iovcnt,
++				     uint64_t offset_blocks, uint64_t num_blocks,
++				     spdk_bdev_io_completion_cb cb, void *cb_arg)
++{
++	UT_SEND(spdk_bdev_comparev_and_writev_blocks, SPDK_BDEV_IO_TYPE_COMPARE_AND_WRITE);
++}
++
++DEFINE_RETURN_MOCK(spdk_bdev_write_zeroes_blocks, int);
++int
++spdk_bdev_write_zeroes_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++			      uint64_t offset_blocks, uint64_t num_blocks,
++			      spdk_bdev_io_completion_cb cb, void *cb_arg)
++{
++	UT_SEND(spdk_bdev_write_zeroes_blocks, SPDK_BDEV_IO_TYPE_WRITE_ZEROES);
++}
++
++DEFINE_RETURN_MOCK(spdk_bdev_copy_blocks, int);
++int
++spdk_bdev_copy_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		      uint64_t dst_offset_blocks, uint64_t src_offset_blocks, uint64_t num_blocks,
++		      spdk_bdev_io_completion_cb cb, void *cb_arg)
++{
++	UT_SEND(spdk_bdev_copy_blocks, SPDK_BDEV_IO_TYPE_COPY);
++}
++
++DEFINE_RETURN_MOCK(spdk_bdev_zcopy_end, int);
++int
++spdk_bdev_zcopy_end(struct spdk_bdev_io *bdev_io, bool commit, spdk_bdev_io_completion_cb cb,
++		    void *cb_arg)
++{
++	UT_SEND(spdk_bdev_zcopy_end, SPDK_BDEV_IO_TYPE_ZCOPY);
++}
++
++DEFINE_RETURN_MOCK(spdk_bdev_flush_blocks, int);
++int
++spdk_bdev_flush_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		       uint64_t offset_blocks, uint64_t num_blocks,
++		       spdk_bdev_io_completion_cb cb, void *cb_arg)
++{
++	UT_SEND(spdk_bdev_flush_blocks, SPDK_BDEV_IO_TYPE_FLUSH);
++}
++
++int
++spdk_bdev_queue_io_wait(struct spdk_bdev *bdev, struct spdk_io_channel *ch,
++			struct spdk_bdev_io_wait_entry *entry)
++{
++	g_io.waiting = entry;
++	return 0;
++}
++
++void
++spdk_bdev_io_get_nvme_fused_status(const struct spdk_bdev_io *bdev_io, uint32_t *cdw0, int *cmp_sct,
++				   int *cmp_sc, int *wr_sct, int *wr_sc)
++{
++	*cdw0 = 0;
++	*cmp_sct = *wr_sct = SPDK_NVME_SCT_GENERIC;
++	*cmp_sc = *wr_sc = g_io.success ? SPDK_NVME_SC_SUCCESS : SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++}
++
++DEFINE_STUB(spdk_bdev_has_write_cache, bool, (const struct spdk_bdev *bdev), false);
++
++static struct spdk_bdev *g_ns_bdev;
++
++int
++spdk_nvmf_request_get_bdev(uint32_t nsid, struct spdk_nvmf_request *req, struct spdk_bdev **bdev,
++			   struct spdk_bdev_desc **desc, struct spdk_io_channel **ch)
++{
++	*bdev = g_ns_bdev;
++	*desc = NULL;
++	*ch = NULL;
++	return g_ns_bdev != NULL ? 0 : -EINVAL;
++}
++
+ DEFINE_STUB(spdk_bdev_get_physical_block_size, uint32_t,
+ 	    (const struct spdk_bdev *bdev), 4096);
+ DEFINE_STUB(spdk_bdev_get_preferred_write_granularity, uint32_t,
+@@ -53,11 +157,6 @@ DEFINE_STUB(spdk_bdev_readv_blocks_ext, int, (struct spdk_bdev_desc *desc,
+ 		uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg,
+ 		struct spdk_bdev_ext_io_opts *opts), 0);
+ 
+-DEFINE_STUB(spdk_bdev_writev_blocks_ext, int, (struct spdk_bdev_desc *desc,
+-		struct spdk_io_channel *ch, struct iovec *iov, int iovcnt, uint64_t offset_blocks,
+-		uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg,
+-		struct spdk_bdev_ext_io_opts *opts), 0);
+-
+ DEFINE_STUB(spdk_bdev_nvme_admin_passthru, int,
+ 	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+ 	     const struct spdk_nvme_cmd *cmd, void *buf, size_t nbytes,
+@@ -202,30 +301,13 @@ spdk_bdev_desc_get_dif_pi_format(struct spdk_bdev_desc *desc)
+ 	return spdk_bdev_get_dif_pi_format(desc->bdev);
+ }
+ 
+-DEFINE_STUB(spdk_bdev_comparev_and_writev_blocks, int,
+-	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+-	     struct iovec *compare_iov, int compare_iovcnt,
+-	     struct iovec *write_iov, int write_iovcnt,
+-	     uint64_t offset_blocks, uint64_t num_blocks,
+-	     spdk_bdev_io_completion_cb cb, void *cb_arg),
+-	    0);
+-
+ DEFINE_STUB(nvmf_ctrlr_process_io_cmd, int, (struct spdk_nvmf_request *req), 0);
+ 
+-DEFINE_STUB_V(spdk_bdev_io_get_nvme_fused_status, (const struct spdk_bdev_io *bdev_io,
+-		uint32_t *cdw0, int *cmp_sct, int *cmp_sc, int *wr_sct, int *wr_sc));
+-
+ DEFINE_STUB(spdk_bdev_desc_hide_metadata, bool, (struct spdk_bdev_desc *desc), false);
+ 
+ DEFINE_STUB(spdk_bdev_get_io_channel, struct spdk_io_channel *,
+ 	    (struct spdk_bdev_desc *desc), NULL);
+ 
+-DEFINE_STUB(spdk_bdev_flush_blocks, int,
+-	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+-	     uint64_t offset_blocks, uint64_t num_blocks,
+-	     spdk_bdev_io_completion_cb cb, void *cb_arg),
+-	    0);
+-
+ struct ut_unmap_record {
+ 	uint64_t offset_blocks;
+ 	uint64_t num_blocks;
+@@ -289,11 +371,6 @@ ut_unmap_clear_globals(void)
+ DEFINE_STUB(spdk_bdev_io_type_supported, bool,
+ 	    (struct spdk_bdev *bdev, enum spdk_bdev_io_type io_type), false);
+ 
+-DEFINE_STUB(spdk_bdev_queue_io_wait, int,
+-	    (struct spdk_bdev *bdev, struct spdk_io_channel *ch,
+-	     struct spdk_bdev_io_wait_entry *entry),
+-	    0);
+-
+ DEFINE_STUB(spdk_bdev_write_blocks, int,
+ 	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, void *buf,
+ 	     uint64_t offset_blocks, uint64_t num_blocks,
+@@ -318,12 +395,6 @@ DEFINE_STUB(spdk_bdev_readv_blocks, int,
+ 	     spdk_bdev_io_completion_cb cb, void *cb_arg),
+ 	    0);
+ 
+-DEFINE_STUB(spdk_bdev_write_zeroes_blocks, int,
+-	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+-	     uint64_t offset_blocks, uint64_t num_blocks,
+-	     spdk_bdev_io_completion_cb cb, void *cb_arg),
+-	    0);
+-
+ DEFINE_STUB(spdk_bdev_nvme_iov_passthru_md, int, (
+ 		    struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+ 		    const struct spdk_nvme_cmd *cmd, struct iovec *iov, int iovcnt,
+@@ -344,17 +415,6 @@ DEFINE_STUB(spdk_bdev_zcopy_start, int,
+ 	     spdk_bdev_io_completion_cb cb, void *cb_arg),
+ 	    0);
+ 
+-DEFINE_STUB(spdk_bdev_zcopy_end, int,
+-	    (struct spdk_bdev_io *bdev_io, bool commit,
+-	     spdk_bdev_io_completion_cb cb, void *cb_arg),
+-	    0);
+-
+-DEFINE_STUB(spdk_bdev_copy_blocks, int,
+-	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+-	     uint64_t dst_offset_blocks, uint64_t src_offset_blocks, uint64_t num_blocks,
+-	     spdk_bdev_io_completion_cb cb, void *cb_arg),
+-	    0);
+-
+ DEFINE_STUB(spdk_bdev_get_max_copy, uint32_t, (const struct spdk_bdev *bdev), 0);
+ 
+ struct spdk_nvmf_ns *
+@@ -1278,6 +1338,136 @@ test_nvmf_bdev_ctrlr_unmap_resubmit_complete(void)
+ 	ut_unmap_clear_globals();
+ }
+ 
++static void
++ut_end_io(bool success)
++{
++	g_io.success = success;
++	g_bdev_nvme_status_sct = SPDK_NVME_SCT_GENERIC;
++	g_bdev_nvme_status_sc = success ? SPDK_NVME_SC_SUCCESS : SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++	g_io.cb(NULL, success, g_io.cb_arg);
++}
++
++/* A write of any kind with Force Unit Access is answered once a flush that follows it has ended,
++ * if there is a volatile cache to flush. Without the bit nothing changes. */
++static void
++test_nvmf_bdev_ctrlr_fua(void)
++{
++	struct spdk_bdev bdev = { .blockcnt = 100, .blocklen = 512 };
++	struct spdk_bdev_desc desc = { .bdev = &bdev };
++	struct spdk_io_channel ch = {};
++	struct spdk_nvmf_subsystem subsystem = {};
++	struct spdk_nvmf_ctrlr ctrlr = { .subsys = &subsystem };
++	struct spdk_nvmf_poll_group group = {};
++	struct spdk_nvmf_qpair qpair = { .ctrlr = &ctrlr, .group = &group };
++	union nvmf_h2c_msg cmd, cmp_cmd;
++	union nvmf_c2h_msg rsp, cmp_rsp;
++	struct spdk_nvmf_request req, cmp_req;
++	struct spdk_nvme_scc_source_range range = {};
++	enum { WRITE, ZEROES, COPY, FUSED, ZCOPY, ZCOPY_RELEASE, KINDS } kind;
++	enum { NO_FUA, NO_CACHE, NO_FLUSH, WRITE_FAILS, FLUSHED, FLUSH_FAILS, FLUSH_WAITS,
++	       FLUSH_REFUSED, NS_GONE, QPAIR_GONE, CASES
++	     } c;
++	bool flush;
++	uint32_t reqs;
++	int rc, i;
++
++	MOCK_CLEAR(spdk_bdev_write_zeroes_blocks);
++	MOCK_CLEAR(spdk_bdev_copy_blocks);
++	for (i = 0; i < KINDS * CASES; i++) {
++		kind = i / CASES;
++		c = i % CASES;
++		memset(&cmd, 0, sizeof(cmd));
++		memset(&cmp_cmd, 0, sizeof(cmp_cmd));
++		memset(&rsp, 0, sizeof(rsp));
++		memset(&cmp_rsp, 0, sizeof(cmp_rsp));
++		memset(&req, 0, sizeof(req));
++		memset(&cmp_req, 0, sizeof(cmp_req));
++		memset(&g_io, 0, sizeof(g_io));
++		g_nvmf_request_complete_count = 0;
++		g_ns_bdev = &bdev;
++		qpair.state = SPDK_NVMF_QPAIR_ENABLED;
++		req.qpair = cmp_req.qpair = &qpair;
++		req.cmd = &cmd;
++		req.rsp = &rsp;
++		cmp_req.cmd = &cmp_cmd;
++		cmp_req.rsp = &cmp_rsp;
++		req.length = cmp_req.length = bdev.blocklen;
++		cmd.nvme_cmd.nsid = 1;
++		if (c != NO_FUA) {
++			cmd.nvme_cmd.cdw12 = SPDK_NVME_IO_FLAGS_FORCE_UNIT_ACCESS;
++		}
++		MOCK_SET(spdk_bdev_has_write_cache, c != NO_CACHE);
++		MOCK_SET(spdk_bdev_io_type_supported, c != NO_FLUSH);
++
++		rc = SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
++		switch (kind) {
++		case WRITE:
++			rc = nvmf_bdev_ctrlr_write_cmd(&bdev, &desc, &ch, &req);
++			break;
++		case ZEROES:
++			rc = nvmf_bdev_ctrlr_write_zeroes_cmd(&bdev, &desc, &ch, &req);
++			break;
++		case COPY:
++			req.length = sizeof(range);
++			SPDK_IOV_ONE(req.iov, &req.iovcnt, &range, sizeof(range));
++			rc = nvmf_bdev_ctrlr_copy_cmd(&bdev, &desc, &ch, &req);
++			break;
++		case FUSED:
++			req.first_fused = true;
++			req.first_fused_req = &cmp_req;
++			rc = nvmf_bdev_ctrlr_compare_and_write_cmd(&bdev, &desc, &ch, &cmp_req, &req);
++			break;
++		default:
++			req.zcopy_bdev_io = (struct spdk_bdev_io *)&g_io;
++			nvmf_bdev_ctrlr_zcopy_end(&req, kind == ZCOPY);
++			break;
++		}
++		CU_ASSERT(rc == SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS);
++		CU_ASSERT(g_io.count == 1 && g_nvmf_request_complete_count == 0);
++
++		MOCK_SET(spdk_bdev_flush_blocks, c == FLUSH_WAITS ? -ENOMEM : -EIO);
++		if (c != FLUSH_WAITS && c != FLUSH_REFUSED) {
++			MOCK_CLEAR(spdk_bdev_flush_blocks);
++		}
++		if (c == NS_GONE) {
++			g_ns_bdev = NULL;
++		} else if (c == QPAIR_GONE) {
++			qpair.state = SPDK_NVMF_QPAIR_DEACTIVATING;
++		}
++		ut_end_io(c != WRITE_FAILS);
++		CU_ASSERT(req.zcopy_bdev_io == NULL);
++
++		reqs = kind == FUSED ? 2 : 1;
++		flush = c >= FLUSHED && kind != ZCOPY_RELEASE;
++		if (flush && c == FLUSH_WAITS) {
++			CU_ASSERT(g_io.count == 1 && g_nvmf_request_complete_count == 0);
++			SPDK_CU_ASSERT_FATAL(g_io.waiting != NULL);
++			MOCK_CLEAR(spdk_bdev_flush_blocks);
++			g_io.waiting->cb_fn(g_io.waiting->cb_arg);
++		}
++		if (flush && c <= FLUSH_WAITS) {
++			/* on its way: the host waits, and an abort of the request finds the flush */
++			CU_ASSERT(g_io.count == 2 && g_nvmf_request_complete_count == 0);
++			CU_ASSERT(g_io.type == SPDK_BDEV_IO_TYPE_FLUSH && g_io.cb_arg == &req);
++			ut_end_io(c != FLUSH_FAILS);
++		} else {
++			CU_ASSERT(g_io.count == 1);
++		}
++		CU_ASSERT(g_nvmf_request_complete_count == (int)reqs);
++		CU_ASSERT(req.first_fused == false && req.first_fused_req == NULL);
++		if (c == QPAIR_GONE && flush) {
++			CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_ABORTED_SQ_DELETION);
++		} else if (c == WRITE_FAILS || (flush && c != FLUSHED && c != FLUSH_WAITS)) {
++			CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_INTERNAL_DEVICE_ERROR);
++		} else {
++			CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_SUCCESS);
++		}
++		MOCK_CLEAR(spdk_bdev_flush_blocks);
++	}
++	MOCK_CLEAR(spdk_bdev_has_write_cache);
++	MOCK_CLEAR(spdk_bdev_io_type_supported);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -1301,6 +1491,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_dsm_limits);
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_unmap_resubmit);
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_unmap_resubmit_complete);
++	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_fua);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();

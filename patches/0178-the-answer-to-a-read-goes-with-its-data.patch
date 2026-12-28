@@ -1,0 +1,127 @@
+diff --git a/lib/nvmf/tcp.c b/lib/nvmf/tcp.c
+index e2cab0f..d96a97a 100644
+--- a/lib/nvmf/tcp.c
++++ b/lib/nvmf/tcp.c
+@@ -260,6 +260,10 @@ struct spdk_nvmf_tcp_req  {
+ 	 */
+ 	uint32_t				h2c_offset;
+ 
++	/* Evariops 0178: the response that goes behind the data of a read, and its digest */
++	struct spdk_nvme_tcp_rsp		c2h_resp;
++	uint8_t					c2h_resp_digest[SPDK_NVME_TCP_DIGEST_LEN];
++
+ 	STAILQ_ENTRY(spdk_nvmf_tcp_req)		link;
+ 	TAILQ_ENTRY(spdk_nvmf_tcp_req)		state_link;
+ 	STAILQ_ENTRY(spdk_nvmf_tcp_req)		control_msg_link;
+@@ -1232,6 +1236,32 @@ tcp_sock_flush_cb(void *arg)
+ 	}
+ }
+ 
++/* Evariops 0178: the response to a read goes right behind its data. With zero copy, their send ends
++ * when the host's TCP acknowledges it. A host that waits for the response has nothing to send that
++ * would carry the acknowledgement, and puts it off by 40 ms. */
++static void
++nvmf_tcp_append_c2h_resp(struct spdk_nvmf_tcp_qpair *tqpair, struct nvme_tcp_pdu *pdu)
++{
++	struct spdk_nvmf_tcp_req *tcp_req = pdu->sock_req.cb_arg;
++	struct spdk_nvme_tcp_rsp *resp = &tcp_req->c2h_resp;
++	struct iovec *iov = &pdu->iov[pdu->sock_req.iovcnt++];
++	uint32_t crc32c;
++
++	assert(pdu->sock_req.iovcnt <= (int)SPDK_COUNTOF(pdu->iov));
++	memset(resp, 0, sizeof(*resp));
++	resp->common.pdu_type = SPDK_NVME_TCP_PDU_TYPE_CAPSULE_RESP;
++	resp->common.plen = resp->common.hlen = sizeof(*resp);
++	resp->rccqe = tcp_req->rsp;
++	if (tqpair->host_hdgst_enable) {
++		resp->common.flags |= SPDK_NVME_TCP_CH_FLAGS_HDGSTF;
++		resp->common.plen += SPDK_NVME_TCP_DIGEST_LEN;
++		crc32c = spdk_crc32c_update(resp, sizeof(*resp), ~0) ^ SPDK_CRC32C_XOR;
++		MAKE_DIGEST_WORD(tcp_req->c2h_resp_digest, crc32c);
++	}
++	iov->iov_base = resp;
++	iov->iov_len = resp->common.plen;
++}
++
+ static void
+ _tcp_write_pdu(struct nvme_tcp_pdu *pdu)
+ {
+@@ -1239,6 +1269,10 @@ _tcp_write_pdu(struct nvme_tcp_pdu *pdu)
+ 
+ 	pdu->sock_req.iovcnt = nvme_tcp_build_iovs(pdu->iov, SPDK_COUNTOF(pdu->iov), pdu,
+ 			       tqpair->host_hdgst_enable, tqpair->host_ddgst_enable, NULL);
++	if (pdu->hdr.common.pdu_type == SPDK_NVME_TCP_PDU_TYPE_C2H_DATA &&
++	    !(pdu->hdr.common.flags & SPDK_NVME_TCP_C2H_DATA_FLAGS_SUCCESS)) {
++		nvmf_tcp_append_c2h_resp(tqpair, pdu);
++	}
+ 	spdk_sock_writev_async(tqpair->sock, &pdu->sock_req);
+ 
+ 	if (pdu->hdr.common.pdu_type == SPDK_NVME_TCP_PDU_TYPE_IC_RESP ||
+@@ -2070,11 +2104,8 @@ nvmf_tcp_pdu_c2h_data_complete(void *cb_arg)
+ 		return;
+ 	}
+ 
+-	if (tcp_req->pdu->hdr.c2h_data.common.flags & SPDK_NVME_TCP_C2H_DATA_FLAGS_SUCCESS) {
+-		nvmf_tcp_request_free(tcp_req);
+-	} else {
+-		nvmf_tcp_send_capsule_resp_pdu(tcp_req, tqpair);
+-	}
++	/* Evariops 0178: the response went with the data, as their flag or behind them. */
++	nvmf_tcp_request_free(tcp_req);
+ }
+ 
+ static void
+diff --git a/test/unit/lib/nvmf/tcp.c/tcp_ut.c b/test/unit/lib/nvmf/tcp.c/tcp_ut.c
+index 59f76ca..fc12af3 100644
+--- a/test/unit/lib/nvmf/tcp.c/tcp_ut.c
++++ b/test/unit/lib/nvmf/tcp.c/tcp_ut.c
+@@ -556,6 +556,8 @@ test_nvmf_tcp_send_c2h_data(void)
+ 	struct spdk_nvmf_tcp_req tcp_req = {};
+ 	struct nvme_tcp_pdu pdu = {};
+ 	struct spdk_nvme_tcp_c2h_data_hdr *c2h_data;
++	struct spdk_nvme_tcp_rsp *resp;
++	uint32_t crc32c;
+ 
+ 	ttransport.tcp_opts.c2h_success = true;
+ 	thread = spdk_thread_create(NULL, NULL);
+@@ -599,14 +601,40 @@ test_nvmf_tcp_send_c2h_data(void)
+ 	CU_ASSERT(pdu.data_iov[1].iov_len == 100);
+ 	CU_ASSERT((uint64_t)pdu.data_iov[2].iov_base == 0xC0FFEE);
+ 	CU_ASSERT(pdu.data_iov[2].iov_len == 99);
++	CU_ASSERT(pdu.sock_req.iovcnt == 4);
+ 
+ 	tcp_req.pdu_in_use = false;
+ 	tcp_req.rsp.cdw0 = 1;
++	tcp_req.rsp.cid = 7;
+ 	nvmf_tcp_send_c2h_data(&tqpair, &tcp_req);
+ 
+ 	CU_ASSERT(c2h_data->common.flags & SPDK_NVME_TCP_C2H_DATA_FLAGS_LAST_PDU);
+ 	CU_ASSERT((c2h_data->common.flags & SPDK_NVME_TCP_C2H_DATA_FLAGS_SUCCESS) == 0);
+ 
++	/* Evariops 0178: the response is in the same send, behind the data */
++	CU_ASSERT(c2h_data->common.plen == sizeof(*c2h_data) + 300);
++	SPDK_CU_ASSERT_FATAL(pdu.sock_req.iovcnt == 5);
++	resp = pdu.iov[4].iov_base;
++	CU_ASSERT(pdu.iov[4].iov_len == sizeof(*resp));
++	CU_ASSERT(resp->common.pdu_type == SPDK_NVME_TCP_PDU_TYPE_CAPSULE_RESP);
++	CU_ASSERT(resp->common.flags == 0);
++	CU_ASSERT(resp->common.hlen == sizeof(*resp));
++	CU_ASSERT(resp->common.plen == sizeof(*resp));
++	CU_ASSERT(memcmp(&resp->rccqe, &tcp_req.rsp, sizeof(tcp_req.rsp)) == 0);
++
++	/* and has a digest of its own */
++	tcp_req.pdu_in_use = false;
++	tqpair.host_hdgst_enable = true;
++	nvmf_tcp_send_c2h_data(&tqpair, &tcp_req);
++	tqpair.host_hdgst_enable = false;
++	SPDK_CU_ASSERT_FATAL(pdu.sock_req.iovcnt == 5);
++	resp = pdu.iov[4].iov_base;
++	CU_ASSERT(pdu.iov[4].iov_len == sizeof(*resp) + SPDK_NVME_TCP_DIGEST_LEN);
++	CU_ASSERT(resp->common.flags == SPDK_NVME_TCP_CH_FLAGS_HDGSTF);
++	CU_ASSERT(resp->common.plen == sizeof(*resp) + SPDK_NVME_TCP_DIGEST_LEN);
++	crc32c = spdk_crc32c_update(resp, sizeof(*resp), ~0) ^ SPDK_CRC32C_XOR;
++	CU_ASSERT(MATCH_DIGEST_WORD((uint8_t *)(resp + 1), crc32c));
++
+ 	ttransport.tcp_opts.c2h_success = false;
+ 	tcp_req.pdu_in_use = false;
+ 	tcp_req.rsp.cdw0 = 0;

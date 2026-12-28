@@ -1,0 +1,83 @@
+diff --git a/include/spdk/nvmf_transport.h b/include/spdk/nvmf_transport.h
+index 5ba0056..aa2301b 100644
+--- a/include/spdk/nvmf_transport.h
++++ b/include/spdk/nvmf_transport.h
+@@ -110,7 +110,11 @@ struct spdk_nvmf_request {
+ 	struct spdk_bdev_io_wait_entry	bdev_io_wait;
+ 	spdk_nvmf_nvme_passthru_cmd_cb	cmd_cb_fn;
+ 	struct spdk_nvmf_request	*first_fused_req;
+-	struct spdk_nvmf_request	*req_to_abort;
++	union {
++		struct spdk_nvmf_request	*req_to_abort;
++		/* Evariops 0177: where a Connect is counted. Its subsystem may go before it. */
++		struct spdk_nvmf_subsystem_poll_group	*connect_sgroup;
++	};
+ 	struct spdk_poller		*poller;
+ 	struct spdk_bdev_io		*zcopy_bdev_io; /* Contains the bdev_io when using ZCOPY */
+ 
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index 7ce91f5..e811be0 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -1148,7 +1148,7 @@ nvmf_ctrlr_cmd_connect(struct spdk_nvmf_request *req)
+ 		 * for this command to complete before unpausing. Queued
+ 		 * requests get retried when subsystem resumes.
+ 		 */
+-		sgroup = nvmf_subsystem_pg_from_connect_cmd(req);
++		sgroup = req->connect_sgroup;
+ 		assert(sgroup != NULL);
+ 		sgroup->mgmt_io_outstanding--;
+ 		TAILQ_REMOVE(&req->qpair->outstanding, req, link);
+@@ -5499,7 +5499,7 @@ _nvmf_request_complete(void *ctx)
+ 			nvmf_ctrlr_add_error_log_entry(req);
+ 		}
+ 	} else if (spdk_unlikely(nvmf_request_is_fabric_connect(req))) {
+-		sgroup = nvmf_subsystem_pg_from_connect_cmd(req);
++		sgroup = req->connect_sgroup;
+ 	}
+ 
+ 	nsid = req->cmd->nvme_cmd.nsid;
+@@ -5622,6 +5622,7 @@ nvmf_check_subsystem_active(struct spdk_nvmf_request *req)
+ 		assert(sgroup != NULL);
+ 	} else if (spdk_unlikely(nvmf_request_is_fabric_connect(req))) {
+ 		sgroup = nvmf_subsystem_pg_from_connect_cmd(req);
++		req->connect_sgroup = sgroup;
+ 	}
+ 
+ 	/* Check if the subsystem is paused (if there is a subsystem) */
+diff --git a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+index 65451b4..f4d991d 100644
+--- a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
++++ b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+@@ -572,6 +572,7 @@ test_connect(void)
+ 	SPDK_IOV_ONE(req.iov, &req.iovcnt, &connect_data, req.length);
+ 	req.cmd = &cmd;
+ 	req.rsp = &rsp;
++	req.connect_sgroup = &sgroups[subsystem.id];
+ 
+ 	MOCK_SET(spdk_nvmf_tgt_find_subsystem, &subsystem);
+ 	MOCK_SET(spdk_nvmf_poll_group_create, &group);
+@@ -977,6 +978,23 @@ test_connect(void)
+ 	CU_ASSERT(qpair.ctrlr == NULL);
+ 	CU_ASSERT(sgroups[subsystem.id].mgmt_io_outstanding == 0);
+ 
++	/* Evariops 0177: the same, and the subsystem is deleted meanwhile. The next one to take its
++	 * place in the poll group would never pause. */
++	memset(&rsp, 0, sizeof(rsp));
++	sgroups[subsystem.id].mgmt_io_outstanding++;
++	TAILQ_INSERT_TAIL(&qpair.outstanding, &req, link);
++	group.current_unassociated_qpairs = 1;
++	rc = nvmf_ctrlr_cmd_connect(&req);
++	CU_ASSERT(rc == SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS);
++	poll_threads();
++	MOCK_SET(spdk_nvmf_tgt_find_subsystem, NULL);
++	spdk_delay_us(DUPLICATE_QID_RETRY_US * 2);
++	poll_threads();
++	CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_INVALID_QUEUE_IDENTIFIER);
++	CU_ASSERT(sgroups[subsystem.id].mgmt_io_outstanding == 0);
++	sgroups[subsystem.id].mgmt_io_outstanding = 0;
++	MOCK_SET(spdk_nvmf_tgt_find_subsystem, &subsystem);
++
+ 	/* I/O connect with temporarily duplicate queue ID. This covers race
+ 	 * where qpair_mask bit may not yet be cleared, even though initiator
+ 	 * has closed the connection.  See issue #2955. */

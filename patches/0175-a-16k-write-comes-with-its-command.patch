@@ -1,0 +1,69 @@
+diff --git a/lib/nvmf/tcp.c b/lib/nvmf/tcp.c
+index 9afa3b5..e2cab0f 100644
+--- a/lib/nvmf/tcp.c
++++ b/lib/nvmf/tcp.c
+@@ -41,7 +41,9 @@
+ #define SPDK_NVMF_TCP_DEFAULT_MAX_IO_QUEUE_DEPTH 128
+ #define SPDK_NVMF_TCP_DEFAULT_MAX_ADMIN_QUEUE_DEPTH 128
+ #define SPDK_NVMF_TCP_DEFAULT_MAX_QPAIRS_PER_CTRLR 128
+-#define SPDK_NVMF_TCP_DEFAULT_IN_CAPSULE_DATA_SIZE 4096
++/* Evariops 0175: a write of up to 16 KiB comes with its command, and saves a round trip. Its price:
++ * a buffer of this size for each command of each connection, max_queue_depth of them. */
++#define SPDK_NVMF_TCP_DEFAULT_IN_CAPSULE_DATA_SIZE 16384
+ #define SPDK_NVMF_TCP_DEFAULT_MAX_IO_SIZE 131072
+ #define SPDK_NVMF_TCP_DEFAULT_LARGE_BUFFER_CACHE_SIZE UINT32_MAX
+ #define SPDK_NVMF_TCP_DEFAULT_SMALL_BUFFER_CACHE_SIZE UINT32_MAX
+@@ -487,7 +489,9 @@ nvmf_tcp_req_put(struct spdk_nvmf_tcp_qpair *tqpair, struct spdk_nvmf_tcp_req *t
+ 	assert(!tcp_req->pdu_in_use);
+ 
+ 	TAILQ_REMOVE(&tqpair->tcp_req_working_queue, tcp_req, state_link);
+-	TAILQ_INSERT_TAIL(&tqpair->tcp_req_free_queue, tcp_req, state_link);
++	/* Evariops 0175: the next command gets the buffer that is still in the cache. In turn, the
++	 * buffers of one connection filled it. */
++	TAILQ_INSERT_HEAD(&tqpair->tcp_req_free_queue, tcp_req, state_link);
+ 	tqpair->qpair.queue_depth--;
+ 	nvmf_tcp_req_set_state(tcp_req, TCP_REQUEST_STATE_FREE);
+ 	if (tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_AWAIT_REQ &&
+diff --git a/test/unit/lib/nvmf/tcp.c/tcp_ut.c b/test/unit/lib/nvmf/tcp.c/tcp_ut.c
+index 3090d91..59f76ca 100644
+--- a/test/unit/lib/nvmf/tcp.c/tcp_ut.c
++++ b/test/unit/lib/nvmf/tcp.c/tcp_ut.c
+@@ -818,7 +818,7 @@ test_nvmf_tcp_qpair_init_mem_resource(void)
+ 	CU_ASSERT(tqpair->reqs[127].req.qpair == &tqpair->qpair);
+ 	CU_ASSERT(tqpair->reqs[127].pdu == &tqpair->pdus[127]);
+ 	CU_ASSERT(tqpair->reqs[127].pdu->qpair == &tqpair->qpair);
+-	CU_ASSERT(tqpair->reqs[127].buf == (void *)((uintptr_t)tqpair->bufs) + 127 * 4096);
++	CU_ASSERT(tqpair->reqs[127].buf == (void *)((uintptr_t)tqpair->bufs) + 127 * 16384);
+ 	CU_ASSERT(tqpair->reqs[127].req.rsp == (void *)&tqpair->reqs[127].rsp);
+ 	CU_ASSERT(tqpair->reqs[127].req.cmd == (void *)&tqpair->reqs[127].cmd);
+ 	CU_ASSERT(tqpair->reqs[127].state == TCP_REQUEST_STATE_FREE);
+@@ -827,7 +827,7 @@ test_nvmf_tcp_qpair_init_mem_resource(void)
+ 	CU_ASSERT(tqpair->mgmt_pdu->qpair == tqpair);
+ 	CU_ASSERT(tqpair->pdu_in_progress ==
+ 		  &tqpair->pdus[2 * SPDK_NVMF_TCP_DEFAULT_MAX_IO_QUEUE_DEPTH - 1]);
+-	CU_ASSERT(tqpair->recv_buf_size == (4096 + sizeof(struct spdk_nvme_tcp_cmd) + 2 *
++	CU_ASSERT(tqpair->recv_buf_size == (16384 + sizeof(struct spdk_nvme_tcp_cmd) + 2 *
+ 					    SPDK_NVME_TCP_DIGEST_LEN) * SPDK_NVMF_TCP_RECV_BUF_SIZE_FACTOR);
+ 
+ 	/* Free all of tqpair resource */
+@@ -1538,7 +1538,7 @@ static void
+ test_nvmf_tcp_get_request_resuse_flags(void)
+ {
+ 	struct spdk_nvmf_tcp_qpair tqpair = {};
+-	struct spdk_nvmf_tcp_req tcp_req1 = {};
++	struct spdk_nvmf_tcp_req tcp_req1 = {}, tcp_req2 = {};
+ 	union nvmf_c2h_msg rsp = {};
+ 	struct spdk_nvmf_tcp_req *tcp_req;
+ 
+@@ -1575,6 +1575,11 @@ test_nvmf_tcp_get_request_resuse_flags(void)
+ 	SPDK_CU_ASSERT_FATAL(tcp_req->state == TCP_REQUEST_STATE_NEW);
+ 	/* Valiate admin passthrough is not enabled */
+ 	SPDK_CU_ASSERT_FATAL(tcp_req->req.cmd_cb_fn == NULL);
++
++	/* Evariops 0175: the last one that was given back is the next one taken */
++	TAILQ_INSERT_TAIL(&tqpair.tcp_req_free_queue, &tcp_req2, state_link);
++	nvmf_tcp_req_put(&tqpair, tcp_req);
++	CU_ASSERT(nvmf_tcp_req_get(&tqpair) == &tcp_req1);
+ }
+ 
+ int
