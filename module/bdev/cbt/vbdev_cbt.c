@@ -74,8 +74,9 @@ static TAILQ_HEAD(, cbt_bdev_name) g_bdev_names =
 static TAILQ_HEAD(, vbdev_cbt) g_cbt_nodes =
 	TAILQ_HEAD_INITIALIZER(g_cbt_nodes);
 
-/* The freezes of this process, whatever the epoch: the raid module orders them against the
- * attachment of its members. A clock would not tell two of them apart. App thread only. */
+/* The freezes of this process, whatever the epoch, and the moments a cbt forgot writes: the raid
+ * module orders the freezes against the attachment of its members, and a cbt what it forgot
+ * against their departure. A clock would not tell two of them apart. App thread only. */
 static uint64_t g_freeze_seq;
 
 /* Per-IO context (embedded in spdk_bdev_io->driver_ctx). */
@@ -100,13 +101,14 @@ cbt_bits(const struct vbdev_cbt *cbt, uint64_t num_blocks)
 	return SPDK_CEIL_DIV(num_blocks, cbt->chunk_size_blocks);
 }
 
-/* Moves the bits of src to dst, which they overwrite. */
+/* Moves the bits of src to dst, which keeps its own. */
 static void
 cbt_bitmap_take(uint64_t *dst, uint64_t *src, uint64_t words)
 {
 	for (uint64_t i = 0; i < words; i++) {
-		dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED) == 0 ? 0 :
-			 __atomic_exchange_n(&src[i], 0, __ATOMIC_ACQ_REL);
+		if (__atomic_load_n(&src[i], __ATOMIC_RELAXED) != 0) {
+			dst[i] |= __atomic_exchange_n(&src[i], 0, __ATOMIC_ACQ_REL);
+		}
 	}
 }
 
@@ -255,6 +257,45 @@ cbt_epoch_restore_unconsumed_delta(struct vbdev_cbt *cbt, struct cbt_epoch *ep)
 	ep->frozen_live_consumed = false;
 	SPDK_NOTICELOG("CBT: epoch '%s' unconsumed delta merged back into live bitmap "
 		       "(%lu chunks)\n", ep->epoch_id, (unsigned long)restored);
+}
+
+/* Moves the previous window back into the live bitmap. */
+static void
+cbt_take_back_prev(struct vbdev_cbt *cbt)
+{
+	cbt_bitmap_merge(cbt->bitmap, cbt->bitmap_prev, cbt->bitmap_words);
+	memset(cbt->bitmap_prev, 0, cbt->bitmap_words * sizeof(*cbt->bitmap_prev));
+	cbt->live_since = cbt->complete_since;
+}
+
+static struct cbt_departure *
+cbt_find_departure(struct vbdev_cbt *cbt, const char *member_id)
+{
+	struct cbt_departure *dep;
+
+	TAILQ_FOREACH(dep, &cbt->departures, link) {
+		if (strcasecmp(dep->member_id, member_id) == 0) {
+			break;
+		}
+	}
+	return dep;
+}
+
+/* A member without memory for its departure is one never seen: it is rebuilt in full. */
+static void
+cbt_record_departure(struct vbdev_cbt *cbt, const char *member_id, uint64_t seq)
+{
+	struct cbt_departure *dep = cbt_find_departure(cbt, member_id);
+
+	if (dep == NULL) {
+		dep = calloc(1, sizeof(*dep));
+		if (dep == NULL) {
+			return;
+		}
+		snprintf(dep->member_id, sizeof(dep->member_id), "%s", member_id);
+		TAILQ_INSERT_TAIL(&cbt->departures, dep, link);
+	}
+	dep->seq = seq;
 }
 
 /* ================================================================== */
@@ -574,7 +615,7 @@ cbt_find_by_base_name(const char *base_bdev_name)
  * carries a live epoch. An open one bounds a round the controller started, and
  * taking it over would steal its nonce. A frozen or rebuilding one may have taken
  * out of the live bitmap, at its freeze, writes the member missed just before it
- * left: an epoch opened now would start short of them. */
+ * left. The controller may still open one for that member: its freeze takes them in. */
 int
 vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id)
 {
@@ -585,6 +626,7 @@ vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id)
 	const char *cbt_name;
 	uint64_t max_gen = 0;
 	uint64_t ticks = spdk_get_ticks();
+	int rc;
 
 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
 
@@ -592,6 +634,7 @@ vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id)
 	if (cbt == NULL) {
 		return -ENODEV;
 	}
+	cbt_record_departure(cbt, member_id, g_freeze_seq);
 	if (cbt_any_epoch_open(cbt)) {
 		return -EEXIST;
 	}
@@ -602,11 +645,6 @@ vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id)
 		}
 	}
 
-	/* The member may have missed writes from just before a rotation: those moved
-	 * to the previous window, and come back into the delta here. With no live
-	 * epoch, no rotation runs until this epoch closes. */
-	cbt_bitmap_merge(cbt->bitmap, cbt->bitmap_prev, cbt->bitmap_words);
-
 	cbt_name = spdk_bdev_get_name(&cbt->cbt_bdev);
 	snprintf(epoch_id, sizeof(epoch_id), "auto-%016" PRIx64, ticks);
 	snprintf(nonce, sizeof(nonce), "auto%08x", (uint32_t)ticks);
@@ -614,7 +652,12 @@ vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id)
 	SPDK_NOTICELOG("CBT: auto epoch '%s' (nonce %s) on '%s' — member '%s' left '%s'\n",
 		       epoch_id, nonce, cbt_name, member_id, base_bdev_name);
 
-	return bdev_cbt_epoch_open(cbt_name, epoch_id, member_id, max_gen + 1, nonce);
+	rc = bdev_cbt_epoch_open(cbt_name, epoch_id, member_id, max_gen + 1, nonce);
+	if (rc != 0) {
+		/* Nothing holds back a rotation under way: no epoch covers that member. */
+		cbt_record_departure(cbt, member_id, 0);
+	}
+	return rc;
 }
 
 /* Cross-module query — the raid module publishes these facts per member in ITS
@@ -663,6 +706,7 @@ vbdev_cbt_epoch_covers_member(const char *bdev_name, const char *epoch_id,
 			      uint64_t attached_seq)
 {
 	struct vbdev_cbt *cbt;
+	struct cbt_departure *dep;
 	struct cbt_epoch *ep;
 
 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
@@ -684,6 +728,12 @@ vbdev_cbt_epoch_covers_member(const char *bdev_name, const char *epoch_id,
 	 * in the frozen delta, nor sent to the member. */
 	if (ep->freeze_seq <= attached_seq) {
 		return -EINVAL;
+	}
+	/* The member was not seen to leave (it left another process, or before this cbt), or
+	 * writes it missed were forgotten since. */
+	dep = cbt_find_departure(cbt, member_id);
+	if (dep == NULL || ep->covers_since > dep->seq) {
+		return -ENODATA;
 	}
 
 	return 0;
@@ -812,6 +862,12 @@ _cbt_device_unregister_cb(void *io_device)
 		TAILQ_REMOVE(&cbt_node->epochs, ep, link);
 		free(ep->bitmap_frozen);
 		free(ep);
+	}
+
+	struct cbt_departure *dep;
+	while ((dep = TAILQ_FIRST(&cbt_node->departures)) != NULL) {
+		TAILQ_REMOVE(&cbt_node->departures, dep, link);
+		free(dep);
 	}
 
 	free(cbt_node);
@@ -1044,6 +1100,7 @@ vbdev_cbt_register(const char *bdev_name)
 		}
 
 		TAILQ_INIT(&cbt_node->epochs);
+		TAILQ_INIT(&cbt_node->departures);
 
 		cbt_node->cbt_bdev.name = strdup(name->vbdev_name);
 		if (!cbt_node->cbt_bdev.name) {
@@ -1102,6 +1159,7 @@ vbdev_cbt_register(const char *bdev_name)
 			return -ENOMEM;
 		}
 		cbt_node->rotated_at = spdk_get_ticks();
+		cbt_node->live_since = cbt_node->complete_since = ++g_freeze_seq;
 
 		/* ── Copy geometry from base bdev ── */
 		cbt_node->cbt_bdev.write_cache        = bdev->write_cache;
@@ -1326,6 +1384,9 @@ bdev_cbt_epoch_open(const char *cbt_name, const char *epoch_id,
 		return -ENAMETOOLONG;
 	}
 
+	/* The member may have missed writes from just before a rotation. */
+	cbt_take_back_prev(cbt);
+
 	ep = cbt_find_epoch(cbt, epoch_id);
 	if (ep) {
 		if (generation > ep->generation) {
@@ -1425,7 +1486,7 @@ int
 bdev_cbt_epoch_freeze(const char *cbt_name, const char *epoch_id)
 {
 	struct vbdev_cbt *cbt;
-	struct cbt_epoch *ep;
+	struct cbt_epoch *ep, *other;
 
 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
 
@@ -1451,7 +1512,7 @@ bdev_cbt_epoch_freeze(const char *cbt_name, const char *epoch_id)
 
 	/* Allocate the new snapshot BEFORE touching the old one: an ENOMEM must
 	 * leave the epoch exactly as it was, previous delta included. */
-	uint64_t *new_frozen = malloc(cbt->bitmap_words * sizeof(*new_frozen));
+	uint64_t *new_frozen = calloc(cbt->bitmap_words, sizeof(*new_frozen));
 	if (!new_frozen) {
 		return -ENOMEM;
 	}
@@ -1475,6 +1536,8 @@ bdev_cbt_epoch_freeze(const char *cbt_name, const char *epoch_id)
 	 * required around freeze. */
 	__atomic_thread_fence(__ATOMIC_ACQUIRE);
 
+	/* The delta of an epoch consumed since this one opened. */
+	cbt_take_back_prev(cbt);
 	if (!cbt_has_other_active_epoch(cbt, ep)) {
 		/* Snapshot-AND-CLEAR: each freeze captures the DELTA since the previous
 		 * freeze, so iterative partial rebuilds converge once the copy rate
@@ -1490,8 +1553,15 @@ bdev_cbt_epoch_freeze(const char *cbt_name, const char *epoch_id)
 		SPDK_NOTICELOG("CBT: epoch_freeze '%s' without clear (other active epochs)\n",
 			       epoch_id);
 	}
+	/* What the freeze of another epoch took out of the live bitmap, this member lacks too. */
+	TAILQ_FOREACH(other, &cbt->epochs, link) {
+		if (other != ep && other->frozen_live_consumed) {
+			cbt_bitmap_merge(ep->bitmap_frozen, other->bitmap_frozen, other->frozen_words);
+		}
+	}
 	ep->state = CBT_EPOCH_FROZEN;
 	ep->freeze_seq = ++g_freeze_seq;
+	ep->covers_since = cbt->complete_since;
 
 	SPDK_NOTICELOG("CBT: epoch_freeze '%s' (dirty=%lu/%lu, live_after=%lu)\n",
 		       epoch_id,
@@ -1553,6 +1623,12 @@ bdev_cbt_epoch_close(const char *cbt_name, const char *epoch_id,
 				    ep->stale_backend_id,
 				    cbt->base_bdev == NULL ? "the base bdev is gone" : why);
 			return -EPERM;
+		}
+		/* The delta is copied to that member. Another that left meanwhile may lack it, or
+		 * lose it with its power: it goes with the previous window, at the next rotation. */
+		if (ep->frozen_live_consumed) {
+			cbt_bitmap_merge(cbt->bitmap_prev, ep->bitmap_frozen, ep->frozen_words);
+			cbt->live_since = spdk_max(cbt->live_since, ep->freeze_seq);
 		}
 		SPDK_NOTICELOG("CBT: epoch_close '%s' CONSUMED under token '%s' — "
 			       "frozen delta discarded by certification\n",
@@ -2250,7 +2326,13 @@ cbt_rebuild_finalize(struct cbt_rebuild_ctx *ctx)
 		/* Every chunk of the exchanged delta is now proven copied. Clear the flag
 		 * before the copy below repurposes the buffer as a residual snapshot of
 		 * the live bitmap, so a later discard does not merge stale bits back. */
+		if (ctx->epoch->frozen_live_consumed) {
+			ctx->cbt->live_since = spdk_max(ctx->cbt->live_since, ctx->epoch->freeze_seq);
+			ctx->cbt->complete_since = spdk_max(ctx->cbt->complete_since,
+							    ctx->epoch->freeze_seq);
+		}
 		ctx->epoch->frozen_live_consumed = false;
+		ctx->epoch->covers_since = ctx->epoch->freeze_seq;
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 		cbt_bitmap_copy(ctx->epoch->bitmap_frozen, ctx->cbt->bitmap,
 				ctx->epoch->frozen_words);
@@ -2611,52 +2693,148 @@ bdev_cbt_cancel_rebuild(const char *rebuild_id, uint64_t *out_chunks_copied)
 /* Public API: history                                                */
 /* ================================================================== */
 
-int
-bdev_cbt_reset(const char *cbt_name)
+/* A reset or a rotation: the marks it is to forget may be those of writes that a member still has
+ * in a volatile cache, and loses with its power. The base is flushed first, and what the member
+ * lost would be in no epoch otherwise. */
+struct cbt_forget_ctx {
+	struct vbdev_cbt	*cbt;
+	/* Keeps the cbt until the flush has ended. */
+	struct spdk_bdev_desc	*pin;
+	struct spdk_io_channel	*base_ch;
+	bool			rotate;
+	uint64_t		live_since;
+	cbt_forget_cb		cb_fn;
+	void			*cb_arg;
+};
+
+static void
+cbt_forget_done(struct cbt_forget_ctx *ctx, int rc)
+{
+	struct vbdev_cbt *cbt = ctx->cbt;
+
+	/* An epoch opened meanwhile took the marks back, and may have ended since. */
+	if (rc == 0 && (cbt_any_epoch_open(cbt) || cbt->live_since != ctx->live_since)) {
+		rc = -EBUSY;
+	}
+	if (rc == 0) {
+		memset(cbt->bitmap_prev, 0, cbt->bitmap_words * sizeof(*cbt->bitmap_prev));
+		cbt->complete_since = cbt->live_since;
+		if (ctx->rotate) {
+			cbt_bitmap_take(cbt->bitmap_prev, cbt->bitmap, cbt->bitmap_words);
+			cbt->live_since = ++g_freeze_seq;
+			cbt->rotated_at = spdk_get_ticks();
+		}
+	}
+	if (ctx->base_ch != NULL) {
+		spdk_put_io_channel(ctx->base_ch);
+	}
+	if (ctx->pin != NULL) {
+		spdk_bdev_close(ctx->pin);
+	}
+	ctx->cb_fn(ctx->cb_arg, rc);
+	free(ctx);
+}
+
+static void
+cbt_forget_flushed(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+{
+	spdk_bdev_free_io(bdev_io);
+	cbt_forget_done(cb_arg, success ? 0 : -EIO);
+}
+
+static void
+cbt_forget_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *event_ctx)
+{
+	/* A cbt that goes waits for the end of the flush. */
+}
+
+static void
+cbt_forget(struct vbdev_cbt *cbt, bool rotate, cbt_forget_cb cb_fn, void *cb_arg)
+{
+	struct cbt_forget_ctx *ctx;
+	int rc;
+
+	ctx = calloc(1, sizeof(*ctx));
+	if (ctx == NULL) {
+		cb_fn(cb_arg, -ENOMEM);
+		return;
+	}
+	ctx->cbt = cbt;
+	ctx->rotate = rotate;
+	ctx->cb_fn = cb_fn;
+	ctx->cb_arg = cb_arg;
+	if (!rotate) {
+		/* The marks up to here go, not those made during the flush. */
+		cbt_bitmap_take(cbt->bitmap_prev, cbt->bitmap, cbt->bitmap_words);
+		cbt->live_since = ++g_freeze_seq;
+	}
+	ctx->live_since = cbt->live_since;
+
+	/* No FLUSH support: no volatile cache to drain. */
+	if (!spdk_bdev_io_type_supported(cbt->base_bdev, SPDK_BDEV_IO_TYPE_FLUSH)) {
+		cbt_forget_done(ctx, 0);
+		return;
+	}
+	rc = spdk_bdev_open_ext(spdk_bdev_get_name(&cbt->cbt_bdev), false, cbt_forget_event_cb, NULL,
+				&ctx->pin);
+	if (rc == 0) {
+		ctx->base_ch = spdk_bdev_get_io_channel(cbt->base_desc);
+		rc = ctx->base_ch == NULL ? -ENOMEM :
+		     spdk_bdev_flush_blocks(cbt->base_desc, ctx->base_ch, 0,
+					    spdk_bdev_get_num_blocks(cbt->base_bdev),
+					    cbt_forget_flushed, ctx);
+	}
+	if (rc != 0) {
+		cbt_forget_done(ctx, rc);
+	}
+}
+
+void
+bdev_cbt_reset(const char *cbt_name, cbt_forget_cb cb_fn, void *cb_arg)
 {
 	struct vbdev_cbt *cbt = cbt_find_by_name(cbt_name);
 
 	if (!cbt) {
-		return -ENODEV;
+		cb_fn(cb_arg, -ENODEV);
+		return;
 	}
 
 	/* Refuse while any epoch is active: the reset would destroy the delta a
 	 * partial rebuild needs. */
 	if (cbt_any_epoch_open(cbt)) {
 		SPDK_ERRLOG("CBT: cannot reset '%s' — active epochs exist\n", cbt_name);
-		return -EBUSY;
+		cb_fn(cb_arg, -EBUSY);
+		return;
 	}
 
 	/* The caller vouches every backend in sync through now: the history window
-	 * goes with the rest. What a growth has gathered so far stays. */
-	cbt_bitmap_take(cbt->bitmap_prev, cbt->bitmap, cbt->bitmap_words);
-	memset(cbt->bitmap_prev, 0, cbt->bitmap_words * sizeof(uint64_t));
-	return 0;
+	 * goes with the rest. */
+	cbt_forget(cbt, false, cb_fn, cb_arg);
 }
 
-int
-bdev_cbt_rotate(const char *cbt_name)
+void
+bdev_cbt_rotate(const char *cbt_name, cbt_forget_cb cb_fn, void *cb_arg)
 {
 	struct vbdev_cbt *cbt = cbt_find_by_name(cbt_name);
-	uint64_t now = spdk_get_ticks();
+	int rc = 0;
 
 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
 
 	if (!cbt) {
-		return -ENODEV;
+		rc = -ENODEV;
+	} else if (cbt_any_epoch_open(cbt)) {
+		/* A live epoch reads the live bitmap whole: moving bits out of it would take
+		 * them out of that epoch's delta. */
+		rc = -EBUSY;
+	} else if (spdk_get_ticks() - cbt->rotated_at <
+		   CBT_ROTATE_MIN_INTERVAL_US * spdk_get_ticks_hz() / SPDK_SEC_TO_USEC) {
+		rc = -EAGAIN;
 	}
-	/* A live epoch reads the live bitmap whole: moving bits out of it would take
-	 * them out of that epoch's delta. */
-	if (cbt_any_epoch_open(cbt)) {
-		return -EBUSY;
+	if (rc != 0) {
+		cb_fn(cb_arg, rc);
+		return;
 	}
-	if (now - cbt->rotated_at < CBT_ROTATE_MIN_INTERVAL_US * spdk_get_ticks_hz() / SPDK_SEC_TO_USEC) {
-		return -EAGAIN;
-	}
-
-	cbt_bitmap_take(cbt->bitmap_prev, cbt->bitmap, cbt->bitmap_words);
-	cbt->rotated_at = now;
-	return 0;
+	cbt_forget(cbt, true, cb_fn, cb_arg);
 }
 
 /* ================================================================== */

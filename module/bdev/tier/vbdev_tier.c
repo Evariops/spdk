@@ -19,6 +19,7 @@
 #include "vbdev_tier.h"
 
 #include "spdk/rpc.h"
+#include "spdk/barrier.h"
 #include "spdk/env.h"
 #include "spdk/string.h"
 #include "spdk/log.h"
@@ -348,6 +349,52 @@ tier_io_put(struct spdk_bdev_io *orig_io)
 	spdk_bdev_io_complete(orig_io, ok ? SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_FAILED);
 }
 
+/* A write, a discard or zeroes ended on the disk, and is not acknowledged yet. */
+static inline void
+tier_band_written(struct tier_band *band, bool md)
+{
+	/* Read after the write ended: a flush that began before that does not cover it. */
+	spdk_smp_rmb();
+	if (__atomic_load_n(&band->flushed[md], __ATOMIC_RELAXED) & TIER_FLUSHED) {
+		__atomic_fetch_and(&band->flushed[md], ~TIER_FLUSHED, __ATOMIC_ACQ_REL);
+	}
+}
+
+static inline bool
+tier_flush_is_whole(struct vbdev_tier *t, struct tier_band *band, bool md, uint64_t num_blocks)
+{
+	return num_blocks == (md ? t->md_num_blocks : band->num_blocks);
+}
+
+/* False when every write that ended is behind a flush that did too: the disk has nothing to do.
+ * What a flush still under way covers is not there yet, and it may fail. */
+static bool
+tier_flush_begin(struct tier_band *band, bool md, bool whole)
+{
+	uint32_t old = __atomic_load_n(&band->flushed[md], __ATOMIC_ACQUIRE);
+
+	do {
+		if (old == TIER_FLUSHED || !whole) {
+			return old != TIER_FLUSHED;
+		}
+	} while (!__atomic_compare_exchange_n(&band->flushed[md], &old,
+					      (old | TIER_FLUSHED) + TIER_FLUSHING, false,
+					      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+	return true;
+}
+
+static void
+tier_flush_end(struct tier_band *band, bool md, bool whole, bool success)
+{
+	if (!whole) {
+		return;
+	}
+	if (!success) {
+		__atomic_fetch_and(&band->flushed[md], ~TIER_FLUSHED, __ATOMIC_ACQ_REL);
+	}
+	__atomic_fetch_sub(&band->flushed[md], TIER_FLUSHING, __ATOMIC_ACQ_REL);
+}
+
 static void tier_read(void *arg);
 
 static void
@@ -361,6 +408,12 @@ _tier_leg_complete(struct spdk_bdev_io *leg_io, bool success, void *cb_arg)
 	/* Classify THIS leg from its own base offset, not orig_io's range. */
 	bool leg_md = tier_leg_is_md(t, band, leg_io->u.bdev.offset_blocks);
 
+	if (orig_io->type == SPDK_BDEV_IO_TYPE_FLUSH) {
+		tier_flush_end(band, leg_md, tier_flush_is_whole(t, band, leg_md,
+				leg_io->u.bdev.num_blocks), success);
+	} else if (orig_io->type != SPDK_BDEV_IO_TYPE_READ) {
+		tier_band_written(band, leg_md);
+	}
 	if (orig_io->type == SPDK_BDEV_IO_TYPE_READ) {
 		io_ctx->failed = !success;
 	} else if (!leg_md) {
@@ -406,7 +459,9 @@ tier_submit_leg(struct tier_io_channel *tch, struct spdk_bdev_io *bdev_io,
 {
 	struct spdk_io_channel *base_ch = tch->base_ch[band->band_id];
 	struct tier_bdev_io *io_ctx = (struct tier_bdev_io *)bdev_io->driver_ctx;
+	struct vbdev_tier *t = SPDK_CONTAINEROF(bdev_io->bdev, struct vbdev_tier, bdev);
 	struct spdk_bdev_ext_io_opts io_opts;
+	bool md, whole;
 	int rc;
 
 	if (spdk_unlikely(tier_band_state(band) != TIER_BAND_ACTIVE || band->desc == NULL ||
@@ -436,8 +491,17 @@ tier_submit_leg(struct tier_io_channel *tch, struct spdk_bdev_io *bdev_io,
 					    _tier_leg_complete, bdev_io);
 		break;
 	case SPDK_BDEV_IO_TYPE_FLUSH:
+		md = tier_leg_is_md(t, band, base_phys);
+		whole = tier_flush_is_whole(t, band, md, num_blocks);
+		if (!tier_flush_begin(band, md, whole)) {
+			io_ctx->md_good |= md ? tier_md_bit(t, band->band_id) : 0;
+			return 0;
+		}
 		rc = spdk_bdev_flush_blocks(band->desc, base_ch, base_phys, num_blocks,
 					    _tier_leg_complete, bdev_io);
+		if (rc != 0) {
+			tier_flush_end(band, md, whole, false);
+		}
 		break;
 	default:
 		return -EINVAL;

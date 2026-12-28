@@ -34,7 +34,7 @@ int vbdev_cbt_query_latest_epoch(const char *bdev_name, struct vbdev_cbt_epoch_f
 
 /**
  * Open a delta epoch bounding an unplanned member loss, on the cbt bdev stacked
- * on the bdev named \c base_bdev_name. The raid module calls this when a current
+ * on the bdev named \c base_bdev_name. The raid module calls this whenever a current
  * member leaves a raid1, with the raid's name and the member's UUID as
  * \c member_id: from then on the cbt records every write the member misses, so
  * its return is a delta instead of a full rebuild. The generated epoch id and
@@ -50,7 +50,7 @@ int vbdev_cbt_query_latest_epoch(const char *bdev_name, struct vbdev_cbt_epoch_f
 int vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id);
 
 /**
- * How many epochs were frozen in this process so far. The raid module reads it once a member it
+ * The place of now in the order of this process's freezes. The raid module reads it once a member it
  * attached receives every write, and gives it back to vbdev_cbt_epoch_covers_member. App thread
  * only.
  */
@@ -66,7 +66,9 @@ uint64_t vbdev_cbt_freeze_seq(void);
  * \return 0; -ENODEV or -ENOENT when there is no such cbt bdev or epoch; -EXDEV when the cbt sits
  *         on another bdev, or the epoch is another member's; -EINVAL when the epoch was not
  *         frozen since the member was attached: freeze it (again), and its delta takes in what
- *         the member missed meanwhile. App thread only.
+ *         the member missed meanwhile; -ENODATA when the member was not seen to leave
+ *         (vbdev_cbt_auto_epoch_open), or writes were forgotten since: only a full rebuild is
+ *         safe. App thread only.
  */
 int vbdev_cbt_epoch_covers_member(const char *bdev_name, const char *epoch_id,
 				  const char *base_bdev_name, const char *member_id,
