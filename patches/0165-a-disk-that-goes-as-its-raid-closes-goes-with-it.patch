@@ -1,0 +1,41 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index ac2399d..d26b33d 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -2198,6 +2198,10 @@ _raid_bdev_unregistering_cont(void *ctx)
+ 		return;
+ 	}
+ 
++	/* Evariops 0165: a raid that a shutdown unregisters goes as one that is deleted. Upstream had it
++	 * online until its members were closed: one that left meanwhile had it quiesced, by a lock
++	 * that was gone. */
++	raid_bdev->state = SPDK_BDEV_RAID_STATE_OFFLINE;
+ 	spdk_bdev_close(raid_bdev->self_desc);
+ 	raid_bdev->self_desc = NULL;
+ }
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index a0963fc..ed45b93 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -5787,6 +5787,12 @@ test_raid_member_that_missed_a_write_is_not_promoted(void)
+ 
+ /* Evariops 0122: a raid that the bdev layer unregisters while a member leaves is closed, and so
+  * destroyed, once its I/O has been released, not before. */
++static void
++ut_raid_gone(void *ctx, int status)
++{
++	CU_ASSERT(status == 0);
++}
++
+ static void
+ test_raid_is_not_closed_under_a_quiesce(void)
+ {
+@@ -5810,6 +5816,8 @@ test_raid_is_not_closed_under_a_quiesce(void)
+ 	ut_quiesces_complete();
+ 	CU_ASSERT(raid_bdev->num_holds == 0);
+ 	CU_ASSERT(raid_bdev->self_desc == NULL);
++	/* what the bdev layer does next */
++	spdk_bdev_unregister(&raid_bdev->bdev, ut_raid_gone, NULL);
+ 	ut_view_teardown();
+ }
+ 

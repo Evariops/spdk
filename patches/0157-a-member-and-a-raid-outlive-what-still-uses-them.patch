@@ -1,0 +1,481 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 597dcbf..742a2e0 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -583,12 +583,38 @@ raid_bdev_free_base_bdev_resource(struct raid_base_bdev_info *base_info)
+ 	}
+ }
+ 
++/* Evariops 0157: whether something may still use the channel of a member, whose superblock is read
++ * or written, or which gets the I/O of the raid: it is freed once that is over, not before. */
++static bool
++raid_bdev_base_bdev_in_use(const struct raid_base_bdev_info *base_info)
++{
++	const struct raid_bdev *raid_bdev = base_info->raid_bdev;
++
++	return raid_bdev->registered || raid_bdev->sb_write != NULL ||
++	       (base_info->desc != NULL && !base_info->is_configured);
++}
++
++static void _raid_bdev_delete(struct raid_bdev *raid_bdev);
++
+ static void
+ raid_bdev_io_device_unregister_cb(void *io_device)
+ {
+ 	struct raid_bdev *raid_bdev = io_device;
++	struct raid_base_bdev_info *base_info;
++	bool delete_waits = raid_bdev->delete_waits && !raid_bdev->configure_failing;
+ 
+-	if (raid_bdev->num_base_bdevs_discovered == 0) {
++	raid_bdev->registered = false;
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		/*
++		 * Close all base bdev descriptors for which call has come from below
++		 * layers.  Also close the descriptors if we have started shutdown.
++		 */
++		if (g_shutdown_started || base_info->remove_scheduled == true) {
++			raid_bdev_free_base_bdev_resource(base_info);
++		}
++	}
++
++	if (raid_bdev->num_base_bdevs_discovered == 0 && !delete_waits) {
+ 		/* Free raid_bdev when there are no base bdevs left */
+ 		SPDK_DEBUGLOG(bdev_raid, "raid bdev base bdevs is 0, going to free all in destruct\n");
+ 		raid_bdev_cleanup(raid_bdev);
+@@ -596,6 +622,9 @@ raid_bdev_io_device_unregister_cb(void *io_device)
+ 		raid_bdev_free(raid_bdev);
+ 	} else {
+ 		spdk_bdev_destruct_done(&raid_bdev->bdev, 0);
++		if (delete_waits) {
++			_raid_bdev_delete(raid_bdev);
++		}
+ 	}
+ }
+ 
+@@ -614,22 +643,10 @@ raid_bdev_module_stop_done(struct raid_bdev *raid_bdev)
+ static void
+ raid_bdev_destruct_on_sb_written(int status, struct raid_bdev *raid_bdev, void *ctx)
+ {
+-	struct raid_base_bdev_info *base_info;
+-
+ 	SPDK_DEBUGLOG(bdev_raid, "raid_bdev_destruct\n");
+ 
+ 	assert(raid_bdev->process == NULL);
+ 
+-	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+-		/*
+-		 * Close all base bdev descriptors for which call has come from below
+-		 * layers.  Also close the descriptors if we have started shutdown.
+-		 */
+-		if (g_shutdown_started || base_info->remove_scheduled == true) {
+-			raid_bdev_free_base_bdev_resource(base_info);
+-		}
+-	}
+-
+ 	if (g_shutdown_started) {
+ 		raid_bdev->state = SPDK_BDEV_RAID_STATE_OFFLINE;
+ 	}
+@@ -1723,7 +1740,10 @@ raid_bdev_fini_start(void)
+ 	TAILQ_FOREACH(raid_bdev, &g_raid_bdev_list, global_link) {
+ 		if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
+ 			RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+-				raid_bdev_free_base_bdev_resource(base_info);
++				/* Evariops 0157: else it goes with its own bdev, or with the raid */
++				if (!raid_bdev_base_bdev_in_use(base_info)) {
++					raid_bdev_free_base_bdev_resource(base_info);
++				}
+ 			}
+ 		}
+ 	}
+@@ -2175,6 +2195,8 @@ raid_bdev_release(struct raid_bdev *raid_bdev)
+ 	if (raid_bdev->num_holds == 0 && raid_bdev->close_waits) {
+ 		raid_bdev->close_waits = false;
+ 		_raid_bdev_unregistering_cont(raid_bdev);
++	} else if (raid_bdev->num_holds == 0 && raid_bdev->delete_waits) {
++		_raid_bdev_delete(raid_bdev);
+ 	}
+ }
+ 
+@@ -2251,8 +2273,6 @@ raid_bdev_configure_done(struct raid_bdev *raid_bdev, int status)
+ 	}
+ }
+ 
+-static void _raid_bdev_delete(struct raid_bdev *raid_bdev);
+-
+ /* Evariops 0099: nothing reads the raid any more: its configuration ends here */
+ static void
+ raid_bdev_configure_failed(struct raid_bdev *raid_bdev)
+@@ -2319,6 +2339,7 @@ raid_bdev_configure_cont(struct raid_bdev *raid_bdev)
+ 		return;
+ 	}
+ 
++	raid_bdev->registered = true;
+ 	raid_bdev->state = SPDK_BDEV_RAID_STATE_ONLINE;
+ 
+ 	/*
+@@ -2728,6 +2749,12 @@ raid_bdev_sb_has_configured_peer(const struct raid_bdev_superblock *sb, uint8_t
+ 	return false;
+ }
+ 
++static void
++raid_bdev_remove_base_bdev_drained(int status, struct raid_bdev *raid_bdev, void *ctx)
++{
++	raid_bdev_remove_base_bdev_cont(ctx);
++}
++
+ static void
+ raid_bdev_remove_base_bdev_on_quiesced(void *ctx, int status)
+ {
+@@ -2791,7 +2818,9 @@ raid_bdev_remove_base_bdev_on_quiesced(void *ctx, int status)
+ 		}
+ 	}
+ 
+-	raid_bdev_remove_base_bdev_cont(base_info);
++	/* Evariops 0157: the target of a rebuild is given each superblock too, and leaves without
++	 * one: the write under way may still use its channel. */
++	raid_bdev_drain_sb_writes(raid_bdev, raid_bdev_remove_base_bdev_drained, base_info);
+ }
+ 
+ static int
+@@ -2905,6 +2934,25 @@ raid_bdev_process_base_bdev_remove(struct raid_bdev_process *process,
+ 	return 0;
+ }
+ 
++static int _raid_bdev_remove_base_bdev(struct raid_base_bdev_info *base_info,
++				       raid_bdev_action_cb cb_fn, void *cb_ctx);
++
++/* Evariops 0157: the raid is configured by now, or it could not be. */
++static void
++raid_bdev_remove_base_bdev_again(int status, struct raid_bdev *raid_bdev, void *ctx)
++{
++	struct raid_base_bdev_info *base_info = ctx;
++	raid_bdev_action_cb cb_fn = base_info->remove_cb;
++	void *cb_ctx = base_info->remove_cb_ctx;
++
++	base_info->remove_scheduled = false;
++	status = _raid_bdev_remove_base_bdev(base_info, cb_fn, cb_ctx);
++	if (status != 0 && cb_fn != NULL) {
++		cb_fn(cb_ctx, status);
++	}
++	raid_bdev_release(raid_bdev);
++}
++
+ static int
+ _raid_bdev_remove_base_bdev(struct raid_base_bdev_info *base_info,
+ 			    raid_bdev_action_cb cb_fn, void *cb_ctx)
+@@ -2933,14 +2981,23 @@ _raid_bdev_remove_base_bdev(struct raid_base_bdev_info *base_info,
+ 		return -EALREADY;
+ 	}
+ 
+-	if (!base_info->is_configured) {
+-		return -ENODEV;
+-	}
+-
+ 	assert(base_info->desc);
+ 	base_info->remove_scheduled = true;
+ 
+-	if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
++	if (!base_info->is_configured) {
++		/* Evariops 0157: it is joining, which ends with its removal. Upstream did not know of
++		 * it: a disk that went then was never let go of. */
++		base_info->remove_cb = cb_fn;
++		base_info->remove_cb_ctx = cb_ctx;
++	} else if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE && raid_bdev->registered) {
++		/* Evariops 0157: it goes with the raid. */
++		return -EALREADY;
++	} else if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE && raid_bdev->sb_write != NULL) {
++		base_info->remove_cb = cb_fn;
++		base_info->remove_cb_ctx = cb_ctx;
++		raid_bdev_hold(raid_bdev);
++		raid_bdev_drain_sb_writes(raid_bdev, raid_bdev_remove_base_bdev_again, base_info);
++	} else if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
+ 		/*
+ 		 * As raid bdev is not registered yet or already unregistered,
+ 		 * so cleanup should be done here itself.
+@@ -3396,9 +3453,12 @@ _raid_bdev_delete(struct raid_bdev *raid_bdev)
+ 	void *cb_arg = raid_bdev->destroy_cb_ctx;
+ 	struct raid_base_bdev_info *base_info;
+ 
+-	/* Evariops 0099: not under a module that is stopping */
+-	if (raid_bdev->configure_failing) {
+-		raid_bdev->delete_waits = true;
++	/* Evariops 0099: not under a module that is stopping, nor (Evariops 0157) under a member that
++	 * joins, or the bdev layer. */
++	raid_bdev->delete_waits = raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE &&
++				  (raid_bdev->configure_failing || raid_bdev->num_holds > 0 ||
++				   raid_bdev->registered);
++	if (raid_bdev->delete_waits) {
+ 		return;
+ 	}
+ 
+@@ -5259,12 +5319,43 @@ raid_bdev_start_seeded_rebuild(struct raid_base_bdev_info *target,
+ 
+ static void raid_bdev_configure_base_bdev_cont(struct raid_base_bdev_info *base_info);
+ 
++/* Evariops 0157: a member that joins, or its raid, went while its superblock was read or the
++ * channels were told of it: neither was freed under that. */
++static bool
++raid_bdev_end_join(struct raid_base_bdev_info *base_info)
++{
++	struct raid_bdev *raid_bdev = base_info->raid_bdev;
++	raid_bdev_action_cb configure_cb = base_info->configure_cb;
++	raid_bdev_action_cb remove_cb = base_info->remove_cb;
++
++	if (!base_info->remove_scheduled && !raid_bdev->destroy_started &&
++	    raid_bdev->state != SPDK_BDEV_RAID_STATE_OFFLINE) {
++		return false;
++	}
++
++	base_info->configure_cb = NULL;
++	raid_bdev_free_base_bdev_resource(base_info);
++	base_info->is_process_target = false;
++	base_info->remove_scheduled = false;
++	if (configure_cb != NULL) {
++		configure_cb(base_info->configure_cb_ctx, -ENODEV);
++	}
++	if (remove_cb != NULL) {
++		remove_cb(base_info->remove_cb_ctx, 0);
++	}
++	return true;
++}
++
+ static void
+ _raid_bdev_configure_base_bdev_cont(struct spdk_io_channel_iter *i, int status)
+ {
+ 	struct raid_base_bdev_info *base_info = spdk_io_channel_iter_get_ctx(i);
++	struct raid_bdev *raid_bdev = base_info->raid_bdev;
+ 
+-	raid_bdev_configure_base_bdev_cont(base_info);
++	if (!raid_bdev_end_join(base_info)) {
++		raid_bdev_configure_base_bdev_cont(base_info);
++	}
++	raid_bdev_release(raid_bdev);
+ }
+ 
+ static void
+@@ -5485,6 +5576,14 @@ raid_bdev_skip_rebuild_quiesced(void *ctx, int status)
+ 		return;
+ 	}
+ 
++	if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
++		/* Evariops 0157: the last member with the data left meanwhile, and the raid with it */
++		sr_ctx->err = -ENODEV;
++		spdk_for_each_channel(raid_bdev, raid_bdev_skip_rebuild_unwind_ch_iter,
++				      sr_ctx, raid_bdev_skip_rebuild_unwind_ch_done);
++		return;
++	}
++
+ 	if (base_info->write_only) {
+ 		/* Reads must never select the joiner before the seeded backfill
+ 		 * completes. Set under the whole-raid quiesce, so no read is in flight
+@@ -5533,8 +5632,9 @@ raid_bdev_configure_base_bdev_cont(struct raid_base_bdev_info *base_info)
+ 	bool write_only = base_info->write_only;
+ 	int rc;
+ 
+-	if (raid_bdev->num_base_bdevs_discovered == raid_bdev->num_base_bdevs_operational &&
+-	    base_info->is_process_target == false) {
++	/* Evariops 0157: by its state: another member that leaves changes the two counts one after
++	 * the other. */
++	if (raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE && !base_info->is_process_target) {
+ 		/* TODO: defer if rebuild in progress on another base bdev
+ 		 * Evariops 0099: refuse until then. That rebuild may have started after the add
+ 		 * was accepted. A member that needs none of its own is wired all the same. */
+@@ -5550,8 +5650,8 @@ raid_bdev_configure_base_bdev_cont(struct raid_base_bdev_info *base_info)
+ 			}
+ 			return;
+ 		}
+-		assert(raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE);
+ 		base_info->is_process_target = true;
++		raid_bdev_hold(raid_bdev);
+ 		/* To assure is_process_target is set before is_configured when checked in raid_bdev_create_cb() */
+ 		spdk_for_each_channel(raid_bdev, raid_bdev_ch_sync, base_info, _raid_bdev_configure_base_bdev_cont);
+ 		return;
+@@ -5572,7 +5672,8 @@ raid_bdev_configure_base_bdev_cont(struct raid_base_bdev_info *base_info)
+ 	 * to the total number of base bdevs (num_base_bdevs) but can be less - when the array is
+ 	 * degraded.
+ 	 */
+-	if (raid_bdev->num_base_bdevs_discovered == raid_bdev->num_base_bdevs_operational) {
++	if (raid_bdev->state == SPDK_BDEV_RAID_STATE_CONFIGURING &&
++	    raid_bdev->num_base_bdevs_discovered == raid_bdev->num_base_bdevs_operational) {
+ 		rc = raid_bdev_configure(raid_bdev, raid_bdev_configure_cb, base_info);
+ 		if (rc != 0) {
+ 			SPDK_ERRLOG("Failed to configure raid bdev: %s\n", spdk_strerror(-rc));
+@@ -6264,6 +6365,18 @@ raid_bdev_configure_base_bdev_check_sb_cb(const struct raid_bdev_superblock *sb,
+ 	}
+ }
+ 
++static void
++raid_bdev_configure_base_bdev_sb_read(const struct raid_bdev_superblock *sb, int status, void *ctx)
++{
++	struct raid_base_bdev_info *base_info = ctx;
++	struct raid_bdev *raid_bdev = base_info->raid_bdev;
++
++	if (!raid_bdev_end_join(base_info)) {
++		raid_bdev_configure_base_bdev_check_sb_cb(sb, status, base_info);
++	}
++	raid_bdev_release(raid_bdev);
++}
++
+ static int
+ raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info, bool existing,
+ 			      raid_bdev_action_cb cb_fn, void *cb_ctx)
+@@ -6277,6 +6390,11 @@ raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info, bool existi
+ 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
+ 	assert(base_info->desc == NULL);
+ 
++	/* Evariops 0157: on its way out, it may be freed under the new member */
++	if (raid_bdev->destroy_started || raid_bdev->state == SPDK_BDEV_RAID_STATE_OFFLINE) {
++		return -ENODEV;
++	}
++
+ 	/*
+ 	 * Base bdev can be added by name or uuid. Here we assure both properties are set and valid
+ 	 * before claiming the bdev.
+@@ -6437,16 +6555,19 @@ raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info, bool existi
+ 	assert(base_info->configure_cb == NULL);
+ 	base_info->configure_cb = cb_fn;
+ 	base_info->configure_cb_ctx = cb_ctx;
++	base_info->remove_cb = NULL;
+ 
+ 	if (existing) {
+ 		raid_bdev_configure_base_bdev_cont(base_info);
+ 	} else {
++		raid_bdev_hold(raid_bdev);
+ 		/* check for existing superblock when using a new bdev */
+ 		rc = raid_bdev_load_base_bdev_superblock(desc, base_info->app_thread_ch,
+-				raid_bdev_configure_base_bdev_check_sb_cb, base_info);
++				raid_bdev_configure_base_bdev_sb_read, base_info);
+ 		if (rc) {
+ 			SPDK_ERRLOG("Failed to read bdev %s superblock: %s\n",
+ 				    bdev->name, spdk_strerror(-rc));
++			raid_bdev_release(raid_bdev);
+ 		}
+ 	}
+ out:
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 1f57759..76743d5 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -352,9 +352,9 @@ struct raid_bdev {
+ 	uint32_t			sb_io_md_buf_size;
+ 	/* Evariops 0098: the write of the superblock under way, those waiting behind it. */
+ 	struct raid_bdev_write_sb_ctx	*sb_write;
+-	/* Evariops 0100: for the delete and the destruct to wait for them, had with the first
+-	 * write: neither can fail. */
+-	struct raid_bdev_write_sb_ctx	*sb_drains[2];
++	/* Evariops 0100: for the delete and the destruct to wait for them, and (Evariops 0157) for
++	 * the removal of each member, had with the first write: none can fail. */
++	struct raid_bdev_write_sb_ctx	*sb_drains;
+ 
+ 	/* Evariops 0098: the members that missed a write which the superblock does not record yet,
+ 	 * and the writes to answer once it does (app thread only). */
+@@ -378,10 +378,15 @@ struct raid_bdev {
+ 
+ 	/* Evariops 0122: how many whole-raid quiesces are standing or on their way (a member that
+ 	 * leaves, one that joins with skip_rebuild, a process that ends), and whether the raid is to
+-	 * be closed once there are none. App thread. */
++	 * be closed once there are none. App thread.
++	 * Evariops 0157: and how many members are joining, whose superblock is read. */
+ 	uint32_t			num_holds;
+ 	bool				close_waits;
+ 
++	/* Evariops 0157: the bdev layer has it, and may still send I/O to its members, also once it
++	 * is no longer ONLINE: nothing of it is freed until then. App thread. */
++	bool				registered;
++
+ 	/* Evariops 0023: how much this raid has served in degraded mode. Written
+ 	 * on the raid5f I/O paths with relaxed atomics, read by get_bdevs. The
+ 	 * slots are level-agnostic so other levels can feed them. 0 = never. */
+@@ -420,7 +425,8 @@ struct raid_bdev {
+ 	void				*configure_cb_ctx;
+ 	int				configure_cb_status;
+ 	/* Evariops 0099: the configuration failed and its module is still stopping, on this
+-	 * raid: a delete asked for meanwhile waits. */
++	 * raid: a delete asked for meanwhile waits. Evariops 0157: also while a member joins, and
++	 * until the bdev layer lets go of a raid that goes down. */
+ 	bool				configure_failing;
+ 	bool				delete_waits;
+ 
+diff --git a/module/bdev/raid/bdev_raid_sb.c b/module/bdev/raid/bdev_raid_sb.c
+index 7168f0d..3774b5d 100644
+--- a/module/bdev/raid/bdev_raid_sb.c
++++ b/module/bdev/raid/bdev_raid_sb.c
+@@ -70,15 +70,21 @@ raid_bdev_alloc_superblock(struct raid_bdev *raid_bdev, uint32_t block_size)
+ 	return 0;
+ }
+ 
+-void
+-raid_bdev_free_superblock(struct raid_bdev *raid_bdev)
++static void
++raid_bdev_free_sb_drains(struct raid_bdev *raid_bdev)
+ {
+-	size_t i;
++	struct raid_bdev_write_sb_ctx *ctx;
+ 
+-	for (i = 0; i < SPDK_COUNTOF(raid_bdev->sb_drains); i++) {
+-		free(raid_bdev->sb_drains[i]);
+-		raid_bdev->sb_drains[i] = NULL;
++	while ((ctx = raid_bdev->sb_drains) != NULL) {
++		raid_bdev->sb_drains = ctx->next;
++		free(ctx);
+ 	}
++}
++
++void
++raid_bdev_free_superblock(struct raid_bdev *raid_bdev)
++{
++	raid_bdev_free_sb_drains(raid_bdev);
+ 	spdk_dma_free(raid_bdev->sb_io_buf);
+ 	raid_bdev->sb_io_buf = NULL;
+ 	spdk_dma_free(raid_bdev->sb_io_md_buf);
+@@ -146,15 +152,18 @@ static int
+ raid_bdev_alloc_sb_io_buf(struct raid_bdev *raid_bdev)
+ {
+ 	struct raid_bdev_superblock *sb = raid_bdev->sb;
+-	size_t i;
++	struct raid_bdev_write_sb_ctx *ctx;
++	uint32_t i;
+ 
+-	for (i = 0; i < SPDK_COUNTOF(raid_bdev->sb_drains); i++) {
+-		if (raid_bdev->sb_drains[i] == NULL) {
+-			raid_bdev->sb_drains[i] = calloc(1, sizeof(*raid_bdev->sb_drains[i]));
+-			if (raid_bdev->sb_drains[i] == NULL) {
+-				return -ENOMEM;
+-			}
++	/* what an attempt that found no memory left */
++	raid_bdev_free_sb_drains(raid_bdev);
++	for (i = 0; i < raid_bdev->num_base_bdevs + 2u; i++) {
++		ctx = calloc(1, sizeof(*ctx));
++		if (ctx == NULL) {
++			return -ENOMEM;
+ 		}
++		ctx->next = raid_bdev->sb_drains;
++		raid_bdev->sb_drains = ctx;
+ 	}
+ 
+ 	if (spdk_bdev_is_md_interleaved(&raid_bdev->bdev)) {
+@@ -510,7 +519,8 @@ raid_bdev_write_sb_base_bdev_done(int status, struct raid_bdev_write_sb_ctx *ctx
+ 		raid_bdev->sb_write = next;
+ 		if (ctx->drain) {
+ 			/* the raid's, for the next that waits */
+-			ctx->cb = NULL;
++			ctx->next = raid_bdev->sb_drains;
++			raid_bdev->sb_drains = ctx;
+ 		} else {
+ 			free(ctx);
+ 		}
+@@ -673,9 +683,11 @@ raid_bdev_drain_sb_writes(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb,
+ 		return;
+ 	}
+ 
+-	/* Evariops 0100: a raid is deleted once, and destructed once at a time */
+-	ctx = raid_bdev->sb_drains[0]->cb == NULL ? raid_bdev->sb_drains[0] : raid_bdev->sb_drains[1];
+-	assert(ctx->cb == NULL);
++	/* Evariops 0100: a raid is deleted once, and destructed once at a time, as each of its
++	 * members is removed (Evariops 0157) */
++	ctx = raid_bdev->sb_drains;
++	assert(ctx != NULL);
++	raid_bdev->sb_drains = ctx->next;
+ 
+ 	memset(ctx, 0, sizeof(*ctx));
+ 	ctx->raid_bdev = raid_bdev;

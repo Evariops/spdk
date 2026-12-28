@@ -1,0 +1,25 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 5df00a1..b8a61ca 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -1003,6 +1003,9 @@ raid_bdev_io_split(struct raid_bdev_io *raid_io, uint64_t split_offset)
+ 	assert(split_offset != 0);
+ 	assert(raid_io->split.offset == RAID_OFFSET_BLOCKS_INVALID);
+ 	raid_io->split.offset = split_offset;
++	/* Evariops 0160: a flush and an unmap have no buffer: what an earlier I/O left here is not
++	 * theirs to restore */
++	raid_io->split.iov = NULL;
+ 
+ 	raid_io->offset_blocks += split_offset;
+ 	raid_io->num_blocks -= split_offset;
+@@ -1014,9 +1017,7 @@ raid_bdev_io_split(struct raid_bdev_io *raid_io, uint64_t split_offset)
+ 		struct iovec *iov = &raid_io->iovs[i];
+ 
+ 		if (iov_offset < iov->iov_len) {
+-			if (iov_offset == 0) {
+-				raid_io->split.iov = NULL;
+-			} else {
++			if (iov_offset != 0) {
+ 				raid_io->split.iov = iov;
+ 				raid_io->split.iov_copy = *iov;
+ 				iov->iov_base += iov_offset;

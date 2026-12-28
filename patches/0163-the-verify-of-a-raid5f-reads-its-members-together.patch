@@ -1,0 +1,216 @@
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index 0cbadf6..ad8df1f 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -428,20 +428,10 @@ raid_verify_compare_leg(struct raid_verify_ctx *c)
+  * parity. Stripe S lives at member LBA S × strip_size, so the walk needs
+  * only generic raid geometry — no raid5f internals. A strip is accumulated
+  * in sub-reads of at most chunk_blocks (buf_arb accumulates the
+- * XOR, buf_leg is the read scratch), QD=1. An unreadable member aborts with
++ * XOR, buf_leg is the read scratch), of all the members at once
++ * (Evariops 0163). An unreadable member aborts with
+  * -EAGAIN: repair first, verify after. Divergence is reported per STRIPE. */
+ 
+-static void raid_verify_syndrome_next_member(struct raid_verify_ctx *c);
+-
+-static void
+-raid_verify_syndrome_subchunk(struct raid_verify_ctx *c)
+-{
+-	c->member_len = spdk_min(c->strip_blocks - c->member_off, c->chunk_blocks);
+-	memset(c->buf_arb, 0, c->member_len * c->raid_bdev->bdev.blocklen);
+-	c->leg_slot = 0;
+-	raid_verify_syndrome_next_member(c);
+-}
+-
+ static void
+ raid_verify_record_divergent_stripe(struct raid_verify_ctx *c)
+ {
+@@ -457,94 +447,114 @@ raid_verify_record_divergent_stripe(struct raid_verify_ctx *c)
+ 	}
+ }
+ 
++static void raid_verify_syndrome_subchunk(struct raid_verify_ctx *c);
++
++/* A read of the sub-chunk is over, or they are all submitted. */
++static void
++raid_verify_syndrome_read_done(struct raid_verify_ctx *c)
++{
++	const uint64_t *acc = c->buf_arb;
++	uint64_t i, n = c->member_len * c->raid_bdev->bdev.blocklen / sizeof(uint64_t);
++	int rc;
++
++	if (--c->ios_remaining > 0) {
++		return;
++	}
++
++	/* Same guard as the mirror walk */
++	rc = c->io_status != 0 ? c->io_status : raid_verify_check(c);
++	if (rc != 0) {
++		raid_verify_finish(c, rc);
++		return;
++	}
++
++	/* Sub-chunk accumulated across all members — a consistent
++	 * stripe XORs to exactly zero. */
++	c->member_off += c->member_len;
++	for (i = 0; i < n; i++) {
++		if (acc[i] != 0) {
++			raid_verify_record_divergent_stripe(c);
++			/* The control plane re-folds whole stripes:
++			 * skip the rest of this one. */
++			c->member_off = c->strip_blocks;
++			break;
++		}
++	}
++	if (c->member_off >= c->strip_blocks) {
++		/* Stripe covered — unlock and advance one stripe
++		 * (io_blocks == stripe_blocks). */
++		raid_verify_chunk_done(c);
++	} else {
++		raid_verify_syndrome_subchunk(c);
++	}
++}
++
+ static void
+ raid_verify_syndrome_read_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ {
+ 	struct raid_verify_ctx *c = cb_arg;
+ 	uint64_t *acc = c->buf_arb;
+-	const uint64_t *src = c->buf_leg;
++	const uint64_t *src = bdev_io->u.bdev.iovs[0].iov_base;
+ 	uint64_t i, n = c->member_len * c->raid_bdev->bdev.blocklen / sizeof(uint64_t);
+ 
+-	spdk_bdev_free_io(bdev_io);
+-	if (!success) {
++	if (success) {
++		for (i = 0; i < n; i++) {
++			acc[i] ^= src[i];
++		}
++	} else {
+ 		/* A present member failed to read: the stripe cannot be
+ 		 * syndrome-checked and the raid needs REPAIR, not a retry here. */
+ 		SPDK_ERRLOG("raid verify: '%s' member '%s' read failed in stripe %" PRIu64
+-			    " — repair first\n", c->raid_bdev->bdev.name,
+-			    c->raid_bdev->base_bdev_info[c->leg_slot].name,
++			    " — repair first\n", c->raid_bdev->bdev.name, bdev_io->bdev->name,
+ 			    c->io_lba / c->stripe_blocks);
+-		raid_verify_finish(c, -EAGAIN);
+-		return;
++		c->io_status = -EAGAIN;
+ 	}
+-
+-	for (i = 0; i < n; i++) {
+-		acc[i] ^= src[i];
+-	}
+-	c->leg_slot++;
+-	raid_verify_syndrome_next_member(c);
++	spdk_bdev_free_io(bdev_io);
++	raid_verify_syndrome_read_done(c);
+ }
+ 
+ static void
+-raid_verify_syndrome_next_member(struct raid_verify_ctx *c)
++raid_verify_syndrome_subchunk(struct raid_verify_ctx *c)
+ {
+ 	struct raid_bdev *raid_bdev = c->raid_bdev;
++	uint64_t member_lba = (c->io_lba / c->stripe_blocks) * c->strip_blocks + c->member_off;
++	size_t len;
+ 	struct raid_base_bdev_info *base_info;
+-	uint64_t member_lba;
++	struct iovec *iovs, *iov;
+ 	int rc;
+ 
+-	/* Same guard as the mirror walk */
+-	rc = raid_verify_check(c);
+-	if (rc != 0) {
+-		raid_verify_finish(c, rc);
+-		return;
+-	}
+-
+-	if (c->leg_slot == raid_bdev->num_base_bdevs) {
+-		/* Sub-chunk accumulated across all members — a consistent
+-		 * stripe XORs to exactly zero. */
+-		const uint64_t *acc = c->buf_arb;
+-		uint64_t i, n = c->member_len * raid_bdev->bdev.blocklen / sizeof(uint64_t);
++	c->member_len = spdk_min(c->strip_blocks - c->member_off, c->chunk_blocks);
++	len = c->member_len * raid_bdev->bdev.blocklen;
++	memset(c->buf_arb, 0, len);
++	iovs = c->buf_leg + raid_bdev->num_base_bdevs * c->chunk_blocks * raid_bdev->bdev.blocklen;
++	c->io_status = raid_verify_check(c);
++	c->ios_remaining = 1;
+ 
+-		for (i = 0; i < n; i++) {
+-			if (acc[i] != 0) {
+-				raid_verify_record_divergent_stripe(c);
+-				/* The control plane re-folds whole stripes:
+-				 * skip the rest of this one. */
+-				c->member_off = c->strip_blocks;
+-				break;
+-			}
+-		}
+-		if (i == n) {
+-			c->member_off += c->member_len;
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		if (c->io_status != 0) {
++			break;
+ 		}
+-		if (c->member_off >= c->strip_blocks) {
+-			/* Stripe covered — unlock and advance one stripe
+-			 * (io_blocks == stripe_blocks). */
+-			raid_verify_chunk_done(c);
+-		} else {
+-			raid_verify_syndrome_subchunk(c);
++		if (!base_info->is_configured || base_info->read_excluded ||
++		    base_info->desc == NULL || base_info->app_thread_ch == NULL) {
++			/* Membership changed since admission — degraded now. */
++			SPDK_ERRLOG("raid verify: '%s' member slot %u became unreadable — repair first\n",
++				    raid_bdev->bdev.name, raid_bdev_base_bdev_slot(base_info));
++			c->io_status = -EAGAIN;
++			break;
+ 		}
+-		return;
+-	}
+-
+-	base_info = &raid_bdev->base_bdev_info[c->leg_slot];
+-	if (!base_info->is_configured || base_info->read_excluded ||
+-	    base_info->desc == NULL || base_info->app_thread_ch == NULL) {
+-		/* Membership changed since admission — degraded now. */
+-		SPDK_ERRLOG("raid verify: '%s' member slot %u became unreadable — repair first\n",
+-			    raid_bdev->bdev.name, c->leg_slot);
+-		raid_verify_finish(c, -EAGAIN);
+-		return;
+-	}
+ 
+-	c->iov_leg.iov_len = c->member_len * raid_bdev->bdev.blocklen;
+-	member_lba = (c->io_lba / c->stripe_blocks) * c->strip_blocks + c->member_off;
+-	rc = raid_bdev_readv_blocks_ext(base_info, base_info->app_thread_ch,
+-					&c->iov_leg, 1, member_lba, c->member_len,
+-					raid_verify_syndrome_read_cb, c, NULL);
+-	if (rc != 0) {
+-		raid_verify_finish(c, rc);
++		iov = &iovs[raid_bdev_base_bdev_slot(base_info)];
++		iov->iov_base = c->buf_leg + raid_bdev_base_bdev_slot(base_info) * len;
++		iov->iov_len = len;
++		rc = raid_bdev_readv_blocks_ext(base_info, base_info->app_thread_ch, iov, 1, member_lba,
++						c->member_len, raid_verify_syndrome_read_cb, c, NULL);
++		if (rc != 0) {
++			c->io_status = rc;
++			break;
++		}
++		c->ios_remaining++;
+ 	}
++	raid_verify_syndrome_read_done(c);
+ }
+ 
+ static void
+@@ -912,7 +922,9 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 	c->chunk_blocks = raid_bdev_locked_chunk_blocks(raid_bdev);
+ 	buf_len = c->chunk_blocks * raid_bdev->bdev.blocklen;
+ 	c->buf_arb = spdk_dma_malloc(buf_len, 4096, NULL);
+-	c->buf_leg = spdk_dma_malloc(buf_len, 4096, NULL);
++	/* of each member and then their iovs for a syndrome, of a leg for a mirror */
++	c->buf_leg = spdk_dma_malloc(syndrome ? raid_bdev->num_base_bdevs * (buf_len + sizeof(struct iovec)) :
++				     buf_len, 4096, NULL);
+ 	if (c->buf_arb == NULL || c->buf_leg == NULL) {
+ 		spdk_dma_free(c->buf_arb);
+ 		spdk_dma_free(c->buf_leg);

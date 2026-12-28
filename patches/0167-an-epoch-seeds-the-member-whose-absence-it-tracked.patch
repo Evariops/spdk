@@ -1,0 +1,13 @@
+diff --git a/module/bdev/raid/bdev_raid_rpc.c b/module/bdev/raid/bdev_raid_rpc.c
+index 092014b..92bc2ed 100644
+--- a/module/bdev/raid/bdev_raid_rpc.c
++++ b/module/bdev/raid/bdev_raid_rpc.c
+@@ -1107,6 +1107,8 @@ rpc_bdev_raid_start_seeded_rebuild_from_epoch(struct spdk_jsonrpc_request *reque
+ 			why = "not frozen since the member was attached";
+ 		} else if (rc == -EXDEV) {
+ 			why = "opened for another member, or over another raid";
++		} else if (rc == -ENODATA) {
++			why = "the tracking does not go back to when it left (Evariops 0167)";
+ 		}
+ 		spdk_jsonrpc_send_error_response_fmt(request, rc,
+ 						     "epoch %s of %s does not cover member %s of %s: %s",

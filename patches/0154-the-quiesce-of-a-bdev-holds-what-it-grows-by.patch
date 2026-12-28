@@ -1,0 +1,83 @@
+diff --git a/lib/bdev/bdev.c b/lib/bdev/bdev.c
+index 09cae86..e8c4f8a 100644
+--- a/lib/bdev/bdev.c
++++ b/lib/bdev/bdev.c
+@@ -11248,7 +11248,8 @@ _spdk_bdev_quiesce(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (!bdev_io_valid_blocks(bdev, offset, length)) {
++	/* Evariops 0154: the whole bdev, whatever its size becomes until it is unquiesced. */
++	if ((offset != 0 || length != UINT64_MAX) && !bdev_io_valid_blocks(bdev, offset, length)) {
+ 		return -EINVAL;
+ 	}
+ 
+@@ -11306,14 +11307,14 @@ int
+ spdk_bdev_quiesce(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+ 		  spdk_bdev_quiesce_cb cb_fn, void *cb_arg)
+ {
+-	return _spdk_bdev_quiesce(bdev, module, 0, bdev->blockcnt, cb_fn, cb_arg, false);
++	return _spdk_bdev_quiesce(bdev, module, 0, UINT64_MAX, cb_fn, cb_arg, false);
+ }
+ 
+ int
+ spdk_bdev_unquiesce(struct spdk_bdev *bdev, struct spdk_bdev_module *module,
+ 		    spdk_bdev_quiesce_cb cb_fn, void *cb_arg)
+ {
+-	return _spdk_bdev_quiesce(bdev, module, 0, bdev->blockcnt, cb_fn, cb_arg, true);
++	return _spdk_bdev_quiesce(bdev, module, 0, UINT64_MAX, cb_fn, cb_arg, true);
+ }
+ 
+ int
+diff --git a/test/unit/lib/bdev/bdev.c/bdev_ut.c b/test/unit/lib/bdev/bdev.c/bdev_ut.c
+index b2b6c69..a09e87d 100644
+--- a/test/unit/lib/bdev/bdev.c/bdev_ut.c
++++ b/test/unit/lib/bdev/bdev.c/bdev_ut.c
+@@ -5814,12 +5814,12 @@ bdev_quiesce(void)
+ 	range = TAILQ_FIRST(&channel->locked_ranges);
+ 	SPDK_CU_ASSERT_FATAL(range != NULL);
+ 	CU_ASSERT(range->offset == 0);
+-	CU_ASSERT(range->length == bdev->blockcnt);
++	CU_ASSERT(range->length == UINT64_MAX);
+ 	CU_ASSERT(range->owner_ch == NULL);
+ 	range = TAILQ_FIRST(&bdev_ut_if.internal.quiesced_ranges);
+ 	SPDK_CU_ASSERT_FATAL(range != NULL);
+ 	CU_ASSERT(range->offset == 0);
+-	CU_ASSERT(range->length == bdev->blockcnt);
++	CU_ASSERT(range->length == UINT64_MAX);
+ 	CU_ASSERT(range->owner_ch == NULL);
+ 
+ 	g_unlock_lba_range_done = false;
+diff --git a/test/unit/lib/bdev/mt/bdev.c/bdev_ut.c b/test/unit/lib/bdev/mt/bdev.c/bdev_ut.c
+index 7bcdfc1..3daff9f 100644
+--- a/test/unit/lib/bdev/mt/bdev.c/bdev_ut.c
++++ b/test/unit/lib/bdev/mt/bdev.c/bdev_ut.c
+@@ -2882,7 +2882,8 @@ bdev_quiesce_cancel(void)
+ 	CU_ASSERT(rc == 0);
+ 	set_thread(0);
+ 	status = 1;
+-	rc = spdk_bdev_quiesce(bdev, &bdev_ut_if, ut_quiesce_status, &status);
++	rc = spdk_bdev_quiesce_range(bdev, &bdev_ut_if, 0, bdev->blockcnt, ut_quiesce_status,
++				     &status);
+ 	CU_ASSERT(rc == 0);
+ 	poll_threads();
+ 	rc = spdk_bdev_write_blocks(g_desc, io_ch[0], NULL, 40, 1, io_during_io_done, &io_status[0]);
+@@ -2914,7 +2915,8 @@ bdev_quiesce_cancel(void)
+ 
+ 	/* One that was obtained is not given up, but unquiesced. */
+ 	status = 1;
+-	rc = spdk_bdev_quiesce(bdev, &bdev_ut_if, ut_quiesce_status, &status);
++	rc = spdk_bdev_quiesce_range(bdev, &bdev_ut_if, 0, bdev->blockcnt, ut_quiesce_status,
++				     &status);
+ 	CU_ASSERT(rc == 0);
+ 	poll_threads();
+ 	CU_ASSERT(status == 0);
+@@ -2929,7 +2931,7 @@ bdev_quiesce_cancel(void)
+ 	CU_ASSERT(rc == 0);
+ 	poll_threads();
+ 	CU_ASSERT(waiting == 1);
+-	rc = spdk_bdev_unquiesce(bdev, &bdev_ut_if, NULL, NULL);
++	rc = spdk_bdev_unquiesce_range(bdev, &bdev_ut_if, 0, bdev->blockcnt, NULL, NULL);
+ 	CU_ASSERT(rc == 0);
+ 	poll_threads();
+ 	CU_ASSERT(waiting == -ECANCELED);

@@ -1,0 +1,66 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 8fead79..597dcbf 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -89,6 +89,10 @@ struct raid_bdev_process {
+ 	int				window_status;
+ 	uint64_t			window_offset;
+ 	bool				window_range_locked;
++	/* Evariops 0156: up to where a channel, whenever it is created, writes to the target. It is
++	 * the end of the window from before the first channel is told, when window_offset is still
++	 * its start. Atomic: a channel is created on any thread. */
++	uint64_t			channel_offset;
+ 	struct raid_base_bdev_info	*target;
+ 	int				status;
+ 	TAILQ_HEAD(, raid_process_finish_action) finish_actions;
+@@ -257,7 +261,7 @@ raid_bdev_ch_process_setup(struct raid_bdev_io_channel *raid_ch, struct raid_bde
+ 	struct raid_bdev_io_channel *raid_ch_processed;
+ 	struct raid_base_bdev_info *base_info;
+ 
+-	raid_ch->process.offset = process->window_offset;
++	raid_ch->process.offset = __atomic_load_n(&process->channel_offset, __ATOMIC_ACQUIRE);
+ 
+ 	/* In the future we may have other types of processes which don't use a target bdev,
+ 	 * like data scrubbing or strip size migration. Until then, expect that there always is
+@@ -4039,11 +4043,20 @@ raid_bdev_process_channel_update(struct spdk_io_channel_iter *i)
+ 	struct spdk_io_channel *ch = spdk_io_channel_iter_get_channel(i);
+ 	struct raid_bdev_io_channel *raid_ch = spdk_io_channel_get_ctx(ch);
+ 
+-	raid_ch->process.offset = process->window_offset + process->window_size;
++	raid_ch->process.offset = __atomic_load_n(&process->channel_offset, __ATOMIC_ACQUIRE);
+ 
+ 	spdk_for_each_channel_continue(i, 0);
+ }
+ 
++static void
++raid_bdev_process_update_channels(struct raid_bdev_process *process)
++{
++	__atomic_store_n(&process->channel_offset, process->window_offset + process->window_size,
++			 __ATOMIC_RELEASE);
++	spdk_for_each_channel(process->raid_bdev, raid_bdev_process_channel_update, process,
++			      raid_bdev_process_channels_update_done);
++}
++
+ void
+ raid_bdev_process_request_complete(struct raid_bdev_process_request *process_req, int status)
+ {
+@@ -4075,8 +4088,7 @@ raid_bdev_process_request_complete(struct raid_bdev_process_request *process_req
+ 			return;
+ 		}
+ 
+-		spdk_for_each_channel(process->raid_bdev, raid_bdev_process_channel_update, process,
+-				      raid_bdev_process_channels_update_done);
++		raid_bdev_process_update_channels(process);
+ 	}
+ }
+ 
+@@ -4242,8 +4254,7 @@ _raid_bdev_process_thread_run(struct raid_bdev_process *process)
+ 		 * window_offset. */
+ 		process->window_size = offset_end - offset;
+ 		process->window_copied = 0;
+-		spdk_for_each_channel(raid_bdev, raid_bdev_process_channel_update, process,
+-				      raid_bdev_process_channels_update_done);
++		raid_bdev_process_update_channels(process);
+ 		return;
+ 	}
+ 

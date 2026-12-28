@@ -1,0 +1,103 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index e7d36da..8fead79 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -78,6 +78,8 @@ struct raid_bdev_process {
+ 	struct spdk_thread		*thread;
+ 	struct raid_bdev_io_channel	*raid_ch;
+ 	TAILQ_HEAD(, raid_bdev_process_request) requests;
++	/* Evariops 0155: max_window_size as it was, before the window that ends the raid. */
++	uint64_t			nominal_window_size;
+ 	uint64_t			max_window_size;
+ 	uint64_t			window_size;
+ 	/* Evariops 0099: the blocks the last window copied, which a seeded one spans more
+@@ -3755,6 +3757,31 @@ raid_bdev_channel_process_finish(struct spdk_io_channel_iter *i)
+ 	spdk_for_each_channel_continue(i, 0);
+ }
+ 
++static void raid_bdev_process_thread_run(struct raid_bdev_process *process);
++
++static void
++_raid_bdev_process_resume(void *ctx)
++{
++	struct raid_bdev_process *process = ctx;
++
++	/* else it was stopped meanwhile */
++	if (process->status == 0) {
++		process->state = RAID_PROCESS_STATE_RUNNING;
++		process->verify_done = false;
++		process->verified = false;
++		process->target_flushed = false;
++	}
++	raid_bdev_process_thread_run(process);
++}
++
++static void
++raid_bdev_process_resume(void *ctx, int status)
++{
++	struct raid_bdev_process *process = ctx;
++
++	spdk_thread_send_msg(process->thread, _raid_bdev_process_resume, process);
++}
++
+ static void
+ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ {
+@@ -3766,6 +3793,18 @@ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ 		return;
+ 	}
+ 
++	/* Evariops 0155: the raid grew since the last window. What the host wrote there, only the
++	 * other members have: the copy goes on. A seeded target is given every write. */
++	if (process->status == 0 && !process->seeded &&
++	    process->window_offset < raid_bdev->bdev.blockcnt) {
++		status = spdk_bdev_unquiesce(&raid_bdev->bdev, &g_raid_if, raid_bdev_process_resume,
++					     process);
++		if (status != 0) {
++			raid_bdev_process_resume(process, status);
++		}
++		return;
++	}
++
+ 	/* Evariops 0122: no longer the raid's, the process still has it to unquiesce */
+ 	raid_bdev_hold(raid_bdev);
+ 	raid_bdev->process = NULL;
+@@ -3809,7 +3848,6 @@ raid_bdev_process_do_finish(struct raid_bdev_process *process)
+ }
+ 
+ static void raid_bdev_process_unlock_window_range(struct raid_bdev_process *process);
+-static void raid_bdev_process_thread_run(struct raid_bdev_process *process);
+ 
+ static void raid_bdev_process_flush_target(void *ctx);
+ 
+@@ -4736,12 +4774,7 @@ raid_bdev_process_verify_start(struct raid_bdev_process *process)
+ 		return;
+ 	}
+ 
+-	/* Nominal copy window (process->max_window_size shrank on the last
+-	 * window) — same formula as raid_bdev_process_alloc. */
+-	verify->window_size = spdk_max(spdk_divide_round_up(g_opts.process_window_size_kb * 1024UL,
+-					spdk_bdev_get_data_block_size(&raid_bdev->bdev)),
+-				       raid_bdev->bdev.write_unit_size);
+-	verify->window_size = spdk_min(verify->window_size, raid_bdev->bdev.blockcnt);
++	verify->window_size = spdk_min(process->nominal_window_size, raid_bdev->bdev.blockcnt);
+ 
+ 	buf_len = verify->window_size * raid_bdev->bdev.blocklen;
+ 	verify->buf_src = spdk_dma_malloc(buf_len, 4096, NULL);
+@@ -4845,7 +4878,7 @@ raid_bdev_process_thread_run(struct raid_bdev_process *process)
+ 	}
+ 
+ 	process->max_window_size = spdk_min(raid_bdev->bdev.blockcnt - process->window_offset,
+-					    process->max_window_size);
++					    process->nominal_window_size);
+ 	raid_bdev_process_lock_window_range(process);
+ }
+ 
+@@ -5073,6 +5106,7 @@ raid_bdev_process_alloc(struct raid_bdev *raid_bdev, enum raid_process_type type
+ 	process->max_window_size = spdk_max(spdk_divide_round_up(g_opts.process_window_size_kb * 1024UL,
+ 					    spdk_bdev_get_data_block_size(&raid_bdev->bdev)),
+ 					    raid_bdev->bdev.write_unit_size);
++	process->nominal_window_size = process->max_window_size;
+ 	TAILQ_INIT(&process->requests);
+ 	TAILQ_INIT(&process->finish_actions);
+ 

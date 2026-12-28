@@ -1,0 +1,105 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 1420aa7..ac2399d 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -1253,6 +1253,11 @@ _raid_bdev_io_type_supported(struct raid_bdev *raid_bdev, enum spdk_bdev_io_type
+ 		if (raid_bdev->module->submit_null_payload_request == NULL) {
+ 			return false;
+ 		}
++		/* Evariops 0164: a stripe of a raid5f is written whole */
++		if (io_type == SPDK_BDEV_IO_TYPE_UNMAP &&
++		    raid_bdev->level == SPDK_BDEV_RAID_LEVEL_RAID5F) {
++			return false;
++		}
+ 	}
+ 
+ 	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+diff --git a/module/bdev/raid/raid5f.c b/module/bdev/raid/raid5f.c
+index 8bc9cf3..928861b 100644
+--- a/module/bdev/raid/raid5f.c
++++ b/module/bdev/raid/raid5f.c
+@@ -909,6 +909,63 @@ raid5f_submit_rw_request(struct raid_bdev_io *raid_io)
+ 	}
+ }
+ 
++/* Evariops 0164: the host's FLUSH goes to the whole of every member. A stripe has its strips on all of
++ * them, and one that did not write its cache back leaves the raid without the margin it has to have
++ * after a power cut: the flush fails. */
++static void
++raid5f_flush_complete_bdev_io(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	struct raid_bdev_io *raid_io = cb_arg;
++
++	spdk_bdev_free_io(bdev_io);
++	raid_bdev_io_complete_part(raid_io, 1, success ? SPDK_BDEV_IO_STATUS_SUCCESS :
++				   SPDK_BDEV_IO_STATUS_FAILED);
++}
++
++static void raid5f_submit_null_payload_request(struct raid_bdev_io *raid_io);
++
++static void
++raid5f_flush_retry(void *_raid_io)
++{
++	raid5f_submit_null_payload_request(_raid_io);
++}
++
++static void
++raid5f_submit_null_payload_request(struct raid_bdev_io *raid_io)
++{
++	struct raid_bdev *raid_bdev = raid_io->raid_bdev;
++	struct raid_base_bdev_info *base_info;
++	struct spdk_io_channel *base_ch;
++	uint8_t idx;
++	int ret;
++
++	assert(raid_io->type == SPDK_BDEV_IO_TYPE_FLUSH);
++	if (raid_io->base_bdev_io_submitted == 0) {
++		raid_io->base_bdev_io_remaining = raid_bdev->num_base_bdevs;
++		raid_bdev_io_set_default_status(raid_io, SPDK_BDEV_IO_STATUS_SUCCESS);
++	}
++
++	for (idx = raid_io->base_bdev_io_submitted; idx < raid_bdev->num_base_bdevs; idx++) {
++		base_info = &raid_bdev->base_bdev_info[idx];
++		base_ch = raid_bdev_channel_get_base_channel(raid_io->raid_ch, idx);
++		ret = base_ch == NULL ? 0 :
++		      raid_bdev_flush_blocks(base_info, base_ch, 0, base_info->data_size,
++					     raid5f_flush_complete_bdev_io, raid_io);
++		if (spdk_unlikely(ret == -ENOMEM)) {
++			raid_bdev_queue_io_wait(raid_io, spdk_bdev_desc_get_bdev(base_info->desc), base_ch,
++						raid5f_flush_retry);
++			return;
++		}
++
++		raid_io->base_bdev_io_submitted++;
++		if (base_ch == NULL || ret != 0) {
++			/* nothing to flush there, or it cannot be */
++			raid_bdev_io_complete_part(raid_io, 1, ret == 0 ? SPDK_BDEV_IO_STATUS_SUCCESS :
++						   SPDK_BDEV_IO_STATUS_FAILED);
++		}
++	}
++}
++
+ static void
+ raid5f_stripe_request_free(struct stripe_request *stripe_req)
+ {
+@@ -1319,6 +1376,7 @@ static struct raid_bdev_module g_raid5f_module = {
+ 	.start = raid5f_start,
+ 	.stop = raid5f_stop,
+ 	.submit_rw_request = raid5f_submit_rw_request,
++	.submit_null_payload_request = raid5f_submit_null_payload_request,
+ 	.get_io_channel = raid5f_get_io_channel,
+ 	.submit_process_request = raid5f_submit_process_request,
+ };
+diff --git a/test/unit/lib/bdev/raid/raid5f.c/raid5f_ut.c b/test/unit/lib/bdev/raid/raid5f.c/raid5f_ut.c
+index 5c8229c..87eff13 100644
+--- a/test/unit/lib/bdev/raid/raid5f.c/raid5f_ut.c
++++ b/test/unit/lib/bdev/raid/raid5f.c/raid5f_ut.c
+@@ -16,6 +16,8 @@
+ static void *g_accel_p = (void *)0xdeadbeaf;
+ static bool g_test_degraded;
+ 
++DEFINE_STUB(spdk_bdev_flush_blocks, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
+ DEFINE_STUB_V(raid_bdev_module_list_add, (struct raid_bdev_module *raid_module));
+ DEFINE_STUB(spdk_bdev_get_buf_align, size_t, (const struct spdk_bdev *bdev), 0);
+ DEFINE_STUB_V(raid_bdev_module_stop_done, (struct raid_bdev *raid_bdev));

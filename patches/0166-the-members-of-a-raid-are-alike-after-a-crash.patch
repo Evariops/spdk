@@ -1,0 +1,1914 @@
+diff --git a/module/bdev/raid/Makefile b/module/bdev/raid/Makefile
+index 931fd4a..4f9c6bd 100644
+--- a/module/bdev/raid/Makefile
++++ b/module/bdev/raid/Makefile
+@@ -10,7 +10,7 @@ SO_VER := 8
+ SO_MINOR := 0
+ 
+ CFLAGS += -I$(SPDK_ROOT_DIR)/lib/bdev/
+-C_SRCS = bdev_raid.c bdev_raid_rpc.c bdev_raid_sb.c bdev_raid_heat.c bdev_raid_repair.c bdev_raid_outcomes.c bdev_raid_envelopes.c bdev_raid_verify_ranges.c raid0.c raid1.c concat.c
++C_SRCS = bdev_raid.c bdev_raid_rpc.c bdev_raid_sb.c bdev_raid_heat.c bdev_raid_repair.c bdev_raid_outcomes.c bdev_raid_envelopes.c bdev_raid_verify_ranges.c bdev_raid_wib.c raid0.c raid1.c concat.c
+ 
+ ifeq ($(CONFIG_RAID5F),y)
+ C_SRCS += raid5f.c
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index d26b33d..eaa0447 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -47,6 +47,9 @@ struct raid_bdev_io_channel {
+ 	/* Private raid module IO channel */
+ 	struct spdk_io_channel	*module_channel;
+ 
++	/* Evariops 0166 */
++	struct raid_wib_channel	wib;
++
+ 	/* Background process data */
+ 	struct {
+ 		uint64_t offset;
+@@ -377,6 +380,7 @@ raid_bdev_create_cb(void *io_device, void *ctx_buf)
+ 	} else {
+ 		raid_ch->process.offset = RAID_OFFSET_BLOCKS_INVALID;
+ 	}
++	raid_bdev_wib_open_channel(raid_bdev, &raid_ch->wib);
+ 
+ 	return 0;
+ err:
+@@ -463,6 +467,7 @@ raid_bdev_free(struct raid_bdev *raid_bdev)
+ 	/* Safe to reclaim the heat sketch here: no I/O is in flight at teardown. */
+ 	raid_tier_heat_destroy(raid_bdev->tier_heat);
+ 	raid_bdev->tier_heat = NULL;
++	raid_bdev_wib_free(raid_bdev);
+ 	raid_bdev_free_superblock(raid_bdev);
+ 	free(raid_bdev->incarnation);
+ 	free(raid_bdev->base_bdev_info);
+@@ -666,10 +671,16 @@ raid_bdev_destruct_on_sb_written(int status, struct raid_bdev *raid_bdev, void *
+ }
+ 
+ static void
+-_raid_bdev_destruct(void *ctxt)
++raid_bdev_destruct_on_wib_stopped(int status, struct raid_bdev *raid_bdev, void *ctx)
+ {
+ 	/* Evariops 0098: not under a superblock write, which reads the raid and its members */
+-	raid_bdev_drain_sb_writes(ctxt, raid_bdev_destruct_on_sb_written, NULL);
++	raid_bdev_drain_sb_writes(raid_bdev, raid_bdev_destruct_on_sb_written, NULL);
++}
++
++static void
++_raid_bdev_destruct(void *ctxt)
++{
++	raid_bdev_wib_stop(ctxt, raid_bdev_destruct_on_wib_stopped);
+ }
+ 
+ static int
+@@ -822,6 +833,12 @@ raid_bdev_io_complete(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status sta
+ 		}
+ 	}
+ 
++	/* Evariops 0166 */
++	if (raid_io->wib_writes != NULL) {
++		(*raid_io->wib_writes)--;
++		raid_io->wib_writes = NULL;
++	}
++
+ 	if (spdk_unlikely(raid_io->completion_cb != NULL)) {
+ 		raid_io->completion_cb(raid_io, status);
+ 	} else {
+@@ -1106,6 +1123,33 @@ raid_bdev_submit_null_payload_request(struct raid_bdev_io *raid_io)
+ 	raid_io->raid_bdev->module->submit_null_payload_request(raid_io);
+ }
+ 
++struct raid_wib_channel *
++raid_bdev_channel_get_wib(struct raid_bdev_io_channel *raid_ch)
++{
++	return &raid_ch->wib;
++}
++
++void
++raid_bdev_submit_held_write(struct raid_bdev_io *raid_io)
++{
++	if (raid_io->type == SPDK_BDEV_IO_TYPE_WRITE) {
++		raid_bdev_submit_rw_request(raid_io);
++	} else {
++		raid_bdev_submit_null_payload_request(raid_io);
++	}
++}
++
++/* Evariops 0166: not before the members have it on their map that the region may differ */
++static void
++raid_bdev_submit_write(struct raid_bdev_io *raid_io)
++{
++	if (raid_io->raid_bdev->wib != NULL &&
++	    raid_bdev_wib_hold_write(&raid_io->raid_ch->wib, raid_io)) {
++		return;
++	}
++	raid_bdev_submit_held_write(raid_io);
++}
++
+ /*
+  * brief:
+  * Callback function to spdk_bdev_io_get_buf.
+@@ -1158,6 +1202,7 @@ raid_bdev_io_init(struct raid_bdev_io *raid_io, struct raid_bdev_io_channel *rai
+ 	raid_io->base_bdev_io_submitted = 0;
+ 	raid_io->completion_cb = NULL;
+ 	raid_io->enospc = false;	/* Evariops 0009 */
++	raid_io->wib_writes = NULL;
+ 	raid_io->split.offset = RAID_OFFSET_BLOCKS_INVALID;
+ 
+ 	raid_bdev_io_set_default_status(raid_io, SPDK_BDEV_IO_STATUS_SUCCESS);
+@@ -1205,7 +1250,8 @@ raid_bdev_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
+ 				     bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen);
+ 		break;
+ 	case SPDK_BDEV_IO_TYPE_WRITE:
+-		raid_bdev_submit_rw_request(raid_io);
++	case SPDK_BDEV_IO_TYPE_UNMAP:
++		raid_bdev_submit_write(raid_io);
+ 		break;
+ 
+ 	case SPDK_BDEV_IO_TYPE_RESET:
+@@ -1213,14 +1259,13 @@ raid_bdev_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
+ 		break;
+ 
+ 	case SPDK_BDEV_IO_TYPE_FLUSH:
+-	case SPDK_BDEV_IO_TYPE_UNMAP:
+ 		raid_bdev_submit_null_payload_request(raid_io);
+ 		break;
+ 
+ 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
+ 		/* the bdev layer sets no iovs for it */
+ 		raid_io->iovcnt = 0;
+-		raid_bdev_submit_null_payload_request(raid_io);
++		raid_bdev_submit_write(raid_io);
+ 		break;
+ 
+ 	default:
+@@ -1382,6 +1427,7 @@ raid_bdev_write_info_json(struct raid_bdev *raid_bdev, struct spdk_json_write_ct
+ 	/* Evariops 0115: not 0 until a verify of the whole raid finds its members alike */
+ 	spdk_json_write_named_uint64(w, "content_doubts",
+ 				     __atomic_load_n(&raid_bdev->content_doubts, __ATOMIC_RELAXED));
++	spdk_json_write_named_uint64(w, "suspect_blocks", raid_bdev_wib_suspect_blocks(raid_bdev));
+ 	spdk_json_write_named_string(w, "raid_level", raid_bdev_level_to_str(raid_bdev->level));
+ 	spdk_json_write_named_bool(w, "superblock", raid_bdev->superblock_enabled);
+ 	spdk_json_write_named_uint32(w, "num_base_bdevs", raid_bdev->num_base_bdevs);
+@@ -2506,6 +2552,12 @@ raid_bdev_configure(struct raid_bdev *raid_bdev, raid_bdev_action_cb cb, void *c
+ 			return 0;
+ 		}
+ 
++		rc = raid_bdev_wib_init(raid_bdev);
++		if (rc != 0) {
++			raid_bdev_configure_stop_module(raid_bdev, rc);
++			return 0;
++		}
++
+ 		raid_bdev_write_superblock(raid_bdev, raid_bdev_configure_write_sb_cb, NULL);
+ 	} else {
+ 		raid_bdev_configure_cont(raid_bdev);
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 76743d5..754926b 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -207,6 +207,9 @@ struct raid_bdev_io {
+ 	/* Evariops 0110: a member took the write when it was submitted */
+ 	bool				taken;
+ 
++	/* Evariops 0166: the count of the writes under way that this one is in, NULL for none */
++	uint32_t			*wib_writes;
++
+ 	/* Evariops 0098: while the write is held, the next one held and the thread to answer on */
+ 	struct raid_bdev_io		*held_next;
+ 	struct spdk_thread		*held_thread;
+@@ -356,6 +359,11 @@ struct raid_bdev {
+ 	 * the removal of each member, had with the first write: none can fail. */
+ 	struct raid_bdev_write_sb_ctx	*sb_drains;
+ 
++	/* Evariops 0166: the write-intent map, NULL for a raid without one, and its I/O, which takes
++	 * its turn with those writes. */
++	struct raid_bdev_wib		*wib;
++	struct raid_bdev_write_sb_ctx	*map_io;
++
+ 	/* Evariops 0098: the members that missed a write which the superblock does not record yet,
+ 	 * and the writes to answer once it does (app thread only). */
+ 	uint32_t			num_unrecorded_misses;
+@@ -949,8 +957,62 @@ raid_bdev_flush_base_bdev(struct spdk_bdev_desc *desc, struct spdk_io_channel *c
+ 	return spdk_bdev_flush_blocks(desc, ch, 0, bdev->blockcnt, cb, cb_arg);
+ }
+ 
++/* Evariops 0166: writes the write-intent map to every member that has not failed, and flushes them;
++ * without a buf, flushes them. It takes its turn with the writes of the superblock, and there is one
++ * at a time: raid_bdev_alloc_map_io once, then the next from cb, which gets 0 once every member did
++ * it, -EAGAIN when those that did not were failed for that, another errno when none did. */
++int raid_bdev_alloc_map_io(struct raid_bdev *raid_bdev);
++void raid_bdev_submit_map_io(struct raid_bdev *raid_bdev, void *buf, uint64_t offset_blocks,
++			     uint64_t num_blocks, raid_bdev_write_sb_cb cb, void *cb_ctx);
++
+ /* Evariops 0098: calls cb once no write of the superblock is under way, at once if none is. */
+ void raid_bdev_drain_sb_writes(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx);
++
++/* ── Evariops 0166: the write-intent map, see bdev_raid_wib.c ── */
++
++/* On each member, between the superblock and the data: two maps of up to RAID_WIB_MAX_SIZE */
++#define RAID_WIB_OFFSET		(RAID_BDEV_MIN_DATA_OFFSET_SIZE / 2)
++#define RAID_WIB_MAX_SIZE	(RAID_BDEV_MIN_DATA_OFFSET_SIZE / 16)
++/* in bytes, unless the raid is too large for the map */
++#define RAID_WIB_REGION_SIZE	(64u * 1024 * 1024)
++
++/* of a channel of the raid */
++struct raid_wib_channel {
++	uint8_t			period;
++	/* begun in this period, or in the one before, and not answered */
++	uint32_t		writes[2];
++	struct raid_bdev_io	*held;
++	struct raid_bdev_io	*held_last;
++};
++
++struct raid_wib_channel *raid_bdev_channel_get_wib(struct raid_bdev_io_channel *raid_ch);
++void raid_bdev_submit_held_write(struct raid_bdev_io *raid_io);
++
++/* The maps of the members are read with the next write of the superblock, ahead of it: there, two
++ * maps of RAID_WIB_MAX_SIZE for each slot. */
++int raid_bdev_wib_init(struct raid_bdev *raid_bdev);
++void *raid_bdev_wib_get_load_buf(struct raid_bdev *raid_bdev);
++void raid_bdev_wib_loaded(struct raid_bdev *raid_bdev, int status);
++/* Once the raid has no channel any more; cb is always told 0. */
++void raid_bdev_wib_stop(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb);
++void raid_bdev_wib_free(struct raid_bdev *raid_bdev);
++void raid_bdev_wib_open_channel(struct raid_bdev *raid_bdev, struct raid_wib_channel *ch);
++/* Whether the write waits for the map; it is submitted once that is on the members. */
++bool raid_bdev_wib_hold_write(struct raid_wib_channel *ch, struct raid_bdev_io *raid_io);
++/* Whether the members may differ there since the raid's node stopped */
++bool raid_bdev_wib_is_suspect(struct raid_bdev *raid_bdev, uint64_t offset_blocks,
++			      uint64_t num_blocks);
++/* The next blocks where they may, up to *end; UINT64_MAX for none. App thread, as those below. */
++uint64_t raid_bdev_wib_next_suspect(struct raid_bdev *raid_bdev, uint64_t from, uint64_t *end);
++uint64_t raid_bdev_wib_suspect_blocks(struct raid_bdev *raid_bdev);
++void raid_bdev_wib_resynced(struct raid_bdev *raid_bdev, uint64_t offset_blocks,
++			    uint64_t num_blocks);
++void raid_bdev_wib_resync_failed(struct raid_bdev *raid_bdev);
++/* Whether suspect blocks are about to be made alike, or are */
++bool raid_bdev_wib_resync_is_due(struct raid_bdev *raid_bdev);
++/* Makes the members alike again there: a verify pass that writes back what differs. */
++void raid_bdev_resync(struct raid_bdev *raid_bdev);
++
+ /* Evariops 0095: cb gets -EINVAL for a bdev without a superblock, and -EBADMSG for
+  * one whose superblock is damaged: its signature, and a checksum, a length, a slot
+  * or a major version that do not hold. */
+diff --git a/module/bdev/raid/bdev_raid_sb.c b/module/bdev/raid/bdev_raid_sb.c
+index 3774b5d..fad9a94 100644
+--- a/module/bdev/raid/bdev_raid_sb.c
++++ b/module/bdev/raid/bdev_raid_sb.c
+@@ -15,6 +15,7 @@
+ /* Evariops 0098: a superblock vouches for its members' content: with a volatile write cache,
+  * that content is flushed before it is written, and itself before it is answered for. */
+ enum raid_bdev_write_sb_step {
++	RAID_BDEV_WRITE_SB_READ_MAP = -1,	/* Evariops 0166: ahead of the first write */
+ 	RAID_BDEV_WRITE_SB_FLUSH_CONTENT,
+ 	RAID_BDEV_WRITE_SB_WRITE,
+ 	RAID_BDEV_WRITE_SB_FLUSH,
+@@ -29,11 +30,17 @@ struct raid_bdev_write_sb_ctx {
+ 	/* nothing to write, the turn is all */
+ 	bool drain;
+ 	enum raid_bdev_write_sb_step step;
++	enum raid_bdev_write_sb_step last_step;
+ 	int status;
+ 	uint8_t submitted;
+ 	uint8_t remaining;
+ 	raid_bdev_write_sb_cb cb;
+ 	void *cb_ctx;
++	/* Evariops 0166: the write-intent map in place of the superblock, and what of it */
++	bool map;
++	void *map_buf;
++	uint64_t map_offset;
++	uint64_t map_blocks;
+ 	struct spdk_bdev_io_wait_entry wait_entry;
+ 	/* Evariops 0098: by slot, how the member took the superblock */
+ 	struct raid_bdev_write_sb_member {
+@@ -85,6 +92,8 @@ void
+ raid_bdev_free_superblock(struct raid_bdev *raid_bdev)
+ {
+ 	raid_bdev_free_sb_drains(raid_bdev);
++	free(raid_bdev->map_io);
++	raid_bdev->map_io = NULL;
+ 	spdk_dma_free(raid_bdev->sb_io_buf);
+ 	raid_bdev->sb_io_buf = NULL;
+ 	spdk_dma_free(raid_bdev->sb_io_md_buf);
+@@ -460,6 +469,7 @@ raid_bdev_write_sb_step(struct raid_bdev_write_sb_ctx *ctx, enum raid_bdev_write
+ 	for (i = 0; i < ctx->raid_bdev->num_base_bdevs; i++) {
+ 		ctx->members[i].ctx = ctx;
+ 		ctx->members[i].taken = false;
++		ctx->members[i].failed = false;
+ 	}
+ 	ctx->step = step;
+ 	ctx->submitted = 0;
+@@ -468,8 +478,9 @@ raid_bdev_write_sb_step(struct raid_bdev_write_sb_ctx *ctx, enum raid_bdev_write
+ }
+ 
+ /* Evariops 0098: a member that did not take what its peers took holds a superblock that is no
+- * longer so, and would be believed after a restart: it is failed, as one that misses a write. */
+-static void
++ * longer so, and would be believed after a restart: it is failed, as one that misses a write.
++ * Returns whether the peers took it. */
++static bool
+ raid_bdev_write_sb_fail_members(struct raid_bdev_write_sb_ctx *ctx)
+ {
+ 	struct raid_bdev *raid_bdev = ctx->raid_bdev;
+@@ -484,12 +495,15 @@ raid_bdev_write_sb_fail_members(struct raid_bdev_write_sb_ctx *ctx)
+ 			 !base_info->read_excluded;
+ 	}
+ 
+-	for (i = 0; taken && !ctx->clear && raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE &&
+-	     i < raid_bdev->num_base_bdevs; i++) {
++	taken &= !ctx->clear && raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE;
++
++	for (i = 0; taken && i < raid_bdev->num_base_bdevs; i++) {
+ 		if (ctx->members[i].failed && raid_bdev->base_bdev_info[i].is_configured) {
+ 			raid_bdev_fail_base_bdev(&raid_bdev->base_bdev_info[i]);
+ 		}
+ 	}
++
++	return taken;
+ }
+ 
+ static void
+@@ -505,13 +519,17 @@ raid_bdev_write_sb_base_bdev_done(int status, struct raid_bdev_write_sb_ctx *ctx
+ 	}
+ 
+ 	if (--ctx->remaining == 0) {
+-		if (ctx->status == 0 && !ctx->drain && ctx->step != RAID_BDEV_WRITE_SB_FLUSH) {
++		if (ctx->step == RAID_BDEV_WRITE_SB_READ_MAP) {
++			raid_bdev_wib_loaded(raid_bdev, ctx->status);
++			ctx->status = 0;
++		}
++		if (ctx->status == 0 && !ctx->drain && ctx->step != ctx->last_step) {
+ 			raid_bdev_write_sb_step(ctx, ctx->step + 1);
+ 			return;
+ 		}
+ 
+-		if (ctx->status != 0) {
+-			raid_bdev_write_sb_fail_members(ctx);
++		if (ctx->status != 0 && raid_bdev_write_sb_fail_members(ctx) && ctx->map) {
++			ctx->status = -EAGAIN;
+ 		}
+ 
+ 		status = ctx->status;
+@@ -521,6 +539,8 @@ raid_bdev_write_sb_base_bdev_done(int status, struct raid_bdev_write_sb_ctx *ctx
+ 			/* the raid's, for the next that waits */
+ 			ctx->next = raid_bdev->sb_drains;
+ 			raid_bdev->sb_drains = ctx;
++		} else if (ctx->map) {
++			ctx->cb = NULL;
+ 		} else {
+ 			free(ctx);
+ 		}
+@@ -540,9 +560,10 @@ raid_bdev_write_superblock_cb(struct spdk_bdev_io *bdev_io, bool success, void *
+ 	int status = 0;
+ 
+ 	if (!success) {
+-		SPDK_ERRLOG("Failed to %s superblock on bdev %s\n",
++		SPDK_ERRLOG("Failed to %s %s on bdev %s\n",
++			    ctx->step == RAID_BDEV_WRITE_SB_READ_MAP ? "read the write-intent map with the" :
+ 			    ctx->step == RAID_BDEV_WRITE_SB_WRITE ? "save" : "flush for the",
+-			    bdev_io->bdev->name);
++			    ctx->map ? "write-intent map" : "superblock", bdev_io->bdev->name);
+ 		status = -EIO;
+ 	}
+ 	member->taken = success;
+@@ -565,14 +586,23 @@ _raid_bdev_write_superblock(void *_ctx)
+ 	for (i = ctx->submitted; i < raid_bdev->num_base_bdevs; i++) {
+ 		base_info = &raid_bdev->base_bdev_info[i];
+ 
+-		if (!base_info->is_configured || base_info->remove_scheduled) {
++		/* Evariops 0166: a raid that is deleted schedules the removal of every member, and
++		 * its map is still to be told that nothing is left to compare. */
++		if (!base_info->is_configured ||
++		    (ctx->map ? base_info->is_failed : base_info->remove_scheduled)) {
+ 			assert(ctx->remaining > 1);
+ 			raid_bdev_write_sb_base_bdev_done(0, ctx);
+ 			ctx->submitted++;
+ 			continue;
+ 		}
+ 
+-		if (ctx->step != RAID_BDEV_WRITE_SB_WRITE) {
++		if (ctx->step == RAID_BDEV_WRITE_SB_READ_MAP) {
++			rc = spdk_bdev_read_blocks(base_info->desc, base_info->app_thread_ch,
++						   ctx->map_buf + i * 2 * RAID_WIB_MAX_SIZE,
++						   RAID_WIB_OFFSET / raid_bdev->bdev.blocklen,
++						   2 * RAID_WIB_MAX_SIZE / raid_bdev->bdev.blocklen,
++						   raid_bdev_write_superblock_cb, &ctx->members[i]);
++		} else if (ctx->step != RAID_BDEV_WRITE_SB_WRITE) {
+ 			rc = raid_bdev_flush_base_bdev(base_info->desc, base_info->app_thread_ch,
+ 						       raid_bdev_write_superblock_cb, &ctx->members[i]);
+ 			if (rc == 1) {
+@@ -582,6 +612,10 @@ _raid_bdev_write_superblock(void *_ctx)
+ 				ctx->submitted++;
+ 				continue;
+ 			}
++		} else if (ctx->map) {
++			rc = spdk_bdev_write_blocks(base_info->desc, base_info->app_thread_ch,
++						    ctx->map_buf, ctx->map_offset, ctx->map_blocks,
++						    raid_bdev_write_superblock_cb, &ctx->members[i]);
+ 		} else {
+ 			rc = spdk_bdev_write_blocks_with_md(base_info->desc, base_info->app_thread_ch,
+ 							    raid_bdev->sb_io_buf, raid_bdev->sb_io_md_buf, 0,
+@@ -626,6 +660,12 @@ raid_bdev_write_sb_start(struct raid_bdev_write_sb_ctx *ctx)
+ 		return;
+ 	}
+ 
++	if (ctx->map) {
++		raid_bdev_write_sb_step(ctx, ctx->step);
++		return;
++	}
++
++	ctx->last_step = RAID_BDEV_WRITE_SB_FLUSH;
+ 	if (ctx->clear) {
+ 		memset(raid_bdev->sb_io_buf, 0, raid_bdev->sb_io_buf_size);
+ 		if (raid_bdev->sb_io_md_buf != NULL) {
+@@ -651,7 +691,9 @@ raid_bdev_write_sb_start(struct raid_bdev_write_sb_ctx *ctx)
+ 		}
+ 	}
+ 
+-	raid_bdev_write_sb_step(ctx, RAID_BDEV_WRITE_SB_FLUSH_CONTENT);
++	ctx->map_buf = ctx->clear ? NULL : raid_bdev_wib_get_load_buf(raid_bdev);
++	raid_bdev_write_sb_step(ctx, ctx->map_buf != NULL ? RAID_BDEV_WRITE_SB_READ_MAP :
++				RAID_BDEV_WRITE_SB_FLUSH_CONTENT);
+ }
+ 
+ static void
+@@ -697,6 +739,43 @@ raid_bdev_drain_sb_writes(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb,
+ 	raid_bdev_sb_write_take_turn(ctx);
+ }
+ 
++int
++raid_bdev_alloc_map_io(struct raid_bdev *raid_bdev)
++{
++	struct raid_bdev_write_sb_ctx *ctx;
++
++	ctx = calloc(1, sizeof(*ctx) + raid_bdev->num_base_bdevs * sizeof(ctx->members[0]));
++	if (ctx == NULL) {
++		return -ENOMEM;
++	}
++	free(raid_bdev->map_io);
++	raid_bdev->map_io = ctx;
++
++	return 0;
++}
++
++void
++raid_bdev_submit_map_io(struct raid_bdev *raid_bdev, void *buf, uint64_t offset_blocks,
++			uint64_t num_blocks, raid_bdev_write_sb_cb cb, void *cb_ctx)
++{
++	struct raid_bdev_write_sb_ctx *ctx = raid_bdev->map_io;
++
++	assert(spdk_get_thread() == spdk_thread_get_app_thread());
++	assert(ctx->cb == NULL);
++
++	memset(ctx, 0, sizeof(*ctx) + raid_bdev->num_base_bdevs * sizeof(ctx->members[0]));
++	ctx->raid_bdev = raid_bdev;
++	ctx->map = true;
++	ctx->map_buf = buf;
++	ctx->map_offset = offset_blocks;
++	ctx->map_blocks = num_blocks;
++	ctx->cb = cb;
++	ctx->cb_ctx = cb_ctx;
++	ctx->step = buf != NULL ? RAID_BDEV_WRITE_SB_WRITE : RAID_BDEV_WRITE_SB_FLUSH;
++	ctx->last_step = RAID_BDEV_WRITE_SB_FLUSH;
++	raid_bdev_sb_write_take_turn(ctx);
++}
++
+ static void
+ raid_bdev_queue_sb_write(struct raid_bdev *raid_bdev, bool clear, raid_bdev_write_sb_cb cb,
+ 			 void *cb_ctx)
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index ad8df1f..701ff4e 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -11,7 +11,13 @@
+  * Each chunk runs under a channel-owned LBA lock, so host writes overlapping
+  * it are held and replayed. It REPORTS divergent ranges and NEVER repairs:
+  * arbitration belongs to the control plane. Paced by the verify envelope; the
+- * caller drives bounded batches and re-drives the tail. */
++ * caller drives bounded batches and re-drives the tail.
++ *
++ * Evariops 0166: but for the regions that the raid's node stopped writing to
++ * (bdev_raid_wib.c). There is nothing to arbitrate there: what differs was never
++ * answered for, and any member's content is as good, as long as it is the same.
++ * raid_bdev_resync has the same pass write back what differs, read through the
++ * raid. */
+ 
+ #include "bdev_raid.h"
+ #include "bdev_raid_outcomes.h"
+@@ -90,10 +96,32 @@ struct raid_verify_ctx {
+ 	struct raid_verify_range	divergent[RAID_VERIFY_MAX_REPORTED];
+ 	uint32_t			num_divergent;
+ 	struct raid_rebuild_outcome	*outcome;
++	/* Evariops 0166: no request but what differs written back, and what for */
++	bool				resync;
++	struct raid_bdev_io_channel	*raid_ch;
++	struct raid_bdev_internal_write	write;
++	void				*buf_write;
+ };
+ 
+ static void raid_verify_next(struct raid_verify_ctx *c);
+ 
++static void
++raid_verify_close(struct raid_verify_ctx *c)
++{
++	if (c->raid_ch != NULL) {
++		spdk_put_io_channel(spdk_io_channel_from_ctx(c->raid_ch));
++	}
++	if (c->ch != NULL) {
++		spdk_put_io_channel(c->ch);
++	}
++	if (c->desc != NULL) {
++		spdk_bdev_close(c->desc);
++	}
++	spdk_dma_free(c->buf_arb);
++	spdk_dma_free(c->buf_leg);
++	spdk_dma_free(c->buf_write);
++}
++
+ /* Evariops 0096: whether a pass that found no divergence covers what it is about: the
+  * ranges the caller named, or else the whole raid. The last call of a scan cut into
+  * calls does when the calls before it covered the rest and found the same legs alike:
+@@ -149,21 +177,23 @@ raid_verify_complete(struct raid_verify_ctx *c, int rc)
+ 		c->raid_bdev->verify_token[0] = '\0';
+ 		c->raid_bdev->verify_since = 0;
+ 	}
+-	if (c->ch != NULL) {
+-		spdk_put_io_channel(c->ch);
+-	}
+-	if (c->desc != NULL) {
+-		spdk_bdev_close(c->desc);
++	if (c->resync) {
++		SPDK_NOTICELOG("raid '%s': resync %s, %" PRIu64 " blocks compared, %" PRIu64
++			       " rewritten\n", c->raid_bdev->bdev.name,
++			       rc == 0 ? "done" : spdk_strerror(-rc), c->verified_blocks,
++			       c->divergent_blocks);
++		if (rc != 0 && rc != -EAGAIN && rc != -EBUSY) {
++			raid_bdev_wib_resync_failed(c->raid_bdev);
++		}
+ 	}
+-	spdk_dma_free(c->buf_arb);
+-	spdk_dma_free(c->buf_leg);
++	raid_verify_close(c);
+ 
+ 	if (c->outcome != NULL) {
+ 		enum raid_rebuild_outcome_state terminal;
+ 
+ 		if (rc != 0) {
+ 			terminal = RAID_REBUILD_OUTCOME_FAILED;
+-		} else if (c->divergent_blocks > 0) {
++		} else if (c->divergent_blocks > 0 && !c->resync) {
+ 			terminal = RAID_REBUILD_OUTCOME_DIVERGENT;
+ 		} else {
+ 			terminal = RAID_REBUILD_OUTCOME_SUCCEEDED;
+@@ -171,6 +201,9 @@ raid_verify_complete(struct raid_verify_ctx *c, int rc)
+ 		raid_rebuild_outcome_finish(c->outcome, terminal, verified);
+ 	}
+ 
++	if (c->resync) {
++		goto out;
++	}
+ 	if (rc == 0) {
+ 		w = spdk_jsonrpc_begin_result(c->request);
+ 		spdk_json_write_object_begin(w);
+@@ -201,6 +234,7 @@ raid_verify_complete(struct raid_verify_ctx *c, int rc)
+ 		spdk_jsonrpc_send_error_response_fmt(c->request, rc, "verify_ranges failed: %s",
+ 						     spdk_strerror(rc < 0 ? -rc : rc));
+ 	}
++out:
+ 	free(c->ranges);
+ 	free(c);
+ }
+@@ -236,7 +270,9 @@ raid_verify_finish(struct raid_verify_ctx *c, int rc)
+ static bool
+ raid_verify_leg_readable(const struct raid_base_bdev_info *base_info)
+ {
+-	return base_info->is_configured && !base_info->read_excluded && base_info->desc != NULL;
++	/* Evariops 0166: one that missed a write is on its way out, without it */
++	return base_info->is_configured && !base_info->read_excluded && base_info->desc != NULL &&
++	       !base_info->is_failed && !__atomic_load_n(&base_info->missed_write, __ATOMIC_ACQUIRE);
+ }
+ 
+ static uint32_t
+@@ -328,6 +364,9 @@ raid_verify_chunk_done(struct raid_verify_ctx *c)
+ 	/* Registry telemetry: bytes = volume verified so far. */
+ 	raid_rebuild_outcome_add_bytes(c->outcome,
+ 				       c->io_blocks * c->raid_bdev->bdev.blocklen);
++	if (c->resync) {
++		raid_bdev_wib_resynced(c->raid_bdev, c->io_lba, c->io_blocks);
++	}
+ 	if (spdk_bdev_unlock_lba_range(c->desc, c->ch, c->io_lba, c->io_blocks,
+ 				       raid_verify_chunk_unlocked, c) != 0) {
+ 		SPDK_ERRLOG("raid verify: chunk unlock dispatch failed\n");
+@@ -339,10 +378,12 @@ raid_verify_chunk_done(struct raid_verify_ctx *c)
+ static void
+ raid_verify_record_divergence(struct raid_verify_ctx *c)
+ {
+-	SPDK_ERRLOG("raid verify: '%s' legs '%s' vs '%s' DIVERGE on [%" PRIu64
+-		    ", +%" PRIu64 ")\n", c->raid_bdev->bdev.name, c->arbiter->name,
+-		    c->raid_bdev->base_bdev_info[c->leg_slot].name,
+-		    c->io_lba, c->io_blocks);
++	if (!c->resync) {
++		SPDK_ERRLOG("raid verify: '%s' legs '%s' vs '%s' DIVERGE on [%" PRIu64
++			    ", +%" PRIu64 ")\n", c->raid_bdev->bdev.name, c->arbiter->name,
++			    c->raid_bdev->base_bdev_info[c->leg_slot].name,
++			    c->io_lba, c->io_blocks);
++	}
+ 	c->divergent_blocks += c->io_blocks;
+ 	if (c->num_divergent < RAID_VERIFY_MAX_REPORTED) {
+ 		c->divergent[c->num_divergent].start_lba = c->io_lba;
+@@ -351,6 +392,66 @@ raid_verify_record_divergence(struct raid_verify_ctx *c)
+ 	}
+ }
+ 
++static void raid_verify_write_back(void *ctx);
++
++static void
++raid_verify_written_back(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status status)
++{
++	struct raid_verify_ctx *c;
++	int rc;
++
++	c = SPDK_CONTAINEROF(raid_io, struct raid_verify_ctx, write.raid_io);
++	if (status == SPDK_BDEV_IO_STATUS_NOMEM) {
++		/* the host's I/O has all of the module's requests: after some of it */
++		spdk_thread_send_msg(spdk_get_thread(), raid_verify_write_back, c);
++		return;
++	}
++	/* A mirror's write succeeds without the member that refused it */
++	rc = raid_io->enospc ? -ENOSPC : status != SPDK_BDEV_IO_STATUS_SUCCESS ? -EIO :
++	     raid_verify_check(c);
++	if (rc != 0) {
++		raid_verify_finish(c, rc);
++		return;
++	}
++	raid_verify_chunk_done(c);
++}
++
++static void
++raid_verify_write_back(void *ctx)
++{
++	struct raid_verify_ctx *c = ctx;
++
++	raid_bdev_internal_write_submit(&c->write, c->raid_ch, c->buf_write, c->io_lba, c->io_blocks,
++					raid_verify_written_back);
++}
++
++static void
++raid_verify_read_back(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	struct raid_verify_ctx *c = cb_arg;
++
++	spdk_bdev_free_io(bdev_io);
++	if (!success) {
++		raid_verify_finish(c, -EIO);
++		return;
++	}
++	raid_verify_write_back(c);
++}
++
++/* Evariops 0166: every member gets what the raid gives for the locked chunk: a mirror reads it from
++ * the one member it reads such a region from, a parity raid from the members that hold the data. */
++static void
++raid_verify_make_alike(struct raid_verify_ctx *c)
++{
++	int rc;
++
++	rc = spdk_bdev_read_blocks(c->desc, c->ch, c->buf_write, c->io_lba, c->io_blocks,
++				   raid_verify_read_back, c);
++	if (rc != 0) {
++		raid_verify_finish(c, rc);
++	}
++}
++
+ static void
+ raid_verify_io_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ {
+@@ -366,6 +467,10 @@ raid_verify_io_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ 	}
+ 
+ 	if (c->io_status != 0) {
++		if (c->resync) {
++			raid_verify_make_alike(c);
++			return;
++		}
+ 		raid_verify_finish(c, c->io_status);
+ 		return;
+ 	}
+@@ -373,6 +478,10 @@ raid_verify_io_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ 	if (memcmp(c->buf_arb, c->buf_leg,
+ 		   c->io_blocks * c->raid_bdev->bdev.blocklen) != 0) {
+ 		raid_verify_record_divergence(c);
++		if (c->resync) {
++			raid_verify_make_alike(c);
++			return;
++		}
+ 	}
+ 
+ 	c->leg_slot++;
+@@ -435,10 +544,12 @@ raid_verify_compare_leg(struct raid_verify_ctx *c)
+ static void
+ raid_verify_record_divergent_stripe(struct raid_verify_ctx *c)
+ {
+-	SPDK_ERRLOG("raid verify: '%s' stripe %" PRIu64 " [%" PRIu64 ", +%" PRIu64
+-		    ") syndrome DIVERGES (xor of %u strips != 0)\n",
+-		    c->raid_bdev->bdev.name, c->io_lba / c->stripe_blocks,
+-		    c->io_lba, c->io_blocks, c->raid_bdev->num_base_bdevs);
++	if (!c->resync) {
++		SPDK_ERRLOG("raid verify: '%s' stripe %" PRIu64 " [%" PRIu64 ", +%" PRIu64
++			    ") syndrome DIVERGES (xor of %u strips != 0)\n",
++			    c->raid_bdev->bdev.name, c->io_lba / c->stripe_blocks,
++			    c->io_lba, c->io_blocks, c->raid_bdev->num_base_bdevs);
++	}
+ 	c->divergent_blocks += c->io_blocks;
+ 	if (c->num_divergent < RAID_VERIFY_MAX_REPORTED) {
+ 		c->divergent[c->num_divergent].start_lba = c->io_lba;
+@@ -461,6 +572,13 @@ raid_verify_syndrome_read_done(struct raid_verify_ctx *c)
+ 		return;
+ 	}
+ 
++	if (c->resync && c->io_status == -EIO) {
++		/* the raid makes this strip up from a parity that may be of another write */
++		raid_bdev_doubt_content(c->raid_bdev);
++		raid_verify_make_alike(c);
++		return;
++	}
++
+ 	/* Same guard as the mirror walk */
+ 	rc = c->io_status != 0 ? c->io_status : raid_verify_check(c);
+ 	if (rc != 0) {
+@@ -474,6 +592,10 @@ raid_verify_syndrome_read_done(struct raid_verify_ctx *c)
+ 	for (i = 0; i < n; i++) {
+ 		if (acc[i] != 0) {
+ 			raid_verify_record_divergent_stripe(c);
++			if (c->resync) {
++				raid_verify_make_alike(c);
++				return;
++			}
+ 			/* The control plane re-folds whole stripes:
+ 			 * skip the rest of this one. */
+ 			c->member_off = c->strip_blocks;
+@@ -507,7 +629,7 @@ raid_verify_syndrome_read_cb(struct spdk_bdev_io *bdev_io, bool success, void *c
+ 		SPDK_ERRLOG("raid verify: '%s' member '%s' read failed in stripe %" PRIu64
+ 			    " — repair first\n", c->raid_bdev->bdev.name, bdev_io->bdev->name,
+ 			    c->io_lba / c->stripe_blocks);
+-		c->io_status = -EAGAIN;
++		c->io_status = c->resync ? -EIO : -EAGAIN;
+ 	}
+ 	spdk_bdev_free_io(bdev_io);
+ 	raid_verify_syndrome_read_done(c);
+@@ -694,6 +816,141 @@ raid_verify_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, voi
+ 	}
+ }
+ 
++/* What the pass takes, under this token in the outcomes: 0, or a negative errno with nothing taken.
++ * -EBUSY for a token in use. */
++static int
++raid_verify_open(struct raid_verify_ctx *c, const char *token, const char *what)
++{
++	struct raid_bdev *raid_bdev = c->raid_bdev;
++	struct raid_base_bdev_info *base_info;
++	struct spdk_io_channel *raid_ch;
++	uint32_t verify_mb_sec;
++	uint64_t buf_len;
++	int rc;
++
++	c->chunk_blocks = raid_bdev_locked_chunk_blocks(raid_bdev);
++	buf_len = c->chunk_blocks * raid_bdev->bdev.blocklen;
++	c->buf_arb = spdk_dma_malloc(buf_len, 4096, NULL);
++	/* of each member and then their iovs for a syndrome, of a leg for a mirror */
++	c->buf_leg = spdk_dma_malloc(c->syndrome ? raid_bdev->num_base_bdevs *
++				     (buf_len + sizeof(struct iovec)) : buf_len, 4096, NULL);
++	c->iov_arb.iov_base = c->buf_arb;
++	c->iov_leg.iov_base = c->buf_leg;
++	rc = spdk_bdev_open_ext(raid_bdev->bdev.name, false, raid_verify_event_cb, c, &c->desc);
++	if (rc != 0) {
++		goto err;
++	}
++	c->ch = spdk_bdev_get_io_channel(c->desc);
++	rc = -ENOMEM;
++	if (c->ch == NULL || c->buf_arb == NULL || c->buf_leg == NULL) {
++		goto err;
++	}
++	if (c->resync) {
++		c->buf_write = spdk_dma_malloc(c->syndrome ? c->stripe_blocks * raid_bdev->bdev.blocklen :
++					       buf_len, 4096, NULL);
++		raid_ch = spdk_get_io_channel(raid_bdev);
++		if (raid_ch != NULL) {
++			c->raid_ch = spdk_io_channel_get_ctx(raid_ch);
++		}
++		if (c->buf_write == NULL || raid_ch == NULL) {
++			goto err;
++		}
++	}
++
++	/* Freeze the verify envelope now: the rate does not change under the scan. */
++	verify_mb_sec = raid_envelope_active_mb_sec(RAID_ENVELOPE_VERIFY);
++	if (verify_mb_sec != 0) {
++		c->bytes_per_tsc = verify_mb_sec * 1024 * 1024.0 / spdk_get_ticks_hz();
++		c->bytes_max = verify_mb_sec * 1024 * 1024.0 / SPDK_SEC_TO_MSEC;
++		c->last_tsc = spdk_get_ticks();
++	}
++
++	rc = raid_rebuild_outcome_open(token, raid_bdev->bdev.name, &raid_bdev->bdev.uuid, what,
++				       &c->outcome);
++	if (rc == -EBUSY) {
++		goto err;
++	}
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		if (raid_verify_leg_readable(base_info)) {
++			raid_rebuild_outcome_add_member(c->outcome, &base_info->uuid);
++		}
++	}
++	raid_rebuild_outcome_set_verifying(c->outcome);
++
++	/* Evariops 0034: claim the raid's single verify slot. Taken LAST, once every
++	 * refusal is behind us, and released only in raid_verify_complete. */
++	raid_bdev->verify_active = true;
++	snprintf(raid_bdev->verify_token, sizeof(raid_bdev->verify_token), "%s", token);
++	raid_bdev->verify_since = (int64_t)time(NULL);
++
++	return 0;
++err:
++	raid_verify_close(c);
++	return rc;
++}
++
++/* ── Evariops 0166: the resync ─────────────────────────────────────────── */
++
++void
++raid_bdev_resync(struct raid_bdev *raid_bdev)
++{
++	struct raid_verify_ctx *c;
++	char token[RAID_REBUILD_TOKEN_MAX];
++	uint64_t start, end = 0;
++	uint32_t num;
++
++	/* The members that are not there now are made like the others as they come back, but for
++	 * what was written since they left: these blocks are compared once they all are. */
++	if (raid_bdev_has_process(raid_bdev) || raid_bdev->verify_active) {
++		return;
++	}
++
++	c = calloc(1, sizeof(*c));
++	if (c == NULL) {
++		return;
++	}
++	c->resync = true;
++	c->raid_bdev = raid_bdev;
++	c->membership_version = raid_bdev->membership_version;
++	c->num_legs = raid_verify_count_legs(raid_bdev, &c->arbiter);
++	if (c->num_legs != raid_bdev->num_base_bdevs) {
++		goto err;
++	}
++	if (raid_bdev->level == SPDK_BDEV_RAID_LEVEL_RAID5F) {
++		c->syndrome = true;
++		c->strip_blocks = raid_bdev->strip_size;
++		c->stripe_blocks = c->strip_blocks * raid_bdev->min_base_bdevs_operational;
++	}
++
++	for (num = 0; raid_bdev_wib_next_suspect(raid_bdev, end, &end) != UINT64_MAX; num++) {
++	}
++	c->ranges = calloc(num, sizeof(*c->ranges));
++	if (c->ranges == NULL) {
++		goto err;
++	}
++	end = 0;
++	while ((start = raid_bdev_wib_next_suspect(raid_bdev, end, &end)) != UINT64_MAX) {
++		if (c->syndrome) {
++			start -= start % c->stripe_blocks;
++			end = spdk_divide_round_up(end, c->stripe_blocks) * c->stripe_blocks;
++		}
++		c->ranges[c->num_ranges].start_lba = start;
++		c->ranges[c->num_ranges].num_blocks = end - start;
++		c->num_ranges++;
++	}
++
++	snprintf(token, sizeof(token), "auto:resync:%s:%" PRIu64, raid_bdev->bdev.name,
++		 spdk_get_ticks());
++	if (raid_verify_open(c, token, "(resync)") != 0) {
++		goto err;
++	}
++	raid_verify_next(c);
++	return;
++err:
++	free(c->ranges);
++	free(c);
++}
++
+ /* ── RPC ─────────────────────────────────────────────────────────────── */
+ 
+ struct rpc_bdev_raid_verify_ranges {
+@@ -763,9 +1020,9 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 	struct rpc_bdev_raid_verify_ranges req = {};
+ 	struct raid_verify_ctx *c = NULL;
+ 	struct raid_bdev *raid_bdev;
+-	struct raid_base_bdev_info *base_info, *arbiter;
+-	uint32_t configured, verify_mb_sec, i;
+-	uint64_t buf_len, strip_blocks = 0, stripe_blocks = 0;
++	struct raid_base_bdev_info *arbiter;
++	uint32_t configured, i;
++	uint64_t strip_blocks = 0, stripe_blocks = 0;
+ 	bool syndrome, scan = false;
+ 	char detail[192];
+ 	char auto_token[RAID_REBUILD_TOKEN_MAX];
+@@ -831,6 +1088,13 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 	}
+ 
+ 	configured = raid_verify_count_legs(raid_bdev, &arbiter);
++	/* Evariops 0166: it would find the blocks that are about to be made alike. */
++	if (configured == raid_bdev->num_base_bdevs && raid_bdev_wib_resync_is_due(raid_bdev)) {
++		spdk_jsonrpc_send_error_response_fmt(request, -EBUSY,
++						     "raid bdev %s is about to be resynced", req.name);
++		goto cleanup;
++	}
++
+ 	if (syndrome) {
+ 		/* With any member unreadable there is no redundancy left to
+ 		 * check against — repair first, verify after. */
+@@ -919,49 +1183,14 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 		goto cleanup;
+ 	}
+ 
+-	c->chunk_blocks = raid_bdev_locked_chunk_blocks(raid_bdev);
+-	buf_len = c->chunk_blocks * raid_bdev->bdev.blocklen;
+-	c->buf_arb = spdk_dma_malloc(buf_len, 4096, NULL);
+-	/* of each member and then their iovs for a syndrome, of a leg for a mirror */
+-	c->buf_leg = spdk_dma_malloc(syndrome ? raid_bdev->num_base_bdevs * (buf_len + sizeof(struct iovec)) :
+-				     buf_len, 4096, NULL);
+-	if (c->buf_arb == NULL || c->buf_leg == NULL) {
+-		spdk_dma_free(c->buf_arb);
+-		spdk_dma_free(c->buf_leg);
+-		free(c);
+-		spdk_jsonrpc_send_error_response(request, -ENOMEM, spdk_strerror(ENOMEM));
+-		goto cleanup;
+-	}
+-	c->iov_arb.iov_base = c->buf_arb;
+-	c->iov_leg.iov_base = c->buf_leg;
+-
+-	rc = spdk_bdev_open_ext(req.name, false, raid_verify_event_cb, c, &c->desc);
+-	if (rc != 0) {
+-		spdk_dma_free(c->buf_arb);
+-		spdk_dma_free(c->buf_leg);
+-		free(c);
+-		spdk_jsonrpc_send_error_response_fmt(request, rc, "open failed: %s",
+-						     spdk_strerror(-rc));
+-		goto cleanup;
+-	}
+-	c->ch = spdk_bdev_get_io_channel(c->desc);
+-	if (c->ch == NULL) {
+-		spdk_bdev_close(c->desc);
+-		spdk_dma_free(c->buf_arb);
+-		spdk_dma_free(c->buf_leg);
+-		free(c);
+-		spdk_jsonrpc_send_error_response(request, -ENOMEM, "io channel");
+-		goto cleanup;
+-	}
+-
+-	/* Freeze the verify envelope now: the rate does not change under the scan. */
+-	verify_mb_sec = raid_envelope_active_mb_sec(RAID_ENVELOPE_VERIFY);
+-	if (verify_mb_sec != 0) {
+-		c->bytes_per_tsc = verify_mb_sec * 1024 * 1024.0 / spdk_get_ticks_hz();
+-		c->bytes_max = verify_mb_sec * 1024 * 1024.0 / SPDK_SEC_TO_MSEC;
+-		c->last_tsc = spdk_get_ticks();
+-	}
+-
++	c->request = request;
++	c->raid_bdev = raid_bdev;
++	c->arbiter = arbiter;
++	c->membership_version = raid_bdev->membership_version;
++	c->num_legs = configured;
++	c->syndrome = syndrome;
++	c->strip_blocks = strip_blocks;
++	c->stripe_blocks = stripe_blocks;
+ 	if (req.token == NULL || req.token[0] == '\0') {
+ 		snprintf(auto_token, sizeof(auto_token), "auto:verify:%s:%" PRIu64,
+ 			 req.name, spdk_get_ticks());
+@@ -969,35 +1198,24 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 	} else {
+ 		token = req.token;
+ 	}
+-	rc = raid_rebuild_outcome_open(token, req.name, &raid_bdev->bdev.uuid, "(verify_ranges)",
+-				       &c->outcome);
+-	if (rc == -EBUSY) {
+-		spdk_put_io_channel(c->ch);
+-		spdk_bdev_close(c->desc);
+-		spdk_dma_free(c->buf_arb);
+-		spdk_dma_free(c->buf_leg);
++	rc = raid_verify_open(c, token, "(verify_ranges)");
++	if (rc != 0) {
+ 		free(c);
+-		spdk_jsonrpc_send_error_response_fmt(request, rc, "token '%s' names an attempt under way",
+-						     token);
+-		goto cleanup;
+-	}
+-	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+-		if (raid_verify_leg_readable(base_info)) {
+-			raid_rebuild_outcome_add_member(c->outcome, &base_info->uuid);
++		if (rc == -EBUSY) {
++			spdk_jsonrpc_send_error_response_fmt(request, rc,
++							     "token '%s' names an attempt under way",
++							     token);
++		} else {
++			spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
+ 		}
++		goto cleanup;
+ 	}
+-	raid_rebuild_outcome_set_verifying(c->outcome);
+ 
+ 	/* Audit trail: this is a long-lived reader holding LBA locks. */
+ 	snprintf(detail, sizeof(detail), "raid=%s ranges=%zu mode=%s", req.name,
+ 		 req.num_ranges, syndrome ? "syndrome" : "copy-compare");
+ 	spdk_jsonrpc_request_audit(request, "bdev_raid_verify_ranges", detail);
+ 
+-	c->request = request;
+-	c->raid_bdev = raid_bdev;
+-	c->arbiter = arbiter;
+-	c->membership_version = raid_bdev->membership_version;
+-	c->num_legs = configured;
+ 	c->scan = scan;
+ 	if (scan && req.start_lba == 0) {
+ 		raid_bdev->verify_clean_lba = 0;
+@@ -1006,20 +1224,11 @@ rpc_bdev_raid_verify_ranges(struct spdk_jsonrpc_request *request,
+ 		raid_bdev->verify_clean_doubts = __atomic_load_n(&raid_bdev->content_doubts,
+ 							 __ATOMIC_RELAXED);
+ 	}
+-	c->syndrome = syndrome;
+-	c->strip_blocks = strip_blocks;
+-	c->stripe_blocks = stripe_blocks;
+ 	c->ranges = (struct raid_verify_range *)req.ranges;
+ 	c->num_ranges = (uint32_t)req.num_ranges;
+ 	c->max_blocks = req.max_blocks;
+ 	req.ranges = NULL;	/* ownership moved */
+ 
+-	/* Evariops 0034: claim the raid's single verify slot. Taken LAST, once every
+-	 * refusal is behind us, and released only in raid_verify_complete. */
+-	raid_bdev->verify_active = true;
+-	snprintf(raid_bdev->verify_token, sizeof(raid_bdev->verify_token), "%s", token);
+-	raid_bdev->verify_since = (int64_t)time(NULL);
+-
+ 	raid_verify_next(c);
+ 
+ cleanup:
+diff --git a/module/bdev/raid/bdev_raid_wib.c b/module/bdev/raid/bdev_raid_wib.c
+new file mode 100644
+index 0000000..5272a8a
+--- /dev/null
++++ b/module/bdev/raid/bdev_raid_wib.c
+@@ -0,0 +1,721 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Evariops.
++ *   All rights reserved.
++ */
++
++/* Evariops 0166: the write-intent map: which regions of a raid1 or a raid5f may have a write under
++ * way.
++ *
++ * A write reaches the members one by one. When the node of the raid stops in between, some have it
++ * and others do not: a raid1 then gives one content or the other from one read to the next, and a
++ * raid5f rebuilds what it lost from a parity of something else. Nothing on the members told so.
++ *
++ * Each member keeps a map of the regions written lately, a bit each, between its superblock and
++ * its data. A write to a region whose bit is not on the members waits until it is there; the bit
++ * goes once the region was left alone for a while and what was written there is flushed. A raid
++ * that is assembled takes the regions of its members' maps for suspect: a raid1 reads them from
++ * one member only, and a pass of verify makes the members alike again there (raid_bdev_resync).
++ *
++ * The map is of the app thread, with every bitmap read or set atomically: the writes set and test
++ * bits on their own thread. */
++
++#include "bdev_raid.h"
++
++#include "spdk/crc32.h"
++#include "spdk/env.h"
++#include "spdk/log.h"
++#include "spdk/string.h"
++#include "spdk/thread.h"
++#include "spdk/util.h"
++
++#define RAID_WIB_SIG		"EVARIWIB"
++/* The bit of a region goes one to two periods after its last write. */
++#define RAID_WIB_PERIOD_US	(5 * SPDK_SEC_TO_USEC)
++/* How many periods until a resync that failed is tried again */
++#define RAID_WIB_RETRY		12
++
++/* A member has two of them, written in turn: one is whole whatever is cut short. */
++struct raid_wib_map {
++	uint8_t		signature[8];
++	/* of the whole map, with 0 here */
++	uint32_t	crc;
++	/* in bytes, of the whole map */
++	uint32_t	length;
++	uint64_t	seq_number;
++	/* in bytes; the last region goes on to the end of the raid */
++	uint64_t	region_size;
++	uint8_t		reserved[32];
++	uint64_t	regions[];
++};
++SPDK_STATIC_ASSERT(sizeof(struct raid_wib_map) == 64, "incorrect size");
++
++struct raid_bdev_wib {
++	struct raid_bdev	*raid_bdev;
++	uint32_t		region_shift;		/* in blocks */
++	uint32_t		num_words;
++	uint64_t		num_regions;
++	/* what the maps of the members have, and a write needs there */
++	uint64_t		*on_disk;
++	/* the regions written in this period, and in the one before */
++	uint64_t		*written[2];
++	uint8_t			period;
++	/* where the members may differ since the raid was last assembled */
++	uint64_t		*suspect;
++	uint64_t		num_suspects;
++	uint8_t			resync_wait;
++	/* a write waits for the map, and the app thread is told */
++	bool			asked;
++	/* the map is being written or a period ends, and it is to be written again after that */
++	bool			busy;
++	bool			again;
++	/* no member took the map */
++	bool			failed;
++	/* the members have bits that nothing needs any more */
++	bool			stale;
++	bool			closing;
++	/* a raid5f lacked a member while it had suspects */
++	bool			doubted;
++	uint64_t		seq_number;
++	uint32_t		map_size;
++	struct raid_wib_map	*map;
++	/* the maps of the members, while they are read */
++	void			*loaded;
++	struct spdk_poller	*poller;
++	raid_bdev_write_sb_cb	stopped_cb;
++	uint64_t		bitmaps[];
++};
++
++static void raid_wib_asked(void *ctx);
++
++static inline uint64_t
++raid_wib_region(const struct raid_bdev_wib *wib, uint64_t offset_blocks)
++{
++	return spdk_min(offset_blocks >> wib->region_shift, wib->num_regions - 1);
++}
++
++static inline bool
++raid_wib_test(uint64_t *bitmap, uint64_t region)
++{
++	return __atomic_load_n(&bitmap[region / 64], __ATOMIC_RELAXED) & (1ull << (region % 64));
++}
++
++static inline void
++raid_wib_set(uint64_t *bitmap, uint64_t region)
++{
++	__atomic_fetch_or(&bitmap[region / 64], 1ull << (region % 64), __ATOMIC_RELAXED);
++}
++
++static uint64_t
++raid_wib_region_end(const struct raid_bdev_wib *wib, uint64_t region)
++{
++	uint64_t blockcnt = wib->raid_bdev->bdev.blockcnt;
++
++	return region == wib->num_regions - 1 ? blockcnt :
++	       spdk_min((region + 1) << wib->region_shift, blockcnt);
++}
++
++/* ── The writes ────────────────────────────────────────────────────── */
++
++static bool
++raid_wib_covers(struct raid_bdev_wib *wib, const struct raid_bdev_io *raid_io)
++{
++	uint64_t region = raid_wib_region(wib, raid_io->offset_blocks);
++	uint64_t last = raid_wib_region(wib, raid_io->offset_blocks + raid_io->num_blocks - 1);
++
++	for (; region <= last; region++) {
++		if (!raid_wib_test(wib->on_disk, region)) {
++			return false;
++		}
++	}
++
++	return true;
++}
++
++static void
++raid_wib_hold(struct raid_wib_channel *ch, struct raid_bdev_io *raid_io)
++{
++	raid_io->held_next = NULL;
++	*(ch->held != NULL ? &ch->held_last->held_next : &ch->held) = raid_io;
++	ch->held_last = raid_io;
++}
++
++bool
++raid_bdev_wib_hold_write(struct raid_wib_channel *ch, struct raid_bdev_io *raid_io)
++{
++	struct raid_bdev_wib *wib = raid_io->raid_bdev->wib;
++	uint64_t region = raid_wib_region(wib, raid_io->offset_blocks);
++	uint64_t last = raid_wib_region(wib, raid_io->offset_blocks + raid_io->num_blocks - 1);
++
++	raid_io->wib_writes = &ch->writes[ch->period];
++	ch->writes[ch->period]++;
++	for (; region <= last; region++) {
++		if (!raid_wib_test(wib->written[ch->period], region)) {
++			raid_wib_set(wib->written[ch->period], region);
++		}
++	}
++	/* After the bits: a period that ends takes regions off the map, then has every channel run,
++	 * and only then looks for the bits of the writes that found theirs still there. */
++	if (spdk_likely(raid_wib_covers(wib, raid_io))) {
++		return false;
++	}
++
++	raid_wib_hold(ch, raid_io);
++	if (!__atomic_exchange_n(&wib->asked, true, __ATOMIC_ACQ_REL)) {
++		spdk_thread_send_msg(spdk_thread_get_app_thread(), raid_wib_asked, wib);
++	}
++
++	return true;
++}
++
++void
++raid_bdev_wib_open_channel(struct raid_bdev *raid_bdev, struct raid_wib_channel *ch)
++{
++	memset(ch, 0, sizeof(*ch));
++	if (raid_bdev->wib != NULL) {
++		ch->period = __atomic_load_n(&raid_bdev->wib->period, __ATOMIC_ACQUIRE);
++	}
++}
++
++static void
++raid_wib_release_writes(struct spdk_io_channel_iter *i)
++{
++	struct raid_bdev_wib *wib = spdk_io_channel_iter_get_ctx(i);
++	struct raid_wib_channel *ch;
++	struct raid_bdev_io *raid_io, *next;
++
++	ch = raid_bdev_channel_get_wib(spdk_io_channel_get_ctx(spdk_io_channel_iter_get_channel(i)));
++	next = ch->held;
++	ch->held = NULL;
++	while ((raid_io = next) != NULL) {
++		next = raid_io->held_next;
++		if (wib->failed) {
++			raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_FAILED);
++		} else if (raid_wib_covers(wib, raid_io)) {
++			raid_bdev_submit_held_write(raid_io);
++		} else {
++			/* it came after the map was put together, and asked for the next */
++			raid_wib_hold(ch, raid_io);
++		}
++	}
++
++	spdk_for_each_channel_continue(i, 0);
++}
++
++/* ── The map ───────────────────────────────────────────────────────── */
++
++static void raid_wib_close(struct raid_bdev_wib *wib);
++static void raid_wib_write(struct raid_bdev_wib *wib);
++
++static void
++raid_wib_idle(struct raid_bdev_wib *wib)
++{
++	wib->busy = false;
++	if (wib->stopped_cb != NULL) {
++		raid_wib_close(wib);
++	} else if (wib->again) {
++		raid_wib_write(wib);
++	}
++}
++
++static void
++raid_wib_released(struct spdk_io_channel_iter *i, int status)
++{
++	raid_wib_idle(spdk_io_channel_iter_get_ctx(i));
++}
++
++static void
++raid_wib_written(int status, struct raid_bdev *raid_bdev, void *ctx)
++{
++	struct raid_bdev_wib *wib = ctx;
++	uint32_t i;
++
++	if (status == -EAGAIN) {
++		/* the members that did not take it leave, and are not asked again */
++		raid_wib_write(wib);
++		return;
++	}
++
++	wib->failed = status != 0;
++	if (status == 0) {
++		wib->stale = false;
++		for (i = 0; i < wib->num_words; i++) {
++			__atomic_store_n(&wib->on_disk[i], wib->map->regions[i], __ATOMIC_RELAXED);
++		}
++	}
++	spdk_for_each_channel(raid_bdev, raid_wib_release_writes, wib, raid_wib_released);
++}
++
++static void
++raid_wib_write(struct raid_bdev_wib *wib)
++{
++	struct raid_wib_map *map = wib->map;
++	uint32_t blocklen = wib->raid_bdev->bdev.blocklen;
++	bool more = false;
++	uint32_t i;
++
++	wib->busy = true;
++	wib->again = false;
++	for (i = 0; i < wib->num_words; i++) {
++		map->regions[i] = wib->on_disk[i] | wib->suspect[i] |
++				  __atomic_load_n(&wib->written[0][i], __ATOMIC_RELAXED) |
++				  __atomic_load_n(&wib->written[1][i], __ATOMIC_RELAXED);
++		more |= map->regions[i] != wib->on_disk[i];
++	}
++	if (!more && !wib->stale) {
++		raid_wib_written(0, wib->raid_bdev, wib);
++		return;
++	}
++
++	map->seq_number = ++wib->seq_number;
++	map->crc = 0;
++	map->crc = spdk_crc32c_update(map, map->length, 0);
++	raid_bdev_submit_map_io(wib->raid_bdev, map,
++				(RAID_WIB_OFFSET + (map->seq_number % 2) * RAID_WIB_MAX_SIZE) / blocklen,
++				map->length / blocklen, raid_wib_written, wib);
++}
++
++static void
++raid_wib_asked(void *ctx)
++{
++	struct raid_bdev_wib *wib = ctx;
++
++	/* before the bits are read: the write that sets one after that asks again */
++	(void)__atomic_exchange_n(&wib->asked, false, __ATOMIC_ACQ_REL);
++	if (wib->busy) {
++		wib->again = true;
++	} else {
++		raid_wib_write(wib);
++	}
++}
++
++/* ── The end of a period ───────────────────────────────────────────── */
++
++/* The regions of the map that nothing was written to in this period */
++static inline uint64_t
++raid_wib_quiet(const struct raid_bdev_wib *wib, uint32_t i)
++{
++	return wib->on_disk[i] & ~wib->suspect[i] &
++	       ~__atomic_load_n(&wib->written[wib->period][i], __ATOMIC_RELAXED);
++}
++
++static void
++raid_wib_period_ended(struct spdk_io_channel_iter *i, int status)
++{
++	struct raid_bdev_wib *wib = spdk_io_channel_iter_get_ctx(i);
++
++	if (wib->stale) {
++		raid_wib_write(wib);
++	} else {
++		raid_wib_idle(wib);
++	}
++}
++
++static void
++raid_wib_channel_period_ended(struct spdk_io_channel_iter *i)
++{
++	struct raid_bdev_wib *wib = spdk_io_channel_iter_get_ctx(i);
++	struct raid_wib_channel *ch;
++
++	ch = raid_bdev_channel_get_wib(spdk_io_channel_get_ctx(spdk_io_channel_iter_get_channel(i)));
++	ch->period = wib->period;
++	spdk_for_each_channel_continue(i, 0);
++}
++
++static void
++raid_wib_end_period(struct raid_bdev_wib *wib)
++{
++	uint8_t period = wib->period ^ 1;
++	uint64_t quiet;
++	uint32_t i;
++
++	for (i = 0; i < wib->num_words; i++) {
++		quiet = raid_wib_quiet(wib, i);
++		if (quiet != 0) {
++			__atomic_fetch_and(&wib->on_disk[i], ~quiet, __ATOMIC_RELAXED);
++			wib->stale = true;
++		}
++		__atomic_store_n(&wib->written[period][i], 0, __ATOMIC_RELAXED);
++	}
++	/* before the channels are told, for one that is created meanwhile */
++	__atomic_store_n(&wib->period, period, __ATOMIC_RELEASE);
++	spdk_for_each_channel(wib->raid_bdev, raid_wib_channel_period_ended, wib,
++			      raid_wib_period_ended);
++}
++
++static void
++raid_wib_content_flushed(int status, struct raid_bdev *raid_bdev, void *ctx)
++{
++	struct raid_bdev_wib *wib = ctx;
++
++	if (status != 0) {
++		raid_wib_idle(wib);
++	} else {
++		raid_wib_end_period(wib);
++	}
++}
++
++/* The writes of the period before this one are all answered, or status says not. */
++static void
++raid_wib_drained(struct spdk_io_channel_iter *i, int status)
++{
++	struct raid_bdev_wib *wib = spdk_io_channel_iter_get_ctx(i);
++	struct raid_bdev *raid_bdev = wib->raid_bdev;
++	uint32_t w;
++
++	/* Evariops 0098: nor is one answered that a member missed, until the superblock says so */
++	if (status != 0 ||
++	    __atomic_load_n(&raid_bdev->num_unrecorded_misses, __ATOMIC_ACQUIRE) != 0) {
++		raid_wib_idle(wib);
++		return;
++	}
++
++	for (w = 0; w < wib->num_words; w++) {
++		if (raid_wib_quiet(wib, w) != 0) {
++			raid_bdev_submit_map_io(raid_bdev, NULL, 0, 0, raid_wib_content_flushed,
++						wib);
++			return;
++		}
++	}
++	raid_wib_end_period(wib);
++}
++
++static void
++raid_wib_channel_drained(struct spdk_io_channel_iter *i)
++{
++	struct raid_bdev_wib *wib = spdk_io_channel_iter_get_ctx(i);
++	struct raid_wib_channel *ch;
++
++	ch = raid_bdev_channel_get_wib(spdk_io_channel_get_ctx(spdk_io_channel_iter_get_channel(i)));
++	spdk_for_each_channel_continue(i, ch->writes[wib->period ^ 1] != 0 ? -EBUSY : 0);
++}
++
++/* A stripe that was cut short gives anything for the member that a raid5f lacks. */
++static void
++raid_wib_check_members(struct raid_bdev_wib *wib)
++{
++	struct raid_bdev *raid_bdev = wib->raid_bdev;
++
++	if (raid_bdev->level != SPDK_BDEV_RAID_LEVEL_RAID5F || wib->num_suspects == 0 ||
++	    wib->doubted ||
++	    raid_bdev->num_base_bdevs_operational == raid_bdev->num_base_bdevs) {
++		return;
++	}
++	SPDK_ERRLOG("raid bdev '%s' stopped with writes under way and lacks a member: what that "
++		    "one held of these stripes is lost\n", raid_bdev->bdev.name);
++	raid_bdev_doubt_content(raid_bdev);
++	wib->doubted = true;
++}
++
++/* Nothing was written lately, and the maps of the members say so. */
++static bool
++raid_wib_at_rest(const struct raid_bdev_wib *wib)
++{
++	uint64_t bits = 0;
++	uint32_t i;
++
++	for (i = 0; i < wib->num_words; i++) {
++		bits |= wib->on_disk[i] & ~wib->suspect[i];
++	}
++
++	return bits == 0 && !wib->stale;
++}
++
++static int
++raid_wib_poll(void *ctx)
++{
++	struct raid_bdev_wib *wib = ctx;
++	struct raid_bdev *raid_bdev = wib->raid_bdev;
++
++	if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
++		return SPDK_POLLER_IDLE;
++	}
++	raid_wib_check_members(wib);
++	if (wib->resync_wait > 0) {
++		wib->resync_wait--;
++	} else if (wib->num_suspects != 0) {
++		raid_bdev_resync(raid_bdev);
++	}
++	if (wib->busy || raid_wib_at_rest(wib)) {
++		return SPDK_POLLER_IDLE;
++	}
++
++	wib->busy = true;
++	spdk_for_each_channel(raid_bdev, raid_wib_channel_drained, wib, raid_wib_drained);
++	return SPDK_POLLER_BUSY;
++}
++
++/* ── Its life ──────────────────────────────────────────────────────── */
++
++/* The raid has no channel any more: every write is answered. */
++static void
++raid_wib_close(struct raid_bdev_wib *wib)
++{
++	raid_bdev_write_sb_cb stopped_cb = wib->stopped_cb;
++	struct raid_bdev *raid_bdev = wib->raid_bdev;
++
++	if (wib->closing || raid_wib_at_rest(wib) || raid_bdev->num_unrecorded_misses != 0) {
++		wib->stopped_cb = NULL;
++		stopped_cb(0, raid_bdev, NULL);
++		return;
++	}
++
++	wib->closing = true;
++	wib->busy = true;
++	memset(wib->written[0], 0, wib->num_words * sizeof(uint64_t));
++	memset(wib->written[1], 0, wib->num_words * sizeof(uint64_t));
++	raid_bdev_submit_map_io(raid_bdev, NULL, 0, 0, raid_wib_content_flushed, wib);
++}
++
++void
++raid_bdev_wib_stop(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb)
++{
++	struct raid_bdev_wib *wib = raid_bdev->wib;
++
++	if (wib == NULL) {
++		cb(0, raid_bdev, NULL);
++		return;
++	}
++
++	spdk_poller_unregister(&wib->poller);
++	wib->stopped_cb = cb;
++	if (!wib->busy) {
++		raid_wib_close(wib);
++	}
++}
++
++void
++raid_bdev_wib_free(struct raid_bdev *raid_bdev)
++{
++	struct raid_bdev_wib *wib = raid_bdev->wib;
++
++	if (wib != NULL) {
++		raid_bdev->wib = NULL;
++		spdk_poller_unregister(&wib->poller);
++		spdk_dma_free(wib->loaded);
++		spdk_dma_free(wib->map);
++		free(wib);
++	}
++}
++
++static bool
++raid_wib_map_is_whole(struct raid_wib_map *map, uint32_t blocklen)
++{
++	uint32_t crc = map->crc;
++
++	if (map->length <= sizeof(*map) || map->length > RAID_WIB_MAX_SIZE ||
++	    map->region_size < blocklen) {
++		return false;
++	}
++	map->crc = 0;
++
++	return spdk_crc32c_update(map, map->length, 0) == crc;
++}
++
++static void
++raid_wib_suspect_map(struct raid_bdev_wib *wib, const struct raid_wib_map *map)
++{
++	struct spdk_bdev *bdev = &wib->raid_bdev->bdev;
++	uint64_t i, region, start, end, region_blocks = map->region_size / bdev->blocklen;
++	uint64_t num = (map->length - sizeof(*map)) * CHAR_BIT;
++
++	for (i = 0; i < num && i * region_blocks < bdev->blockcnt; i++) {
++		if (!(map->regions[i / 64] & (1ull << (i % 64)))) {
++			continue;
++		}
++		start = i * region_blocks;
++		end = i == num - 1 ? bdev->blockcnt : spdk_min(start + region_blocks, bdev->blockcnt);
++		for (region = raid_wib_region(wib, start);
++		     region <= raid_wib_region(wib, end - 1); region++) {
++			if (!raid_wib_test(wib->suspect, region)) {
++				raid_wib_set(wib->suspect, region);
++				wib->num_suspects++;
++			}
++		}
++		wib->stale = true;
++	}
++}
++
++void *
++raid_bdev_wib_get_load_buf(struct raid_bdev *raid_bdev)
++{
++	return raid_bdev->wib != NULL ? raid_bdev->wib->loaded : NULL;
++}
++
++/* The members had their maps one after the other: what any of them says holds. */
++void
++raid_bdev_wib_loaded(struct raid_bdev *raid_bdev, int status)
++{
++	struct raid_bdev_wib *wib = raid_bdev->wib;
++	struct raid_wib_map *map, *last;
++	bool found = false, damaged = status != 0;
++	uint32_t i, whole, blank;
++
++	for (i = 0; i < raid_bdev->num_base_bdevs * 2u; i += 2) {
++		last = NULL;
++		blank = 0;
++		for (whole = 0; whole < 2; whole++) {
++			map = wib->loaded + (i + whole) * RAID_WIB_MAX_SIZE;
++			if (memcmp(map->signature, RAID_WIB_SIG, sizeof(map->signature)) != 0) {
++				blank++;
++			} else if (raid_wib_map_is_whole(map, raid_bdev->bdev.blocklen) &&
++				   (last == NULL || map->seq_number > last->seq_number)) {
++				last = map;
++			}
++		}
++		if (last != NULL) {
++			found = true;
++			wib->seq_number = spdk_max(wib->seq_number, last->seq_number);
++			raid_wib_suspect_map(wib, last);
++		}
++		/* the first of them all may have been cut short, and no write went by it */
++		damaged |= last == NULL && blank == 0;
++	}
++	spdk_dma_free(wib->loaded);
++	wib->loaded = NULL;
++
++	if (damaged && !found) {
++		SPDK_ERRLOG("raid bdev '%s': no member can tell where writes were under way when it "
++			    "last stopped: verify it all\n", raid_bdev->bdev.name);
++		raid_bdev_doubt_content(raid_bdev);
++	}
++	if (wib->num_suspects == 0) {
++		return;
++	}
++	SPDK_NOTICELOG("raid bdev '%s' stopped with writes under way: its members may differ in %"
++		       PRIu64 " region(s) of %" PRIu64 " blocks, to be made alike\n",
++		       raid_bdev->bdev.name, wib->num_suspects, (uint64_t)1 << wib->region_shift);
++	raid_wib_check_members(wib);
++}
++
++int
++raid_bdev_wib_init(struct raid_bdev *raid_bdev)
++{
++	uint32_t blocklen = raid_bdev->bdev.blocklen;
++	uint32_t shift = spdk_u32log2(RAID_WIB_REGION_SIZE / blocklen);
++	uint32_t num_words, map_size;
++	struct raid_bdev_wib *wib;
++	uint64_t *bitmap;
++
++	raid_bdev_wib_free(raid_bdev);
++	if (raid_bdev->module->submit_process_request == NULL || raid_bdev->bdev.md_len != 0) {
++		return 0;
++	}
++
++	while ((raid_bdev->bdev.blockcnt >> shift) >=
++	       (RAID_WIB_MAX_SIZE - sizeof(struct raid_wib_map)) * CHAR_BIT) {
++		shift++;
++	}
++	/* The raid may grow by as much three times over before its last region is a large one. */
++	map_size = spdk_min(sizeof(struct raid_wib_map) +
++			    (raid_bdev->bdev.blockcnt >> shift) / CHAR_BIT * 4, RAID_WIB_MAX_SIZE);
++	map_size = SPDK_ALIGN_CEIL(map_size, spdk_max(blocklen, 4096u));
++	num_words = (map_size - sizeof(struct raid_wib_map)) / sizeof(uint64_t);
++
++	wib = calloc(1, sizeof(*wib) + 4 * num_words * sizeof(uint64_t));
++	if (wib == NULL) {
++		return -ENOMEM;
++	}
++	raid_bdev->wib = wib;
++	wib->raid_bdev = raid_bdev;
++	wib->region_shift = shift;
++	wib->num_words = num_words;
++	wib->num_regions = (uint64_t)num_words * 64;
++	bitmap = wib->bitmaps;
++	wib->on_disk = bitmap;
++	wib->suspect = bitmap + num_words;
++	wib->written[0] = bitmap + 2 * num_words;
++	wib->written[1] = bitmap + 3 * num_words;
++	wib->map = spdk_dma_zmalloc(map_size, 4096, NULL);
++	wib->loaded = spdk_dma_zmalloc(raid_bdev->num_base_bdevs * 2 * RAID_WIB_MAX_SIZE, 4096, NULL);
++	wib->poller = SPDK_POLLER_REGISTER(raid_wib_poll, wib, RAID_WIB_PERIOD_US);
++	if (wib->map == NULL || wib->loaded == NULL || wib->poller == NULL ||
++	    raid_bdev_alloc_map_io(raid_bdev) != 0) {
++		raid_bdev_wib_free(raid_bdev);
++		return -ENOMEM;
++	}
++	memcpy(wib->map->signature, RAID_WIB_SIG, sizeof(wib->map->signature));
++	wib->map->length = map_size;
++	wib->map->region_size = (uint64_t)blocklen << shift;
++
++	return 0;
++}
++
++/* ── Where the members may differ ──────────────────────────────────── */
++
++bool
++raid_bdev_wib_is_suspect(struct raid_bdev *raid_bdev, uint64_t offset_blocks, uint64_t num_blocks)
++{
++	struct raid_bdev_wib *wib = raid_bdev->wib;
++
++	/* a read is smaller than a region */
++	return __atomic_load_n(&wib->num_suspects, __ATOMIC_RELAXED) != 0 &&
++	       (raid_wib_test(wib->suspect, raid_wib_region(wib, offset_blocks)) ||
++		raid_wib_test(wib->suspect, raid_wib_region(wib, offset_blocks + num_blocks - 1)));
++}
++
++uint64_t
++raid_bdev_wib_next_suspect(struct raid_bdev *raid_bdev, uint64_t from, uint64_t *end)
++{
++	struct raid_bdev_wib *wib = raid_bdev->wib;
++	uint64_t region, first;
++
++	if (wib == NULL || wib->num_suspects == 0 || from >= raid_bdev->bdev.blockcnt) {
++		return UINT64_MAX;
++	}
++
++	region = raid_wib_region(wib, from);
++	while (region < wib->num_regions && !raid_wib_test(wib->suspect, region)) {
++		region++;
++	}
++	if (region == wib->num_regions) {
++		return UINT64_MAX;
++	}
++	for (first = region; region + 1 < wib->num_regions &&
++	     raid_wib_test(wib->suspect, region + 1); region++) {
++	}
++	*end = raid_wib_region_end(wib, region);
++
++	return spdk_max(from, first << wib->region_shift);
++}
++
++void
++raid_bdev_wib_resynced(struct raid_bdev *raid_bdev, uint64_t offset_blocks, uint64_t num_blocks)
++{
++	struct raid_bdev_wib *wib = raid_bdev->wib;
++	uint64_t end = offset_blocks + num_blocks;
++	uint64_t region = raid_wib_region(wib, offset_blocks);
++
++	for (; region <= raid_wib_region(wib, end - 1); region++) {
++		if (raid_wib_region_end(wib, region) <= end && raid_wib_test(wib->suspect, region)) {
++			__atomic_fetch_and(&wib->suspect[region / 64], ~(1ull << (region % 64)),
++					   __ATOMIC_RELAXED);
++			__atomic_fetch_sub(&wib->num_suspects, 1, __ATOMIC_RELAXED);
++			wib->stale = true;
++		}
++	}
++}
++
++void
++raid_bdev_wib_resync_failed(struct raid_bdev *raid_bdev)
++{
++	raid_bdev->wib->resync_wait = RAID_WIB_RETRY;
++}
++
++bool
++raid_bdev_wib_resync_is_due(struct raid_bdev *raid_bdev)
++{
++	return raid_bdev->wib != NULL && raid_bdev->wib->num_suspects != 0 &&
++	       raid_bdev->wib->resync_wait == 0;
++}
++
++uint64_t
++raid_bdev_wib_suspect_blocks(struct raid_bdev *raid_bdev)
++{
++	uint64_t start = 0, end = 0, blocks = 0;
++
++	while ((start = raid_bdev_wib_next_suspect(raid_bdev, end, &end)) != UINT64_MAX) {
++		blocks += end - start;
++	}
++
++	return blocks;
++}
+diff --git a/module/bdev/raid/raid1.c b/module/bdev/raid/raid1.c
+index 2f27934..027cdf4 100644
+--- a/module/bdev/raid/raid1.c
++++ b/module/bdev/raid/raid1.c
+@@ -243,7 +243,8 @@ _raid1_submit_rw_request(void *_raid_io)
+ }
+ 
+ static uint8_t
+-raid1_channel_next_read_base_bdev(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel *raid_ch)
++raid1_channel_next_read_base_bdev(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel *raid_ch,
++				  bool first)
+ {
+ 	struct raid1_io_channel *raid1_ch = raid_bdev_channel_get_module_ctx(raid_ch);
+ 	uint64_t read_blocks_min = UINT64_MAX;
+@@ -262,6 +263,10 @@ raid1_channel_next_read_base_bdev(struct raid_bdev *raid_bdev, struct raid_bdev_
+ 			continue;
+ 		}
+ 
++		if (spdk_unlikely(first)) {
++			return i;
++		}
++
+ 		/* Evariops 0079: the preferred member wins the ties. */
+ 		read_blocks = raid1_ch->read_blocks_outstanding[i];
+ 		if (read_blocks < read_blocks_min ||
+@@ -286,7 +291,11 @@ raid1_submit_read_request(struct raid_bdev_io *raid_io)
+ 	uint8_t idx;
+ 	int ret;
+ 
+-	idx = raid1_channel_next_read_base_bdev(raid_bdev, raid_ch);
++	/* Evariops 0166: where the members may differ, one of them gives it, always the same: the one
++	 * that the others are to be made like. */
++	idx = raid1_channel_next_read_base_bdev(raid_bdev, raid_ch, raid_bdev->wib != NULL &&
++						raid_bdev_wib_is_suspect(raid_bdev, raid_io->offset_blocks,
++								raid_io->num_blocks));
+ 	if (spdk_unlikely(idx == UINT8_MAX)) {
+ 		/* Evariops 0159: the caller completes it: a process does not have its request in
+ 		 * flight yet */
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index ed45b93..6b7f867 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -25,6 +25,11 @@ ut_heat_calloc(size_t num, size_t size)
+ }
+ #define calloc(num, size) ut_heat_calloc(num, size)
+ #include "bdev/raid/bdev_raid_heat.c"
++#include "../wib_stubs.h"
++
++DEFINE_STUB(spdk_bdev_read_blocks, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		void *buf, uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
++		void *cb_arg), 0);
+ #undef calloc
+ 
+ #include "common/lib/test_env.c"
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c b/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
+index fe72541..c07a0fc 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid_repair.c/bdev_raid_repair_ut.c
+@@ -19,6 +19,7 @@
+ #include "bdev/raid/raid5f.c"
+ #include "bdev/raid/concat.c"
+ #include "bdev/raid/bdev_raid_repair.c"
++#include "../wib_stubs.h"
+ 
+ DEFINE_STUB_V(raid_tier_heat_record, (void *heat, uint64_t offset_blocks, bool is_write));
+ DEFINE_STUB_V(raid_tier_heat_destroy, (void *heat));
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c b/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
+index d56996f..d7af9a7 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
+@@ -11,6 +11,16 @@
+ #include "common/lib/test_env.c"
+ #include "bdev/raid/bdev_raid_sb.c"
+ 
++/* of the write-intent map: test/evariops/unit/raid_wib */
++DEFINE_STUB(raid_bdev_wib_get_load_buf, void *, (struct raid_bdev *raid_bdev), NULL);
++DEFINE_STUB_V(raid_bdev_wib_loaded, (struct raid_bdev *raid_bdev, int status));
++DEFINE_STUB(spdk_bdev_read_blocks, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		void *buf, uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
++		void *cb_arg), 0);
++DEFINE_STUB(spdk_bdev_write_blocks, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		void *buf, uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
++		void *cb_arg), 0);
++
+ #define TEST_BUF_ALIGN	64
+ 
+ DEFINE_STUB(spdk_bdev_queue_io_wait, int, (struct spdk_bdev *bdev, struct spdk_io_channel *ch,
+diff --git a/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c b/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
+index 50c022a..afac207 100644
+--- a/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
++++ b/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
+@@ -35,6 +35,8 @@ raid_bdev_correct_range(struct raid_base_bdev_info *source, uint64_t offset_bloc
+ }
+ 
+ DEFINE_STUB_V(raid_bdev_module_list_add, (struct raid_bdev_module *raid_module));
++DEFINE_STUB(raid_bdev_wib_is_suspect, bool, (struct raid_bdev *raid_bdev, uint64_t offset_blocks,
++		uint64_t num_blocks), false);
+ DEFINE_STUB_V(raid_bdev_module_stop_done, (struct raid_bdev *raid_bdev));
+ DEFINE_STUB_V(spdk_bdev_free_io, (struct spdk_bdev_io *bdev_io));
+ DEFINE_STUB_V(raid_bdev_queue_io_wait, (struct raid_bdev_io *raid_io, struct spdk_bdev *bdev,
+diff --git a/test/unit/lib/bdev/raid/wib_stubs.h b/test/unit/lib/bdev/raid/wib_stubs.h
+new file mode 100644
+index 0000000..adf8ac9
+--- /dev/null
++++ b/test/unit/lib/bdev/raid/wib_stubs.h
+@@ -0,0 +1,30 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Evariops.
++ *   All rights reserved.
++ */
++
++/* Evariops 0166: raids without a write-intent map. test/evariops/unit/raid_wib has it. */
++
++DEFINE_STUB(raid_bdev_wib_init, int, (struct raid_bdev *raid_bdev), 0);
++DEFINE_STUB(raid_bdev_wib_get_load_buf, void *, (struct raid_bdev *raid_bdev), NULL);
++DEFINE_STUB_V(raid_bdev_wib_loaded, (struct raid_bdev *raid_bdev, int status));
++DEFINE_STUB_V(raid_bdev_wib_free, (struct raid_bdev *raid_bdev));
++DEFINE_STUB_V(raid_bdev_wib_open_channel, (struct raid_bdev *raid_bdev,
++		struct raid_wib_channel *ch));
++DEFINE_STUB(raid_bdev_wib_hold_write, bool, (struct raid_wib_channel *ch,
++		struct raid_bdev_io *raid_io), false);
++DEFINE_STUB(raid_bdev_wib_is_suspect, bool, (struct raid_bdev *raid_bdev, uint64_t offset_blocks,
++		uint64_t num_blocks), false);
++DEFINE_STUB(raid_bdev_wib_next_suspect, uint64_t, (struct raid_bdev *raid_bdev, uint64_t from,
++		uint64_t *end), UINT64_MAX);
++DEFINE_STUB(raid_bdev_wib_suspect_blocks, uint64_t, (struct raid_bdev *raid_bdev), 0);
++DEFINE_STUB_V(raid_bdev_wib_resynced, (struct raid_bdev *raid_bdev, uint64_t offset_blocks,
++				       uint64_t num_blocks));
++DEFINE_STUB_V(raid_bdev_wib_resync_failed, (struct raid_bdev *raid_bdev));
++DEFINE_STUB(raid_bdev_wib_resync_is_due, bool, (struct raid_bdev *raid_bdev), false);
++
++void
++raid_bdev_wib_stop(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb)
++{
++	cb(0, raid_bdev, NULL);
++}
