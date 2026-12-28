@@ -1,0 +1,274 @@
+diff --git a/include/spdk_internal/sock_module.h b/include/spdk_internal/sock_module.h
+index af1f80e..b481ba2 100644
+--- a/include/spdk_internal/sock_module.h
++++ b/include/spdk_internal/sock_module.h
+@@ -82,6 +82,9 @@ struct spdk_net_impl {
+ 	struct spdk_sock *(*listen)(const char *ip, int port, struct spdk_sock_opts *opts);
+ 	struct spdk_sock *(*accept)(struct spdk_sock *sock);
+ 	int (*close)(struct spdk_sock *sock);
++	/* Evariops 0152: optional. Returns once the kernel reads no buffer of the requests any more. The
++	 * connection does not survive it if one was still read. */
++	void (*abort_sends)(struct spdk_sock *sock);
+ 	ssize_t (*recv)(struct spdk_sock *sock, void *buf, size_t len);
+ 	ssize_t (*readv)(struct spdk_sock *sock, struct iovec *iov, int iovcnt);
+ 	ssize_t (*writev)(struct spdk_sock *sock, struct iovec *iov, int iovcnt);
+@@ -211,6 +214,11 @@ spdk_sock_abort_requests(struct spdk_sock *sock)
+ 	closed = sock->flags.closed;
+ 	sock->cb_cnt++;
+ 
++	/* Evariops 0152: the callbacks below give the buffers back to their owners, who write in them. */
++	if (sock->net_impl->abort_sends != NULL) {
++		sock->net_impl->abort_sends(sock);
++	}
++
+ 	req = TAILQ_FIRST(&sock->pending_reqs);
+ 	while (req) {
+ 		assert(req->internal.curr_list == &sock->pending_reqs);
+diff --git a/module/sock/posix/posix.c b/module/sock/posix/posix.c
+index 11b3cb5..395d4ec 100644
+--- a/module/sock/posix/posix.c
++++ b/module/sock/posix/posix.c
+@@ -56,6 +56,8 @@ struct spdk_posix_sock {
+ 	int			fd;
+ 
+ 	uint32_t		sendmsg_idx;
++	/* Evariops 0152: zero-copy sends not notified yet, whose buffers the kernel may read. */
++	uint32_t		zcopy_in_flight;
+ 
+ 	struct spdk_pipe	*recv_pipe;
+ 	int			recv_buf_sz;
+@@ -1265,6 +1267,8 @@ _sock_check_zcopy(struct spdk_sock *sock)
+ 			return 0;
+ 		}
+ 
++		psock->zcopy_in_flight -= serr->ee_data - serr->ee_info + 1;
++
+ 		/* Most of the time, the pending_reqs array is in the exact
+ 		 * order we need such that all of the requests to complete are
+ 		 * in order, in the front. It is guaranteed that all requests
+@@ -1315,6 +1319,58 @@ _sock_check_zcopy(struct spdk_sock *sock)
+ 
+ 	return 0;
+ }
++
++/* Evariops 0152: the network device may hold packets of the connection for as long as it takes to
++ * send them. A send buffer of 2 MiB takes 168 ms at 100 Mbit/s. */
++#define POSIX_SOCK_ABORT_SENDS_TIMEOUT_MS 200
++
++static void
++posix_sock_abort_sends(struct spdk_sock *_sock)
++{
++	struct spdk_posix_sock *sock = __posix_sock(_sock);
++	struct sockaddr addr = { .sa_family = AF_UNSPEC };
++	uint8_t buf[sizeof(struct cmsghdr) + sizeof(struct sock_extended_err)];
++	struct sock_extended_err *serr;
++	struct msghdr msgh;
++	uint64_t deadline;
++
++	if (sock->zcopy_in_flight == 0) {
++		return;
++	}
++
++	/* A zero-copy send reads its buffer until the peer acknowledged it, close() or not. This
++	 * resets the connection and empties its send queue at once. */
++	if (connect(sock->fd, &addr, sizeof(addr)) != 0) {
++		SPDK_ERRLOG("connect(AF_UNSPEC) failed on fd %d, errno %d: %s\n", sock->fd, errno,
++			    spdk_strerror(errno));
++	}
++
++	/* The connection reads as ended, as it does after a reset by the peer. ENOTCONN is
++	 * expected: the state is set all the same. */
++	shutdown(sock->fd, SHUT_RDWR);
++
++	/* The packets that the network device already has are sent before the reset, from the same
++	 * buffers. The kernel notifies each send once nothing reads it any more. */
++	deadline = spdk_get_ticks() + spdk_get_ticks_hz() * POSIX_SOCK_ABORT_SENDS_TIMEOUT_MS / 1000;
++	while (sock->zcopy_in_flight > 0) {
++		msgh = (struct msghdr) {
++			.msg_control = buf, .msg_controllen = sizeof(buf)
++		};
++		if (recvmsg(sock->fd, &msgh, MSG_ERRQUEUE) >= 0) {
++			serr = (struct sock_extended_err *)CMSG_DATA(CMSG_FIRSTHDR(&msgh));
++			if (serr->ee_origin == SO_EE_ORIGIN_ZEROCOPY) {
++				sock->zcopy_in_flight -= serr->ee_data - serr->ee_info + 1;
++			}
++		} else if (spdk_get_ticks() < deadline) {
++			spdk_delay_us(10);
++		} else {
++			SPDK_ERRLOG("fd %d: %" PRIu32 " zero-copy sends still read after %d ms, the peer may "
++				    "receive other bytes\n", sock->fd, sock->zcopy_in_flight,
++				    POSIX_SOCK_ABORT_SENDS_TIMEOUT_MS);
++			sock->zcopy_in_flight = 0;
++		}
++	}
++}
+ #endif
+ 
+ static int
+@@ -1406,6 +1462,9 @@ _sock_flush(struct spdk_sock *sock)
+ 
+ 	if (is_zcopy) {
+ 		psock->sendmsg_idx++;
++#ifdef SPDK_ZEROCOPY
++		psock->zcopy_in_flight++;
++#endif
+ 	}
+ 
+ 	/* Consume the requests that were actually written */
+@@ -2381,6 +2440,9 @@ static struct spdk_net_impl g_posix_net_impl = {
+ 	.listen		= posix_sock_listen,
+ 	.accept		= posix_sock_accept,
+ 	.close		= posix_sock_close,
++#ifdef SPDK_ZEROCOPY
++	.abort_sends	= posix_sock_abort_sends,
++#endif
+ 	.recv		= posix_sock_recv,
+ 	.readv		= posix_sock_readv,
+ 	.writev		= posix_sock_writev,
+@@ -2440,6 +2502,9 @@ static struct spdk_net_impl g_ssl_net_impl = {
+ 	.listen		= ssl_sock_listen,
+ 	.accept		= ssl_sock_accept,
+ 	.close		= posix_sock_close,
++#ifdef SPDK_ZEROCOPY
++	.abort_sends	= posix_sock_abort_sends,
++#endif
+ 	.recv		= posix_sock_recv,
+ 	.readv		= posix_sock_readv,
+ 	.writev		= posix_sock_writev,
+diff --git a/test/unit/lib/sock/posix.c/posix_ut.c b/test/unit/lib/sock/posix.c/posix_ut.c
+index 53ac2f0..4e6ef78 100644
+--- a/test/unit/lib/sock/posix.c/posix_ut.c
++++ b/test/unit/lib/sock/posix.c/posix_ut.c
+@@ -170,6 +170,124 @@ recvmsg(int sockfd, struct msghdr *msg, int flags)
+ 	return rc;
+ }
+ 
++static bool g_ut_conn_reset;
++static bool g_ut_conn_ended;
++
++int
++connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
++{
++	CU_ASSERT(addr->sa_family == AF_UNSPEC);
++	g_ut_conn_reset = true;
++	return 0;
++}
++
++int
++shutdown(int sockfd, int how)
++{
++	g_ut_conn_ended = how == SHUT_RDWR;
++	errno = ENOTCONN;
++	return -1;
++}
++
++struct ut_given_up {
++	struct spdk_posix_sock *psock;
++	int called;
++	bool reset;
++	uint32_t in_flight;
++};
++
++/* The owner of a buffer has it back here, and writes in it. */
++static void
++ut_given_up_cb(void *cb_arg, int err)
++{
++	struct ut_given_up *req = cb_arg;
++
++	CU_ASSERT(err == -ECANCELED);
++	req->called++;
++	req->reset = g_ut_conn_reset;
++	req->in_flight = req->psock->zcopy_in_flight;
++}
++
++static struct spdk_sock_request *
++ut_queue_req(struct spdk_sock *sock, struct ut_given_up *given_up)
++{
++	struct spdk_sock_request *req;
++
++	req = calloc(1, sizeof(struct spdk_sock_request) + sizeof(struct iovec));
++	SPDK_CU_ASSERT_FATAL(req != NULL);
++	SPDK_SOCK_REQUEST_IOV(req, 0)->iov_base = (void *)100;
++	SPDK_SOCK_REQUEST_IOV(req, 0)->iov_len = 100;
++	req->iovcnt = 1;
++	req->cb_fn = ut_given_up_cb;
++	req->cb_arg = given_up;
++	spdk_sock_request_queue(sock, req);
++
++	return req;
++}
++
++static void
++abort_with_zero_copy_in_flight(void)
++{
++	struct spdk_net_impl net_impl = { .abort_sends = posix_sock_abort_sends };
++	struct spdk_posix_sock psock = {.ready = true, .zcopy = true, .sendmsg_idx = UINT32_MAX};
++	struct spdk_sock *sock = &psock.base;
++	struct spdk_sock_request *req;
++	struct ut_given_up given_up = {.psock = &psock};
++
++	sock->net_impl = &net_impl;
++	TAILQ_INIT(&sock->queued_reqs);
++	TAILQ_INIT(&sock->pending_reqs);
++
++	/* Sent in two parts, the kernel reads them both. */
++	req = ut_queue_req(sock, &given_up);
++	MOCK_SET(sendmsg, 60);
++	CU_ASSERT(_sock_flush(sock) == -EAGAIN);
++	MOCK_SET(sendmsg, 40);
++	CU_ASSERT(_sock_flush(sock) == 0);
++	CU_ASSERT(psock.zcopy_in_flight == 2);
++
++	/* The second part was still in the send queue: the reset frees it at once. The first is
++	 * with the network device, and comes back later. */
++	g_ut_conn_reset = g_ut_conn_ended = false;
++	MOCK_ENQUEUE(recvmsg, 1);
++	MOCK_ENQUEUE(recvmsg, 1);
++	MOCK_ENQUEUE(recvmsg, 1);
++	MOCK_ENQUEUE(recvmsg, -EAGAIN);
++	MOCK_ENQUEUE(recvmsg, -EAGAIN);
++	MOCK_ENQUEUE(recvmsg, 1);
++	MOCK_ENQUEUE(recvmsg, 0);
++	MOCK_ENQUEUE(recvmsg, 0);
++	spdk_sock_abort_requests(sock);
++	CU_ASSERT(given_up.called == 1);
++	CU_ASSERT(given_up.reset == true);
++	CU_ASSERT(given_up.in_flight == 0);
++	CU_ASSERT(g_ut_conn_ended == true);
++	free(req);
++
++	/* The device never gives it back: said, and not waited for without an end. */
++	given_up = (struct ut_given_up) {.psock = &psock};
++	req = ut_queue_req(sock, &given_up);
++	MOCK_SET(sendmsg, 100);
++	CU_ASSERT(_sock_flush(sock) == 0);
++	CU_ASSERT(psock.zcopy_in_flight == 1);
++	MOCK_SET(recvmsg, -EAGAIN);
++	spdk_sock_abort_requests(sock);
++	CU_ASSERT(given_up.called == 1);
++	CU_ASSERT(given_up.reset == true);
++	free(req);
++
++	/* Nothing is read by the kernel: the connection is left as it is. */
++	given_up = (struct ut_given_up) {.psock = &psock};
++	g_ut_conn_reset = g_ut_conn_ended = false;
++	req = ut_queue_req(sock, &given_up);
++	spdk_sock_abort_requests(sock);
++	CU_ASSERT(given_up.called == 1);
++	CU_ASSERT(given_up.reset == false);
++	CU_ASSERT(g_ut_conn_ended == false);
++
++	free(req);
++}
++
+ static void
+ flush_req_chunks_with_zero_copy_threshold(void)
+ {
+@@ -413,6 +531,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, flush);
+ 	CU_ADD_TEST(suite, flush_req_chunks_with_zero_copy_threshold);
+ 	CU_ADD_TEST(suite, flush_two_reqs_chunks_with_zero_copy_threshold);
++	CU_ADD_TEST(suite, abort_with_zero_copy_in_flight);
+ 	CU_ADD_TEST(suite, test_posix_sock_is_connected);
+ 	CU_ADD_TEST(suite, test_posix_sock_connect_failure);
+ 

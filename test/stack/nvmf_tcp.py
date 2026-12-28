@@ -30,8 +30,8 @@ class NvmeError(Exception):
 
 
 class Queue:
-    def __init__(self, port, nqn, host, qid, cntlid=0xffff):
-        self.sock = socket.create_connection(("127.0.0.1", port), 10)
+    def __init__(self, port, nqn, host, qid, cntlid=0xffff, addr="127.0.0.1"):
+        self.sock = socket.create_connection((addr, port), 10)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.next_cid = 0
         self.done = {}
@@ -129,9 +129,9 @@ class Host:
     Two, for three connections in all: a target of two reactors deals them out one after the
     other, and the I/O of a host with one queue would never leave the reactor of its first."""
 
-    def __init__(self, port, nqn, host=None):
+    def __init__(self, port, nqn, host=None, addr="127.0.0.1"):
         host = host or uuid.uuid4()
-        self.admin = Queue(port, nqn, host, 0)
+        self.admin = Queue(port, nqn, host, 0, addr=addr)
         # CC: enabled, I/O queue entries of 64 and 16 bytes
         sqe = Queue.sqe(FABRICS)
         struct.pack_into("<IQ", sqe, 44, 0x14, 0x460001)
@@ -140,7 +140,7 @@ class Host:
         while not self._ready():
             if time.monotonic() > end:
                 raise TimeoutError("the controller is not ready")
-        self.io = [Queue(port, nqn, host, qid, self.admin.cntlid) for qid in (1, 2)]
+        self.io = [Queue(port, nqn, host, qid, self.admin.cntlid, addr) for qid in (1, 2)]
 
     def _ready(self):
         sqe = Queue.sqe(FABRICS)
@@ -185,7 +185,7 @@ class Host:
             q.close()
 
 
-def export(tgt, port, nqn, bdev_name, uid=None, listen=True):
+def export(tgt, port, nqn, bdev_name, uid=None, listen=True, addr="127.0.0.1"):
     """Serves the bdev as namespace 1 of a subsystem of its own, over TCP."""
     if not any(t["trtype"] == "TCP" for t in tgt.rpc("nvmf_get_transports")):
         tgt.rpc("nvmf_create_transport", trtype="TCP", max_io_size=1048576)
@@ -197,7 +197,7 @@ def export(tgt, port, nqn, bdev_name, uid=None, listen=True):
     tgt.rpc("nvmf_subsystem_add_ns", nqn=nqn, namespace=ns)
     if listen:
         tgt.rpc("nvmf_subsystem_add_listener", nqn=nqn, listen_address={
-            "trtype": "TCP", "adrfam": "IPv4", "traddr": "127.0.0.1", "trsvcid": str(port)})
+            "trtype": "TCP", "adrfam": "IPv4", "traddr": addr, "trsvcid": str(port)})
 
 
 class Volume:
