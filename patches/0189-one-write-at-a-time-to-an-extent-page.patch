@@ -1,0 +1,196 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 7d9d6b9..4ef0fe0 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -530,6 +530,7 @@ blob_alloc(struct spdk_blob_store *bs, spdk_blob_id id)
+ 	TAILQ_INIT(&blob->pending_persists);
+ 	TAILQ_INIT(&blob->persists_to_complete);
+ 	TAILQ_INIT(&blob->cluster_op_queue);
++	TAILQ_INIT(&blob->extent_page_writes);
+ 	RB_INIT(&blob->lost_clusters);
+ 
+ 	return blob;
+@@ -2413,12 +2414,26 @@ blob_load(spdk_bs_sequence_t *seq, struct spdk_blob *blob,
+ 			     blob_load_cpl, ctx);
+ }
+ 
++struct spdk_blob_write_extent_page_ctx {
++	struct spdk_blob		*blob;
++	spdk_bs_sequence_t		*seq;
++
++	uint32_t			extent;
++	uint64_t			cluster_num;
++	struct spdk_blob_md_page	*page;
++
++	spdk_bs_sequence_cpl		cb_fn;
++	void				*cb_arg;
++	TAILQ_ENTRY(spdk_blob_write_extent_page_ctx) link;
++};
++
+ struct spdk_blob_persist_ctx {
+ 	struct spdk_blob		*blob;
+ 
+ 	struct spdk_blob_md_page	*pages;
+ 	uint32_t			next_extent_page;
+ 	struct spdk_blob_md_page	*extent_page;
++	struct spdk_blob_write_extent_page_ctx extent_write;
+ 
+ 	spdk_bs_sequence_t		*seq;
+ 	spdk_bs_sequence_cpl		cb_fn;
+@@ -3141,6 +3156,63 @@ blob_persist_generate_new_md(struct spdk_blob_persist_ctx *ctx)
+ 	blob_persist_write_page_chain(seq, ctx);
+ }
+ 
++static void blob_extent_page_written(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno);
++
++static void
++blob_extent_page_write_start(struct spdk_blob_write_extent_page_ctx *ctx)
++{
++	struct spdk_blob_store *bs = ctx->blob->bs;
++	struct spdk_blob_md_page *page = ctx->page;
++
++	assert(spdk_bit_array_get(bs->used_md_pages, ctx->extent));
++	memset(page, 0, bs->md_page_size);
++	page->next = SPDK_INVALID_MD_PAGE;
++	page->id = ctx->blob->id;
++	page->sequence_num = 0;
++	blob_serialize_extent_page(ctx->blob, ctx->cluster_num, page);
++	page->crc = blob_md_page_calc_crc(page);
++
++	bs_sequence_write_dev(ctx->seq, page, bs_md_page_to_lba(bs, ctx->extent),
++			      bs_byte_to_lba(bs, bs->md_page_size), blob_extent_page_written, ctx);
++}
++
++static void
++blob_extent_page_written(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_blob_write_extent_page_ctx *ctx = cb_arg, *next;
++
++	TAILQ_REMOVE(&ctx->blob->extent_page_writes, ctx, link);
++	TAILQ_FOREACH(next, &ctx->blob->extent_page_writes, link) {
++		if (next->extent == ctx->extent) {
++			blob_extent_page_write_start(next);
++			break;
++		}
++	}
++	ctx->cb_fn(seq, ctx->cb_arg, bserrno);
++}
++
++/*
++ * Evariops 0189: an extent page is written once at a time, with what the map holds when its turn
++ * comes: of two writes in flight, the device may do the older last. A persist and a cluster
++ * operation meet here, not in cluster_op_queue: the operation at the head of that one may be
++ * waiting for that very persist.
++ */
++static void
++blob_extent_page_write(struct spdk_blob_write_extent_page_ctx *ctx)
++{
++	struct spdk_blob_write_extent_page_ctx *other;
++
++	TAILQ_FOREACH(other, &ctx->blob->extent_page_writes, link) {
++		if (other->extent == ctx->extent) {
++			break;
++		}
++	}
++	TAILQ_INSERT_TAIL(&ctx->blob->extent_page_writes, ctx, link);
++	if (other == NULL) {
++		blob_extent_page_write_start(ctx);
++	}
++}
++
+ static void
+ blob_persist_write_extent_pages(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+@@ -3178,13 +3250,12 @@ blob_persist_write_extent_pages(spdk_bs_sequence_t *seq, void *cb_arg, int bserr
+ 		}
+ 
+ 		blob->state = SPDK_BLOB_STATE_DIRTY;
+-		blob_serialize_extent_page(blob, i * SPDK_EXTENTS_PER_EP, ctx->extent_page);
+-
+-		ctx->extent_page->crc = blob_md_page_calc_crc(ctx->extent_page);
+-
+-		bs_sequence_write_dev(seq, ctx->extent_page, bs_md_page_to_lba(blob->bs, extent_page_id),
+-				      bs_byte_to_lba(blob->bs, blob->bs->md_page_size),
+-				      blob_persist_write_extent_pages, ctx);
++		ctx->extent_write = (struct spdk_blob_write_extent_page_ctx) {
++			.blob = blob, .seq = seq, .extent = extent_page_id,
++			.cluster_num = i * SPDK_EXTENTS_PER_EP, .page = ctx->extent_page,
++			.cb_fn = blob_persist_write_extent_pages, .cb_arg = ctx,
++		};
++		blob_extent_page_write(&ctx->extent_write);
+ 		return;
+ 	}
+ 
+@@ -10184,13 +10255,6 @@ blob_insert_new_ep_cb(void *arg, int bserrno)
+ 	blob_sync_md(ctx->blob, blob_insert_cluster_written, ctx);
+ }
+ 
+-struct spdk_blob_write_extent_page_ctx {
+-	struct spdk_blob_store		*bs;
+-
+-	uint32_t			extent;
+-	struct spdk_blob_md_page	*page;
+-};
+-
+ static void
+ blob_free_cluster_msg_cb(void *arg, int bserrno)
+ {
+@@ -10249,9 +10313,7 @@ blob_write_extent_page_ready(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 		blob_persist_extent_page_cpl(seq, ctx, bserrno);
+ 		return;
+ 	}
+-	bs_sequence_write_dev(seq, ctx->page, bs_md_page_to_lba(ctx->bs, ctx->extent),
+-			      bs_byte_to_lba(ctx->bs, ctx->bs->md_page_size),
+-			      blob_persist_extent_page_cpl, ctx);
++	blob_extent_page_write(ctx);
+ }
+ 
+ static void
+@@ -10276,10 +10338,12 @@ blob_write_extent_page(struct spdk_blob *blob, uint32_t extent, uint64_t cluster
+ 		cb_fn(cb_arg, -ENOMEM);
+ 		return;
+ 	}
+-	ctx->bs = blob->bs;
++	ctx->blob = blob;
+ 	ctx->extent = extent;
++	ctx->cluster_num = cluster_num;
+ 	ctx->page = page;
+-	memset(ctx->page, 0, blob->bs->md_page_size);
++	ctx->cb_fn = blob_persist_extent_page_cpl;
++	ctx->cb_arg = ctx;
+ 
+ 	cpl.type = SPDK_BS_CPL_TYPE_BLOB_BASIC;
+ 	cpl.u.blob_basic.cb_fn = cb_fn;
+@@ -10292,17 +10356,7 @@ blob_write_extent_page(struct spdk_blob *blob, uint32_t extent, uint64_t cluster
+ 		return;
+ 	}
+ 
+-	assert(page);
+-	page->next = SPDK_INVALID_MD_PAGE;
+-	page->id = blob->id;
+-	page->sequence_num = 0;
+-
+-	blob_serialize_extent_page(blob, cluster_num, page);
+-
+-	page->crc = blob_md_page_calc_crc(page);
+-
+-	assert(spdk_bit_array_get(blob->bs->used_md_pages, extent) == true);
+-
++	ctx->seq = seq;
+ 	bs_mark_dirty(seq, blob->bs, blob_write_extent_page_ready, ctx);
+ }
+ 
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index 734bbb2..57e7384 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -168,6 +168,9 @@ struct spdk_blob {
+ 
+ 	TAILQ_HEAD(, spdk_blob_cluster_op_ctx) cluster_op_queue;
+ 
++	/* Evariops 0189: under way, or waiting for another of the same page */
++	TAILQ_HEAD(, spdk_blob_write_extent_page_ctx) extent_page_writes;
++
+ 	/* Evariops 0092: changed on the md thread, under used_lock as what the entries hold. The
+ 	 * count is what the I/O path reads, without the lock: an entry is there, with its metadata
+ 	 * durable, long before the cluster map points at its cluster. */

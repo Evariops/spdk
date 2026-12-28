@@ -1,0 +1,54 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index b7686b9..58844bc 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -5513,10 +5513,22 @@ bs_load_read_used_pages(struct spdk_bs_load_ctx *ctx)
+ 			     bs_load_used_pages_cpl, ctx);
+ }
+ 
++/*
++ * Evariops 0195: a volume and its snapshot name the same clusters when the power went as the snapshot was
++ * taken, or deleted. Counted twice, they were more than the store had left, which did not load any more.
++ */
++static void
++bs_load_replay_cluster(struct spdk_bs_load_ctx *ctx, uint32_t cluster_idx)
++{
++	if (!spdk_bit_array_get(ctx->used_clusters, cluster_idx) &&
++	    spdk_bit_array_set(ctx->used_clusters, cluster_idx) == 0) {
++		ctx->bs->num_free_clusters--;
++	}
++}
++
+ static int
+ bs_load_replay_md_parse_page(struct spdk_bs_load_ctx *ctx, struct spdk_blob_md_page *page)
+ {
+-	struct spdk_blob_store *bs = ctx->bs;
+ 	struct spdk_blob_md_descriptor *desc;
+ 	size_t	cur_desc = 0;
+ 
+@@ -5544,11 +5556,7 @@ bs_load_replay_md_parse_page(struct spdk_bs_load_ctx *ctx, struct spdk_blob_md_p
+ 					 */
+ 					if (cluster_idx != 0) {
+ 						SPDK_NOTICELOG("Recover: cluster %" PRIu32 "\n", cluster_idx + j);
+-						spdk_bit_array_set(ctx->used_clusters, cluster_idx + j);
+-						if (bs->num_free_clusters == 0) {
+-							return -ENOSPC;
+-						}
+-						bs->num_free_clusters--;
++						bs_load_replay_cluster(ctx, cluster_idx + j);
+ 					}
+ 					cluster_count++;
+ 				}
+@@ -5578,11 +5586,7 @@ bs_load_replay_md_parse_page(struct spdk_bs_load_ctx *ctx, struct spdk_blob_md_p
+ 				 * in the used cluster map.
+ 				 */
+ 				if (cluster_idx != 0) {
+-					spdk_bit_array_set(ctx->used_clusters, cluster_idx);
+-					if (bs->num_free_clusters == 0) {
+-						return -ENOSPC;
+-					}
+-					bs->num_free_clusters--;
++					bs_load_replay_cluster(ctx, cluster_idx);
+ 				}
+ 				cluster_count++;
+ 			}

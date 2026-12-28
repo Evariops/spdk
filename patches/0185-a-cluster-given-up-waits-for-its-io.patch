@@ -1,0 +1,141 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index ff8e026..0721092 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -44,6 +44,8 @@ static int blob_remove_xattr(struct spdk_blob *blob, const char *name, bool inte
+ static void blob_write_extent_page(struct spdk_blob *blob, uint32_t extent, uint64_t cluster_num,
+ 				   struct spdk_blob_md_page *page, spdk_blob_op_complete cb_fn, void *cb_arg);
+ static void blob_freeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg);
++static int bs_drain_io(struct spdk_blob_store *bs, struct spdk_blob *blob,
++		       spdk_blob_op_complete cb_fn, void *cb_arg);
+ 
+ static void bs_shallow_copy_cluster_find_next(void *cb_arg);
+ 
+@@ -228,26 +230,44 @@ bs_freed_clusters_flushed(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ }
+ 
+ static void
+-bs_freed_clusters_flush(struct spdk_blob_store *bs)
++bs_freed_clusters_drained(void *arg, int bserrno)
+ {
++	struct spdk_blob_store *bs = arg;
+ 	struct spdk_bs_cpl cpl = { .type = SPDK_BS_CPL_TYPE_NONE };
+ 	spdk_bs_sequence_t *seq;
+ 	spdk_bs_batch_t *batch;
+ 
+-	if (!TAILQ_EMPTY(&bs->flushing_clusters) || TAILQ_EMPTY(&bs->freed_clusters)) {
+-		return;
+-	}
+ 	seq = bs_sequence_start_bs(bs->md_channel, &cpl);
+ 	if (seq == NULL) {
+ 		/* The poller comes back. */
++		TAILQ_CONCAT(&bs->freed_clusters, &bs->flushing_clusters, link);
+ 		return;
+ 	}
+-	TAILQ_SWAP(&bs->freed_clusters, &bs->flushing_clusters, bs_freed_cluster, link);
+ 	batch = bs_sequence_to_batch(seq, bs_freed_clusters_flushed, bs);
+-	bs_batch_flush_dev(batch);
++	if (bs->dev->flush != NULL) {
++		bs_batch_flush_dev(batch);
++	}
+ 	bs_batch_close(batch);
+ }
+ 
++/*
++ * Evariops 0185: the I/O sent to a cluster before it was given up may still be in flight: done once
++ * the cluster is another blob's, a write would be over that one's data, a read would return it. All
++ * that is in flight on the store ends first.
++ */
++static void
++bs_freed_clusters_flush(struct spdk_blob_store *bs)
++{
++	if (!TAILQ_EMPTY(&bs->flushing_clusters) || TAILQ_EMPTY(&bs->freed_clusters)) {
++		return;
++	}
++	if (bs_drain_io(bs, NULL, bs_freed_clusters_drained, bs) != 0) {
++		/* The poller comes back. */
++		return;
++	}
++	TAILQ_SWAP(&bs->freed_clusters, &bs->flushing_clusters, bs_freed_cluster, link);
++}
++
+ static int
+ bs_freed_clusters_poll(void *arg)
+ {
+@@ -259,14 +279,6 @@ bs_freed_clusters_poll(void *arg)
+ static void
+ bs_release_freed_cluster(struct spdk_blob_store *bs, struct bs_freed_cluster *freed)
+ {
+-	if (bs->dev->flush == NULL) {
+-		spdk_spin_lock(&bs->used_lock);
+-		bs_release_cluster(bs, freed->cluster);
+-		spdk_spin_unlock(&bs->used_lock);
+-		free(freed);
+-		return;
+-	}
+-
+ 	spdk_spin_lock(&bs->used_lock);
+ 	bs->num_freed_clusters++;
+ 	spdk_spin_unlock(&bs->used_lock);
+@@ -977,7 +989,8 @@ blob_io_drain(struct spdk_io_channel_iter *i)
+ 	uint32_t j;
+ 
+ 	for (j = 0; j < ch->bs->max_channel_ops; j++) {
+-		ctx->sets[j] = ch->req_mem[j].blob == ctx->blob;
++		ctx->sets[j] = ch->req_mem[j].blob != NULL &&
++			       (ctx->blob == NULL || ch->req_mem[j].blob == ctx->blob);
+ 		ctx->num_sets += ctx->sets[j];
+ 	}
+ 	if (ctx->num_sets == 0) {
+@@ -1039,17 +1052,17 @@ blob_io_cpl(struct spdk_io_channel_iter *i, int status)
+ 	free(ctx);
+ }
+ 
+-static void
+-blob_freeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg)
++/* Waits, on each channel, for what is in flight when it is reached: the I/O of a blob, which holds
++ * that to come, or that of the whole store. */
++static int
++bs_drain_io(struct spdk_blob_store *bs, struct spdk_blob *blob, spdk_blob_op_complete cb_fn,
++	    void *cb_arg)
+ {
+ 	struct freeze_io_ctx *ctx;
+ 
+-	blob_verify_md_op(blob);
+-
+-	ctx = calloc(1, sizeof(*ctx) + blob->bs->max_channel_ops * sizeof(ctx->sets[0]));
++	ctx = calloc(1, sizeof(*ctx) + bs->max_channel_ops * sizeof(ctx->sets[0]));
+ 	if (!ctx) {
+-		cb_fn(cb_arg, -ENOMEM);
+-		return;
++		return -ENOMEM;
+ 	}
+ 
+ 	ctx->cpl.type = SPDK_BS_CPL_TYPE_BS_BASIC;
+@@ -1057,10 +1070,23 @@ blob_freeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg
+ 	ctx->cpl.u.blob_basic.cb_arg = cb_arg;
+ 	ctx->blob = blob;
+ 
+-	/* Freeze I/O on blob */
+-	blob->frozen_refcnt++;
++	if (blob != NULL) {
++		/* Freeze I/O on blob */
++		blob->frozen_refcnt++;
++	}
++
++	spdk_for_each_channel(bs, blob_io_drain, ctx, blob_io_cpl);
++	return 0;
++}
++
++static void
++blob_freeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	blob_verify_md_op(blob);
+ 
+-	spdk_for_each_channel(blob->bs, blob_io_drain, ctx, blob_io_cpl);
++	if (bs_drain_io(blob->bs, blob, cb_fn, cb_arg) != 0) {
++		cb_fn(cb_arg, -ENOMEM);
++	}
+ }
+ 
+ static void

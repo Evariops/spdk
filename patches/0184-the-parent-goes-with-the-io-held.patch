@@ -1,0 +1,80 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 183912b..ff8e026 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -8214,6 +8214,8 @@ bs_inflate_blob_find_next(struct spdk_clone_snapshot_ctx *ctx)
+ 	}
+ }
+ 
++static void bs_inflate_blob_frozen(void *cb_arg, int bserrno);
++
+ static void
+ bs_inflate_blob_touch_next(void *cb_arg, int bserrno)
+ {
+@@ -8228,15 +8230,8 @@ bs_inflate_blob_touch_next(void *cb_arg, int bserrno)
+ 		return;
+ 	}
+ 
++	ctx->frozen = false;
+ 	bs_inflate_blob_find_next(ctx);
+-	if (ctx->step != NULL && ctx->step->cluster > 0 && ctx->cluster == _blob->active.num_clusters) {
+-		/* Evariops 0121: the steps before this one let discards and snapshots through. The
+-		 * parent goes once one pass over the whole blob, in one step, finds nothing to copy. */
+-		ctx->step->cluster = 0;
+-		ctx->cluster = 0;
+-		bs_inflate_blob_find_next(ctx);
+-	}
+-
+ 	if (ctx->cluster < _blob->active.num_clusters) {
+ 		if (ctx->step != NULL && ctx->step->copied == ctx->step->max_clusters) {
+ 			ctx->step->cluster = ctx->cluster;
+@@ -8247,11 +8242,10 @@ bs_inflate_blob_touch_next(void *cb_arg, int bserrno)
+ 			ctx->step->copied++;
+ 		}
+ 
++		/* Evariops 0184: this one again after that, when all it did was to wait for another
++		 * allocation of the channel. */
+ 		offset = bs_cluster_to_lba(_blob->bs, ctx->cluster);
+ 
+-		/* We may safely increment a cluster before copying */
+-		ctx->cluster++;
+-
+ 		/* Use a dummy 0B read as a context for cluster copy */
+ 		cpl.type = SPDK_BS_CPL_TYPE_BLOB_BASIC;
+ 		cpl.u.blob_basic.cb_fn = bs_inflate_blob_touch_next;
+@@ -8266,8 +8260,34 @@ bs_inflate_blob_touch_next(void *cb_arg, int bserrno)
+ 
+ 		bs_allocate_and_copy_cluster(_blob, ctx->channel, offset, op);
+ 	} else {
+-		bs_inflate_blob_done(ctx);
++		blob_freeze_io(_blob, bs_inflate_blob_frozen, ctx);
++	}
++}
++
++/*
++ * Evariops 0184: the parent goes with the I/O held, for all of it reads the blob's parent, and once
++ * a pass over the whole blob finds nothing to copy: a discard sent before the inflation, or before
++ * this step of it, may have given up a cluster behind it.
++ */
++static void
++bs_inflate_blob_frozen(void *cb_arg, int bserrno)
++{
++	struct spdk_clone_snapshot_ctx *ctx = cb_arg;
++	struct spdk_blob *_blob = ctx->original.blob;
++
++	if (bserrno != 0) {
++		bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
++		return;
++	}
++
++	ctx->frozen = true;
++	ctx->cluster = 0;
++	bs_inflate_blob_find_next(ctx);
++	if (ctx->cluster < _blob->active.num_clusters) {
++		blob_unfreeze_io(_blob, bs_inflate_blob_touch_next, ctx);
++		return;
+ 	}
++	bs_inflate_blob_done(ctx);
+ }
+ 
+ static void

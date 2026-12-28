@@ -1,0 +1,207 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 1f5393b..2bc40ba 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -955,12 +955,55 @@ blob_set_back_bs_dev(struct spdk_blob *blob, struct spdk_bs_dev *back_bs_dev,
+ struct freeze_io_ctx {
+ 	struct spdk_bs_cpl cpl;
+ 	struct spdk_blob *blob;
++
++	/* Evariops 0181: the I/O waited for, on the channel the iteration is at. */
++	struct spdk_io_channel_iter *iter;
++	TAILQ_ENTRY(freeze_io_ctx) link;
++	uint32_t num_sets;
++	bool sets[];	/* as in req_mem */
+ };
+ 
++/*
++ * Evariops 0181: what is in flight chose its place on the device, or the parent it reads, with the
++ * map as it was: a write allocating a cluster is about to insert it. Whoever holds the I/O to
++ * change that map waits for those to end. What a channel queued, or split, is not among them: it
++ * goes through the map again, and could wait for the freeze itself.
++ */
+ static void
+-blob_io_sync(struct spdk_io_channel_iter *i)
++blob_io_drain(struct spdk_io_channel_iter *i)
+ {
+-	spdk_for_each_channel_continue(i, 0);
++	struct spdk_bs_channel *ch = spdk_io_channel_get_ctx(spdk_io_channel_iter_get_channel(i));
++	struct freeze_io_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
++	uint32_t j;
++
++	for (j = 0; j < ch->bs->max_channel_ops; j++) {
++		ctx->sets[j] = ch->req_mem[j].blob == ctx->blob;
++		ctx->num_sets += ctx->sets[j];
++	}
++	if (ctx->num_sets == 0) {
++		spdk_for_each_channel_continue(i, 0);
++		return;
++	}
++	ctx->iter = i;
++	TAILQ_INSERT_TAIL(&ch->drains, ctx, link);
++}
++
++void
++bs_drains_set_ended(struct spdk_bs_request_set *set)
++{
++	struct spdk_bs_channel *ch = set->channel;
++	struct freeze_io_ctx *ctx, *tmp;
++
++	TAILQ_FOREACH_SAFE(ctx, &ch->drains, link, tmp) {
++		if (!ctx->sets[set - ch->req_mem]) {
++			continue;
++		}
++		ctx->sets[set - ch->req_mem] = false;
++		if (--ctx->num_sets == 0) {
++			TAILQ_REMOVE(&ch->drains, ctx, link);
++			spdk_for_each_channel_continue(ctx->iter, 0);
++		}
++	}
+ }
+ 
+ static void
+@@ -1003,7 +1046,7 @@ blob_freeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg
+ 
+ 	blob_verify_md_op(blob);
+ 
+-	ctx = calloc(1, sizeof(*ctx));
++	ctx = calloc(1, sizeof(*ctx) + blob->bs->max_channel_ops * sizeof(ctx->sets[0]));
+ 	if (!ctx) {
+ 		cb_fn(cb_arg, -ENOMEM);
+ 		return;
+@@ -1017,7 +1060,7 @@ blob_freeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg
+ 	/* Freeze I/O on blob */
+ 	blob->frozen_refcnt++;
+ 
+-	spdk_for_each_channel(blob->bs, blob_io_sync, ctx, blob_io_cpl);
++	spdk_for_each_channel(blob->bs, blob_io_drain, ctx, blob_io_cpl);
+ }
+ 
+ static void
+@@ -3879,6 +3922,7 @@ blob_request_submit_op_split(struct spdk_io_channel *ch, struct spdk_blob *blob,
+ 		cb_fn(cb_arg, -ENOMEM);
+ 		return;
+ 	}
++	seq->blob = NULL;	/* Evariops 0181: its parts are, one by one */
+ 
+ 	ctx->blob = blob;
+ 	ctx->channel = ch;
+@@ -4070,6 +4114,8 @@ blob_request_submit_op_single(struct spdk_io_channel *_ch, struct spdk_blob *blo
+ 				return;
+ 			}
+ 
++			ctx->seq->blob = blob;	/* Evariops 0181: till the map has lost the cluster */
++
+ 			if (blob->use_extent_table) {
+ 				ctx->extent_page = *bs_cluster_to_extent_page(blob, cluster_number);
+ 			}
+@@ -4475,6 +4521,7 @@ bs_channel_create(void *io_device, void *ctx_buf)
+ 	TAILQ_INIT(&channel->need_cluster_alloc);
+ 	TAILQ_INIT(&channel->queued_io);
+ 	TAILQ_INIT(&channel->pending_free_cluster);
++	TAILQ_INIT(&channel->drains);
+ 
+ 	RB_INIT(&channel->esnap_channels);
+ 
+@@ -4505,6 +4552,7 @@ bs_channel_destroy(void *io_device, void *ctx_buf)
+ 	spdk_free(channel->new_cluster_page);
+ 	spdk_free(channel->release_cluster_page);
+ 	assert(TAILQ_EMPTY(&channel->pending_free_cluster));
++	assert(TAILQ_EMPTY(&channel->drains));
+ 	channel->dev->destroy_channel(channel->dev, channel->dev_channel);
+ }
+ 
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index aee929f..381df4a 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -244,6 +244,8 @@ struct spdk_blob_store {
+ struct spdk_bs_channel {
+ 	struct spdk_bs_request_set	*req_mem;
+ 	TAILQ_HEAD(, spdk_bs_request_set) reqs;
++	/* Evariops 0181: who waits for what is in flight here, looked at as each ends */
++	TAILQ_HEAD(, freeze_io_ctx)	drains;
+ 
+ 	struct spdk_blob_store		*bs;
+ 
+@@ -481,6 +483,8 @@ SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_super_block) == 0x1000, "Invalid super
+ 
+ struct spdk_bs_dev *bs_create_zeroes_dev(void);
+ struct spdk_bs_dev *bs_create_blob_bs_dev(struct spdk_blob *blob);
++void bs_drains_set_ended(struct spdk_bs_request_set *set);
++
+ struct spdk_io_channel *blob_esnap_get_io_channel(struct spdk_io_channel *ch,
+ 		struct spdk_blob *blob);
+ bool blob_backed_with_zeroes_dev(struct spdk_blob *blob);
+diff --git a/lib/blob/request.c b/lib/blob/request.c
+index 61b0e79..d24f912 100644
+--- a/lib/blob/request.c
++++ b/lib/blob/request.c
+@@ -63,6 +63,11 @@ bs_request_set_complete(struct spdk_bs_request_set *set)
+ 	spdk_trace_record(TRACE_BLOB_REQ_SET_COMPLETE, 0, 0, (uintptr_t)&set->cb_args,
+ 			  (uintptr_t)set->cpl.u.blob_basic.cb_arg);
+ 
++	/* Evariops 0181 */
++	set->blob = NULL;
++	if (spdk_unlikely(!TAILQ_EMPTY(&set->channel->drains))) {
++		bs_drains_set_ended(set);
++	}
+ 	TAILQ_INSERT_TAIL(&set->channel->reqs, set, link);
+ 
+ 	bs_call_cpl(&cpl, bserrno);
+@@ -79,7 +84,7 @@ bs_sequence_completion(struct spdk_io_channel *channel, void *cb_arg, int bserrn
+ 
+ static inline spdk_bs_sequence_t *
+ bs_sequence_start(struct spdk_io_channel *_channel, struct spdk_bs_cpl *cpl,
+-		  struct spdk_io_channel *back_channel)
++		  struct spdk_io_channel *back_channel, struct spdk_blob *blob)
+ {
+ 	struct spdk_bs_channel		*channel;
+ 	struct spdk_bs_request_set	*set;
+@@ -99,6 +104,7 @@ bs_sequence_start(struct spdk_io_channel *_channel, struct spdk_bs_cpl *cpl,
+ 	set->bserrno = 0;
+ 	set->channel = channel;
+ 	set->back_channel = back_channel;
++	set->blob = blob;
+ 
+ 	set->cb_args.cb_fn = bs_sequence_completion;
+ 	set->cb_args.cb_arg = set;
+@@ -112,7 +118,7 @@ bs_sequence_start(struct spdk_io_channel *_channel, struct spdk_bs_cpl *cpl,
+ spdk_bs_sequence_t *
+ bs_sequence_start_bs(struct spdk_io_channel *_channel, struct spdk_bs_cpl *cpl)
+ {
+-	return bs_sequence_start(_channel, cpl, _channel);
++	return bs_sequence_start(_channel, cpl, _channel, NULL);
+ }
+ 
+ /* Use when performing IO on a blob. */
+@@ -137,7 +143,7 @@ bs_sequence_start_blob(struct spdk_io_channel *_channel, struct spdk_bs_cpl *cpl
+ 			return NULL;
+ 		}
+ 	}
+-	return bs_sequence_start(_channel, cpl, esnap_ch);
++	return bs_sequence_start(_channel, cpl, esnap_ch, blob);
+ }
+ 
+ void
+@@ -361,6 +367,7 @@ bs_batch_open(struct spdk_io_channel *_channel, struct spdk_bs_cpl *cpl, struct
+ 	set->bserrno = 0;
+ 	set->channel = channel;
+ 	set->back_channel = back_channel;
++	set->blob = blob;
+ 
+ 	set->u.batch.cb_fn = NULL;
+ 	set->u.batch.cb_arg = NULL;
+diff --git a/lib/blob/request.h b/lib/blob/request.h
+index edc2cf4..aea8fe1 100644
+--- a/lib/blob/request.h
++++ b/lib/blob/request.h
+@@ -95,6 +95,8 @@ struct spdk_bs_request_set {
+ 	 * is an esnap clone, back_channel == spdk_io_channel_get_ctx(set->channel).
+ 	 */
+ 	struct spdk_io_channel		*back_channel;
++	/* Evariops 0181: the blob whose map the I/O in flight went through, NULL for any other. */
++	struct spdk_blob		*blob;
+ 
+ 	struct spdk_bs_dev_cb_args	cb_args;
+ 

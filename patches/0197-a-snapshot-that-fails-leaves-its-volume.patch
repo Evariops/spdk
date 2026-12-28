@@ -1,0 +1,194 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 6ff5cfd..e74eaa7 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -7853,6 +7853,7 @@ struct spdk_clone_snapshot_ctx {
+ 		spdk_blob_id id;
+ 		struct spdk_blob *blob;
+ 		bool md_ro;
++		struct blob_kept_parent parent;	/* Evariops 0197 */
+ 	} original;
+ 	struct {
+ 		spdk_blob_id id;
+@@ -8003,6 +8004,51 @@ bs_snapshot_copy_xattr(struct spdk_blob *toblob, struct spdk_blob *fromblob, con
+ 	return 0;
+ }
+ 
++/* The snapshot has nothing any more. With an error, the device may have the volume as its clone: what
++ * the device has of the snapshot stays, and the next load sorts it out. */
++static void
++bs_snapshot_undone(void *cb_arg, int bserrno)
++{
++	struct spdk_clone_snapshot_ctx *ctx = cb_arg;
++	struct spdk_blob *newblob = ctx->new.blob;
++
++	newblob->back_bs_dev = bs_create_zeroes_dev();
++	newblob->parent_id = SPDK_BLOBID_INVALID;
++	if (bserrno == 0) {
++		blob_remove_xattr(newblob, BLOB_SNAPSHOT, true);
++		blob_remove_xattr(newblob, BLOB_EXTERNAL_SNAPSHOT_ID, true);
++		newblob->invalid_flags &= ~SPDK_BLOB_EXTERNAL_SNAPSHOT;
++		blob_set_thin_provision(newblob);
++	} else {
++		newblob->state = SPDK_BLOB_STATE_CLEAN;
++	}
++	bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
++}
++
++/*
++ * Evariops 0197: the volume is what it was. It kept the snapshot as its parent, or lost the parent it
++ * had: closed, the snapshot took with it the device they shared.
++ */
++static void
++bs_snapshot_undo(struct spdk_clone_snapshot_ctx *ctx, int bserrno, bool root_written)
++{
++	struct spdk_blob *origblob = ctx->original.blob;
++	struct spdk_blob *newblob = ctx->new.blob;
++
++	ctx->bserrno = bserrno;
++	bs_snapshot_swap_cluster_maps(newblob, origblob);
++	if (origblob->parent_id == newblob->id) {
++		/* not destroyed: it would close the snapshot */
++		free(SPDK_CONTAINEROF(origblob->back_bs_dev, struct spdk_blob_bs_dev, bs_dev));
++		blob_parent_restore(origblob, &ctx->original.parent);
++	}
++	if (root_written) {
++		blob_sync_md(origblob, bs_snapshot_undone, ctx);
++	} else {
++		bs_snapshot_undone(ctx, 0);
++	}
++}
++
+ static void
+ bs_snapshot_origblob_sync_cpl(void *cb_arg, int bserrno)
+ {
+@@ -8011,15 +8057,18 @@ bs_snapshot_origblob_sync_cpl(void *cb_arg, int bserrno)
+ 	struct spdk_blob *newblob = ctx->new.blob;
+ 
+ 	if (bserrno != 0) {
+-		bs_snapshot_swap_cluster_maps(newblob, origblob);
+-		if (blob_is_esnap_clone(newblob)) {
+-			bs_snapshot_copy_xattr(origblob, newblob, BLOB_EXTERNAL_SNAPSHOT_ID);
+-			origblob->invalid_flags |= SPDK_BLOB_EXTERNAL_SNAPSHOT;
+-		}
+-		bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
++		/* short of memory, it did not reach the root page */
++		bs_snapshot_undo(ctx, bserrno, bserrno != -ENOMEM);
+ 		return;
+ 	}
+ 
++	/* The snapshot takes the place of the volume among the clones of its parent. */
++	origblob->parent_id = ctx->original.parent.id;
++	bs_blob_list_remove(origblob);
++	origblob->parent_id = newblob->id;
++	bs_blob_list_add(newblob);
++	blob_parent_forget(&ctx->original.parent);
++
+ 	/* Remove metadata descriptor SNAPSHOT_IN_PROGRESS */
+ 	bserrno = blob_remove_xattr(newblob, SNAPSHOT_IN_PROGRESS, true);
+ 	if (bserrno != 0) {
+@@ -8041,70 +8090,35 @@ bs_snapshot_newblob_sync_cpl(void *cb_arg, int bserrno)
+ 	struct spdk_clone_snapshot_ctx *ctx = (struct spdk_clone_snapshot_ctx *)cb_arg;
+ 	struct spdk_blob *origblob = ctx->original.blob;
+ 	struct spdk_blob *newblob = ctx->new.blob;
++	struct spdk_bs_dev *back_bs_dev;
+ 
+ 	if (bserrno != 0) {
+-		/* return cluster map back to original */
+-		bs_snapshot_swap_cluster_maps(newblob, origblob);
+-
+-		/* Newblob md sync failed. Valid clusters are only present in origblob.
+-		 * Since I/O is frozen on origblob, not changes to zeroed out cluster map should have occurred.
+-		 * Newblob needs to be reverted to thin_provisioned state at creation to properly close. */
+-		blob_set_thin_provision(newblob);
+-		assert(spdk_mem_all_zero(newblob->active.clusters,
+-					 newblob->active.num_clusters * sizeof(*newblob->active.clusters)));
+-		assert(spdk_mem_all_zero(newblob->active.extent_pages,
+-					 newblob->active.num_extent_pages * sizeof(*newblob->active.extent_pages)));
++		bs_snapshot_undo(ctx, bserrno, false);
++		return;
++	}
+ 
+-		bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
++	/* Create new back_bs_dev for snapshot */
++	back_bs_dev = bs_create_blob_bs_dev(newblob);
++	if (back_bs_dev == NULL) {
++		bs_snapshot_undo(ctx, -ENOMEM, false);
+ 		return;
+ 	}
+ 
++	blob_parent_keep(origblob, &ctx->original.parent);
++	origblob->invalid_flags &= ~SPDK_BLOB_EXTERNAL_SNAPSHOT;
++	origblob->back_bs_dev = back_bs_dev;
++	origblob->parent_id = newblob->id;
++
+ 	/* Set internal xattr for snapshot id */
+ 	bserrno = blob_set_xattr(origblob, BLOB_SNAPSHOT, &newblob->id, sizeof(spdk_blob_id), true);
+ 	if (bserrno != 0) {
+-		/* return cluster map back to original */
+-		bs_snapshot_swap_cluster_maps(newblob, origblob);
+-		blob_set_thin_provision(newblob);
+-		bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
++		bs_snapshot_undo(ctx, bserrno, false);
+ 		return;
+ 	}
+ 
+-	/* Create new back_bs_dev for snapshot */
+-	origblob->back_bs_dev = bs_create_blob_bs_dev(newblob);
+-	if (origblob->back_bs_dev == NULL) {
+-		/* return cluster map back to original */
+-		bs_snapshot_swap_cluster_maps(newblob, origblob);
+-		blob_set_thin_provision(newblob);
+-		bs_clone_snapshot_newblob_cleanup(ctx, -EINVAL);
+-		return;
+-	}
+-
+-	/* Remove the xattr that references an external snapshot */
+-	if (blob_is_esnap_clone(origblob)) {
+-		origblob->invalid_flags &= ~SPDK_BLOB_EXTERNAL_SNAPSHOT;
+-		bserrno = blob_remove_xattr(origblob, BLOB_EXTERNAL_SNAPSHOT_ID, true);
+-		if (bserrno != 0) {
+-			if (bserrno == -ENOENT) {
+-				SPDK_ERRLOG("blob 0x%" PRIx64 " has no " BLOB_EXTERNAL_SNAPSHOT_ID
+-					    " xattr to remove\n", origblob->id);
+-				assert(false);
+-			} else {
+-				/* return cluster map back to original */
+-				bs_snapshot_swap_cluster_maps(newblob, origblob);
+-				blob_set_thin_provision(newblob);
+-				bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
+-				return;
+-			}
+-		}
+-	}
+-
+-	bs_blob_list_remove(origblob);
+-	origblob->parent_id = newblob->id;
+ 	/* set clone blob as thin provisioned */
+ 	blob_set_thin_provision(origblob);
+ 
+-	bs_blob_list_add(newblob);
+-
+ 	/* sync clone metadata */
+ 	spdk_blob_sync_md(origblob, bs_snapshot_origblob_sync_cpl, ctx);
+ }
+@@ -8144,7 +8158,8 @@ bs_snapshot_freeze_cpl(void *cb_arg, int rc)
+ 	case SPDK_BLOBID_EXTERNAL_SNAPSHOT:
+ 		bserrno = bs_snapshot_copy_xattr(newblob, origblob, BLOB_EXTERNAL_SNAPSHOT_ID);
+ 		if (bserrno != 0) {
+-			bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
++			ctx->bserrno = bserrno;
++			bs_snapshot_undone(ctx, 0);
+ 			return;
+ 		}
+ 		break;
+@@ -8155,7 +8170,8 @@ bs_snapshot_freeze_cpl(void *cb_arg, int rc)
+ 		bserrno = blob_set_xattr(newblob, BLOB_SNAPSHOT,
+ 					 &origblob->parent_id, sizeof(spdk_blob_id), true);
+ 		if (bserrno != 0) {
+-			bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
++			ctx->bserrno = bserrno;
++			bs_snapshot_undone(ctx, 0);
+ 			return;
+ 		}
+ 	}

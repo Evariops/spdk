@@ -1,0 +1,30 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 9f55ff8..c480a7a 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -8386,6 +8386,12 @@ bs_clone_newblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 	struct spdk_clone_snapshot_ctx *ctx = (struct spdk_clone_snapshot_ctx *)cb_arg;
+ 	struct spdk_blob *clone = _blob;
+ 
++	/* Evariops 0199 */
++	if (bserrno != 0) {
++		bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
++		return;
++	}
++
+ 	ctx->new.blob = clone;
+ 	bs_blob_list_add(clone);
+ 
+@@ -8397,6 +8403,12 @@ bs_clone_newblob_create_cpl(void *cb_arg, spdk_blob_id blobid, int bserrno)
+ {
+ 	struct spdk_clone_snapshot_ctx *ctx = (struct spdk_clone_snapshot_ctx *)cb_arg;
+ 
++	/* Evariops 0199: no page left for its metadata, say. There is no blob to open. */
++	if (bserrno != 0) {
++		bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
++		return;
++	}
++
+ 	ctx->cpl.u.blobid.blobid = blobid;
+ 	spdk_bs_open_blob(ctx->original.blob->bs, blobid, bs_clone_newblob_open_cpl, ctx);
+ }

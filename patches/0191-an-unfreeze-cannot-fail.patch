@@ -1,0 +1,105 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 4dfbff1..8f8a4dd 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -44,6 +44,7 @@ static int blob_remove_xattr(struct spdk_blob *blob, const char *name, bool inte
+ static void blob_write_extent_page(struct spdk_blob *blob, uint32_t extent, uint64_t cluster_num,
+ 				   struct spdk_blob_md_page *page, spdk_blob_op_complete cb_fn, void *cb_arg);
+ static void blob_freeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg);
++static void blob_freezes_free(struct spdk_blob *blob);
+ static int bs_drain_io(struct spdk_blob_store *bs, struct spdk_blob *blob,
+ 		       spdk_blob_op_complete cb_fn, void *cb_arg);
+ 
+@@ -531,6 +532,7 @@ blob_alloc(struct spdk_blob_store *bs, spdk_blob_id id)
+ 	TAILQ_INIT(&blob->persists_to_complete);
+ 	TAILQ_INIT(&blob->cluster_op_queue);
+ 	TAILQ_INIT(&blob->extent_page_writes);
++	TAILQ_INIT(&blob->freezes);
+ 	RB_INIT(&blob->lost_clusters);
+ 
+ 	return blob;
+@@ -843,6 +845,7 @@ blob_free(struct spdk_blob *blob)
+ 	assert(TAILQ_EMPTY(&blob->persists_to_complete));
+ 	assert(TAILQ_EMPTY(&blob->cluster_op_queue));
+ 
++	blob_freezes_free(blob);
+ 	free(blob->active.extent_pages);
+ 	free(blob->active.clusters);
+ 	free(blob->active.pages);
+@@ -1051,6 +1054,29 @@ blob_io_cpl(struct spdk_io_channel_iter *i, int status)
+ 	free(ctx);
+ }
+ 
++/* Evariops 0191: what the freeze took is kept for the unfreeze, which cannot fail: refused for want
++ * of memory, it left the I/O of the volume held for good. */
++static void
++blob_io_frozen(struct spdk_io_channel_iter *i, int status)
++{
++	struct freeze_io_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
++
++	TAILQ_INSERT_TAIL(&ctx->blob->freezes, ctx, link);
++	ctx->cpl.u.blob_basic.cb_fn(ctx->cpl.u.blob_basic.cb_arg, 0);
++}
++
++/* A blob goes with those never undone: a snapshot deletion that failed leaves its clone held. */
++static void
++blob_freezes_free(struct spdk_blob *blob)
++{
++	struct freeze_io_ctx *ctx;
++
++	while ((ctx = TAILQ_FIRST(&blob->freezes)) != NULL) {
++		TAILQ_REMOVE(&blob->freezes, ctx, link);
++		free(ctx);
++	}
++}
++
+ /* Waits, on each channel, for what is in flight when it is reached: the I/O of a blob, which holds
+  * that to come, or that of the whole store. */
+ static int
+@@ -1074,7 +1100,7 @@ bs_drain_io(struct spdk_blob_store *bs, struct spdk_blob *blob, spdk_blob_op_com
+ 		blob->frozen_refcnt++;
+ 	}
+ 
+-	spdk_for_each_channel(bs, blob_io_drain, ctx, blob_io_cpl);
++	spdk_for_each_channel(bs, blob_io_drain, ctx, blob != NULL ? blob_io_frozen : blob_io_cpl);
+ 	return 0;
+ }
+ 
+@@ -1091,22 +1117,15 @@ blob_freeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg
+ static void
+ blob_unfreeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+-	struct freeze_io_ctx *ctx;
++	struct freeze_io_ctx *ctx = TAILQ_FIRST(&blob->freezes);
+ 
+ 	blob_verify_md_op(blob);
+ 
+-	ctx = calloc(1, sizeof(*ctx));
+-	if (!ctx) {
+-		cb_fn(cb_arg, -ENOMEM);
+-		return;
+-	}
++	assert(blob->frozen_refcnt > 0 && ctx != NULL);
+ 
+-	ctx->cpl.type = SPDK_BS_CPL_TYPE_BS_BASIC;
++	TAILQ_REMOVE(&blob->freezes, ctx, link);
+ 	ctx->cpl.u.blob_basic.cb_fn = cb_fn;
+ 	ctx->cpl.u.blob_basic.cb_arg = cb_arg;
+-	ctx->blob = blob;
+-
+-	assert(blob->frozen_refcnt > 0);
+ 
+ 	blob->frozen_refcnt--;
+ 
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index 57e7384..08b3373 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -156,6 +156,7 @@ struct spdk_blob {
+ 	RB_ENTRY(spdk_blob) link;
+ 
+ 	uint32_t frozen_refcnt;
++	TAILQ_HEAD(, freeze_io_ctx) freezes;	/* those in effect */
+ 	bool locked_operation_in_progress;
+ 	enum blob_clear_method clear_method;
+ 	bool extent_rle_found;

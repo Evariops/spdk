@@ -1,0 +1,50 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 42a8429..b7686b9 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -7616,6 +7616,7 @@ struct spdk_clone_snapshot_ctx {
+ 
+ 	/* Current cluster for inflate operation */
+ 	uint64_t cluster;
++	bool touched;	/* its copy was asked for */
+ 
+ 	/* For inflation force allocation of all unallocated clusters and remove
+ 	 * thin-provisioning. Otherwise only decouple parent and keep clone thin. */
+@@ -8327,7 +8328,7 @@ bs_inflate_blob_touch_next(void *cb_arg, int bserrno)
+ 	struct spdk_blob *_blob = ctx->original.blob;
+ 	struct spdk_bs_cpl cpl;
+ 	spdk_bs_user_op_t *op;
+-	uint64_t offset;
++	uint64_t offset, cluster = ctx->cluster;
+ 
+ 	if (bserrno != 0) {
+ 		bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
+@@ -8336,15 +8337,17 @@ bs_inflate_blob_touch_next(void *cb_arg, int bserrno)
+ 
+ 	ctx->frozen = false;
+ 	bs_inflate_blob_find_next(ctx);
++	/* Evariops 0194: once it is behind, not each time it is tried */
++	if (ctx->step != NULL && ctx->touched && ctx->cluster != cluster) {
++		ctx->step->copied++;
++	}
++	ctx->touched = false;
+ 	if (ctx->cluster < _blob->active.num_clusters) {
+ 		if (ctx->step != NULL && ctx->step->copied == ctx->step->max_clusters) {
+ 			ctx->step->cluster = ctx->cluster;
+ 			bs_clone_snapshot_origblob_cleanup(ctx, 0);
+ 			return;
+ 		}
+-		if (ctx->step != NULL) {
+-			ctx->step->copied++;
+-		}
+ 
+ 		/* Evariops 0184: this one again after that, when all it did was to wait for another
+ 		 * allocation of the channel. */
+@@ -8362,6 +8365,7 @@ bs_inflate_blob_touch_next(void *cb_arg, int bserrno)
+ 			return;
+ 		}
+ 
++		ctx->touched = true;
+ 		bs_allocate_and_copy_cluster(_blob, ctx->channel, offset, op);
+ 	} else {
+ 		blob_freeze_io(_blob, bs_inflate_blob_frozen, ctx);

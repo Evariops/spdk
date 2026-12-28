@@ -1,0 +1,18 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index e74eaa7..9f55ff8 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -5532,6 +5532,13 @@ bs_load_used_blobids_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	struct spdk_bs_load_ctx *ctx = cb_arg;
+ 	int rc;
+ 
++	/* Evariops 0198: the load fails in the end all the same, but nobody was left to free the store,
++	 * and its device stayed claimed. */
++	if (bserrno != 0) {
++		bs_load_ctx_fail(ctx, bserrno);
++		return;
++	}
++
+ 	/* The type must be correct */
+ 	assert(ctx->mask->type == SPDK_MD_MASK_TYPE_USED_BLOBIDS);
+ 

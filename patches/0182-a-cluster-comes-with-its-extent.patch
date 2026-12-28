@@ -1,0 +1,229 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 2bc40ba..75293e0 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -29,7 +29,7 @@
+ static int bs_register_md_thread(struct spdk_blob_store *bs);
+ static int bs_unregister_md_thread(struct spdk_blob_store *bs);
+ static void blob_close_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno);
+-static void blob_insert_cluster_on_md_thread(struct spdk_blob *blob, uint32_t cluster_num,
++static int blob_insert_cluster_on_md_thread(struct spdk_blob *blob, uint32_t cluster_num,
+ 		uint64_t cluster, uint32_t extent, struct spdk_blob_md_page *page,
+ 		spdk_blob_op_complete cb_fn, void *cb_arg);
+ static void blob_free_cluster_on_md_thread(struct spdk_blob *blob, uint32_t cluster_num,
+@@ -1808,11 +1808,30 @@ blob_serialize_extents_rle(const struct spdk_blob *blob,
+ 	return 0;
+ }
+ 
++struct spdk_blob_cluster_op_ctx {
++	struct spdk_thread	*thread;
++	struct spdk_blob	*blob;
++	uint32_t		cluster_num;	/* cluster index in blob */
++	uint32_t		cluster;	/* cluster on disk */
++	uint32_t		extent_page;	/* extent page on disk */
++	struct spdk_blob_md_page *page; /* preallocated extent page */
++	struct bs_freed_cluster	*freed;		/* Evariops 0102: a release, while it is this ctx's */
++	bool			inserting;	/* Evariops 0182: in the extent page, not yet the map */
++	int			rc;
++	spdk_blob_op_complete	cb_fn;
++	void			*cb_arg;
++
++	/* for serializing concurrent cluster alloc/release operations on the same extent page */
++	spdk_msg_fn		msg_fn;
++	TAILQ_ENTRY(spdk_blob_cluster_op_ctx) link;
++};
++
+ static void
+ blob_serialize_extent_page(const struct spdk_blob *blob,
+ 			   uint64_t cluster, struct spdk_blob_md_page *page)
+ {
+ 	struct spdk_blob_md_descriptor_extent_page *desc_extent;
++	struct spdk_blob_cluster_op_ctx *op;
+ 	uint64_t i, extent_idx;
+ 	uint64_t lba, lba_per_cluster;
+ 	uint64_t start_cluster_idx = (cluster / SPDK_EXTENTS_PER_EP) * SPDK_EXTENTS_PER_EP;
+@@ -1831,6 +1850,11 @@ blob_serialize_extent_page(const struct spdk_blob *blob,
+ 			break;
+ 		}
+ 	}
++	TAILQ_FOREACH(op, &blob->cluster_op_queue, link) {
++		if (op->inserting && op->cluster_num - start_cluster_idx < extent_idx) {
++			desc_extent->cluster_idx[op->cluster_num - start_cluster_idx] = op->cluster;
++		}
++	}
+ 	desc_extent->length = sizeof(desc_extent->start_cluster_idx) +
+ 			      sizeof(desc_extent->cluster_idx[0]) * extent_idx;
+ }
+@@ -3489,8 +3513,7 @@ blob_insert_cluster_cpl(void *cb_arg, int bserrno)
+ 			blob_insert_cluster_clear(ctx);
+ 			return;
+ 		}
+-
+-		blob_insert_cluster_revert(ctx);
++		/* Evariops 0182: the extent may point at the cluster: it stays out of the pool. */
+ 	}
+ 
+ 	bs_sequence_finish(ctx->seq, bserrno);
+@@ -3502,17 +3525,16 @@ blob_new_cluster_durable(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
+ 	uint32_t cluster_number;
+ 
+-	if (bserrno) {
++	if (bserrno == 0) {
++		cluster_number = bs_io_unit_to_cluster(ctx->blob->bs, ctx->io_unit);
++		bserrno = blob_insert_cluster_on_md_thread(ctx->blob, cluster_number, ctx->new_cluster,
++				ctx->new_extent_page, ctx->new_cluster_page, blob_insert_cluster_cpl, ctx);
++	}
++	if (bserrno != 0) {
+ 		/* Evariops 0101: the cluster was never handed to the blob, it goes back to the pool. */
+ 		blob_insert_cluster_revert(ctx);
+ 		bs_sequence_finish(seq, bserrno);
+-		return;
+ 	}
+-
+-	cluster_number = bs_io_unit_to_cluster(ctx->blob->bs, ctx->io_unit);
+-
+-	blob_insert_cluster_on_md_thread(ctx->blob, cluster_number, ctx->new_cluster,
+-					 ctx->new_extent_page, ctx->new_cluster_page, blob_insert_cluster_cpl, ctx);
+ }
+ 
+ static void
+@@ -9967,23 +9989,6 @@ spdk_blob_sync_md(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_
+ 
+ /* END spdk_blob_sync_md */
+ 
+-struct spdk_blob_cluster_op_ctx {
+-	struct spdk_thread	*thread;
+-	struct spdk_blob	*blob;
+-	uint32_t		cluster_num;	/* cluster index in blob */
+-	uint32_t		cluster;	/* cluster on disk */
+-	uint32_t		extent_page;	/* extent page on disk */
+-	struct spdk_blob_md_page *page; /* preallocated extent page */
+-	struct bs_freed_cluster	*freed;		/* Evariops 0102: a release, while it is this ctx's */
+-	int			rc;
+-	spdk_blob_op_complete	cb_fn;
+-	void			*cb_arg;
+-
+-	/* for serializing concurrent cluster alloc/release operations on the same extent page */
+-	spdk_msg_fn		msg_fn;
+-	TAILQ_ENTRY(spdk_blob_cluster_op_ctx) link;
+-};
+-
+ static void
+ blob_op_cluster_msg_cpl(void *arg)
+ {
+@@ -10079,16 +10084,49 @@ blob_op_cluster_msg_cb(void *arg, int bserrno)
+ 	spdk_thread_send_msg(ctx->thread, blob_op_cluster_msg_cpl, ctx);
+ }
+ 
++/*
++ * Evariops 0182: the cluster is the blob's once its extent is written, not before: a write that
++ * found it in the map was acknowledged, and flushed, while the extent was still to come. One that
++ * could not be written may be on the device all the same: nobody gets that cluster before a load
++ * reads it.
++ */
++static void
++blob_insert_cluster_written(void *arg, int bserrno)
++{
++	struct spdk_blob_cluster_op_ctx *ctx = arg;
++
++	if (bserrno == 0) {
++		blob_insert_cluster(ctx->blob, ctx->cluster_num, ctx->cluster);
++	} else {
++		if (!ctx->blob->use_extent_table) {
++			ctx->blob->active.clusters[ctx->cluster_num] = 0;
++			ctx->blob->active.num_allocated_clusters--;
++		}
++		SPDK_ERRLOG("Blob 0x%" PRIx64 ": the extent of cluster %" PRIu32 " could not be written (%s), "
++			    "device cluster %" PRIu32 " is out of use until the next load\n", ctx->blob->id,
++			    ctx->cluster_num, spdk_strerror(-bserrno), ctx->cluster);
++		ctx->blob->bs->replay_at_load = true;
++	}
++	blob_op_cluster_msg_cb(ctx, bserrno);
++}
++
+ static void
+ blob_insert_new_ep_cb(void *arg, int bserrno)
+ {
+ 	struct spdk_blob_cluster_op_ctx *ctx = arg;
+-	uint32_t *extent_page;
+ 
+-	extent_page = bs_cluster_to_extent_page(ctx->blob, ctx->cluster_num);
+-	*extent_page = ctx->extent_page;
++	/* Evariops 0182: the table on the device may lack the page too, when the sync that was to
++	 * write it failed. */
++	if (bserrno != 0 || (ctx->extent_page == 0 && ctx->blob->state != SPDK_BLOB_STATE_DIRTY)) {
++		blob_insert_cluster_written(ctx, bserrno);
++		return;
++	}
++
++	if (ctx->extent_page != 0) {
++		*bs_cluster_to_extent_page(ctx->blob, ctx->cluster_num) = ctx->extent_page;
++	}
+ 	ctx->blob->state = SPDK_BLOB_STATE_DIRTY;
+-	blob_sync_md(ctx->blob, blob_op_cluster_msg_cb, ctx);
++	blob_sync_md(ctx->blob, blob_insert_cluster_written, ctx);
+ }
+ 
+ struct spdk_blob_write_extent_page_ctx {
+@@ -10209,21 +10247,22 @@ blob_insert_cluster_msg(void *arg)
+ {
+ 	struct spdk_blob_cluster_op_ctx *ctx = arg;
+ 	uint32_t *extent_page;
+-	int rc;
+ 
+-	rc = blob_insert_cluster(ctx->blob, ctx->cluster_num, ctx->cluster);
+-	if (rc != 0) {
+-		blob_op_cluster_msg_cb(ctx, rc);
++	if (ctx->blob->active.clusters[ctx->cluster_num] != 0) {
++		blob_op_cluster_msg_cb(ctx, -EEXIST);
+ 		return;
+ 	}
+ 
+ 	if (ctx->blob->use_extent_table == false) {
+-		/* Extent table is not used, proceed with sync of md that will only use extents_rle. */
++		/* Extent table is not used, proceed with sync of md that will only use extents_rle:
++		 * those of the map. */
++		blob_insert_cluster(ctx->blob, ctx->cluster_num, ctx->cluster);
+ 		ctx->blob->state = SPDK_BLOB_STATE_DIRTY;
+-		blob_sync_md(ctx->blob, blob_op_cluster_msg_cb, ctx);
++		blob_sync_md(ctx->blob, blob_insert_cluster_written, ctx);
+ 		return;
+ 	}
+ 
++	ctx->inserting = true;
+ 	extent_page = bs_cluster_to_extent_page(ctx->blob, ctx->cluster_num);
+ 	if (*extent_page == 0) {
+ 		/* Extent page requires allocation.
+@@ -10246,11 +10285,11 @@ blob_insert_cluster_msg(void *arg)
+ 		/* Extent page already allocated.
+ 		 * Every cluster allocation, requires just an update of single extent page. */
+ 		blob_write_extent_page(ctx->blob, *extent_page, ctx->cluster_num, ctx->page,
+-				       blob_op_cluster_msg_cb, ctx);
++				       blob_insert_new_ep_cb, ctx);
+ 	}
+ }
+ 
+-static void
++static int
+ blob_insert_cluster_on_md_thread(struct spdk_blob *blob, uint32_t cluster_num,
+ 				 uint64_t cluster, uint32_t extent_page, struct spdk_blob_md_page *page,
+ 				 spdk_blob_op_complete cb_fn, void *cb_arg)
+@@ -10259,8 +10298,7 @@ blob_insert_cluster_on_md_thread(struct spdk_blob *blob, uint32_t cluster_num,
+ 
+ 	ctx = calloc(1, sizeof(*ctx));
+ 	if (ctx == NULL) {
+-		cb_fn(cb_arg, -ENOMEM);
+-		return;
++		return -ENOMEM;
+ 	}
+ 
+ 	ctx->thread = spdk_get_thread();
+@@ -10274,6 +10312,7 @@ blob_insert_cluster_on_md_thread(struct spdk_blob *blob, uint32_t cluster_num,
+ 	ctx->msg_fn = blob_insert_cluster_msg;
+ 
+ 	spdk_thread_send_msg(blob->bs->md_thread, _blob_cluster_op, ctx);
++	return 0;
+ }
+ 
+ /* Evariops 0004: cluster relocation primitives. The caller drives the sequence:

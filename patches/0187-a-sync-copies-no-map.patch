@@ -1,0 +1,96 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 6ef0d74..7d9d6b9 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -843,9 +843,7 @@ blob_free(struct spdk_blob *blob)
+ 	assert(TAILQ_EMPTY(&blob->cluster_op_queue));
+ 
+ 	free(blob->active.extent_pages);
+-	free(blob->clean.extent_pages);
+ 	free(blob->active.clusters);
+-	free(blob->clean.clusters);
+ 	free(blob->active.pages);
+ 	free(blob->clean.pages);
+ 
+@@ -1117,59 +1115,26 @@ blob_unfreeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_a
+ static int
+ blob_mark_clean(struct spdk_blob *blob)
+ {
+-	uint32_t *extent_pages = NULL;
+-	uint64_t *clusters = NULL;
+ 	uint32_t *pages = NULL;
+ 
+ 	assert(blob != NULL);
+ 
+-	if (blob->active.num_extent_pages) {
+-		assert(blob->active.extent_pages);
+-		extent_pages = calloc(blob->active.num_extent_pages, sizeof(*blob->active.extent_pages));
+-		if (!extent_pages) {
+-			return -ENOMEM;
+-		}
+-		memcpy(extent_pages, blob->active.extent_pages,
+-		       blob->active.num_extent_pages * sizeof(*extent_pages));
+-	}
+-
+-	if (blob->active.num_clusters) {
+-		assert(blob->active.clusters);
+-		clusters = calloc(blob->active.num_clusters, sizeof(*blob->active.clusters));
+-		if (!clusters) {
+-			free(extent_pages);
+-			return -ENOMEM;
+-		}
+-		memcpy(clusters, blob->active.clusters, blob->active.num_clusters * sizeof(*blob->active.clusters));
+-	}
+-
+ 	if (blob->active.num_pages) {
+ 		assert(blob->active.pages);
+ 		pages = calloc(blob->active.num_pages, sizeof(*blob->active.pages));
+ 		if (!pages) {
+-			free(extent_pages);
+-			free(clusters);
+ 			return -ENOMEM;
+ 		}
+ 		memcpy(pages, blob->active.pages, blob->active.num_pages * sizeof(*blob->active.pages));
+ 	}
+ 
+-	free(blob->clean.extent_pages);
+-	free(blob->clean.clusters);
+ 	free(blob->clean.pages);
+ 
+ 	blob->clean.num_extent_pages = blob->active.num_extent_pages;
+-	blob->clean.extent_pages = blob->active.extent_pages;
+ 	blob->clean.num_clusters = blob->active.num_clusters;
+-	blob->clean.clusters = blob->active.clusters;
+ 	blob->clean.num_allocated_clusters = blob->active.num_allocated_clusters;
+ 	blob->clean.num_pages = blob->active.num_pages;
+ 	blob->clean.pages = blob->active.pages;
+-
+-	/* Evariops 0141: the I/O of every thread reads the first two meanwhile, and has to find in
+-	 * them what was copied above. */
+-	__atomic_store_n(&blob->active.extent_pages, extent_pages, __ATOMIC_RELEASE);
+-	__atomic_store_n(&blob->active.clusters, clusters, __ATOMIC_RELEASE);
+ 	blob->active.pages = pages;
+ 
+ 	/* If the metadata was dirtied again while the metadata was being written to disk,
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index 87f1d27..734bbb2 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -131,6 +131,8 @@ struct spdk_blob {
+ 	 * that matches the last known data on disk (clean).
+ 	 * The other (active) is the current data. Syncing
+ 	 * a blob makes the clean match the active.
++	 * Evariops 0187: but for its clusters and extent_pages, which nobody reads and which
++	 * stay NULL. Copying them took 80 MB for each sync of 10 TiB.
+ 	 */
+ 	struct spdk_blob_mut_data	clean;
+ 	struct spdk_blob_mut_data	active;
+@@ -635,7 +637,7 @@ bs_blob_io_unit_to_lba(struct spdk_blob *blob, uint64_t io_unit)
+ 	uint64_t	lba;
+ 	uint8_t		shift;
+ 	uint64_t	io_units_per_cluster = blob->bs->io_units_per_cluster;
+-	/* Evariops 0141: the metadata thread puts a new array in place, blob_mark_clean(). */
++	/* Evariops 0141: the metadata thread may put another array in place, after a resize. */
+ 	const uint64_t	*clusters = __atomic_load_n(&blob->active.clusters, __ATOMIC_ACQUIRE);
+ 
+ 	shift = blob->bs->io_units_per_cluster_shift;

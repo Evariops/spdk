@@ -1,0 +1,53 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 4ef0fe0..4dfbff1 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -2599,21 +2599,7 @@ blob_persist_clear_extents_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrn
+ 
+ 	spdk_spin_unlock(&bs->used_lock);
+ 
+-	if (blob->active.num_extent_pages == 0) {
+-		free(blob->active.extent_pages);
+-		blob->active.extent_pages = NULL;
+-		blob->active.extent_pages_array_size = 0;
+-	} else if (blob->active.num_extent_pages != blob->active.extent_pages_array_size) {
+-#ifndef __clang_analyzer__
+-		void *tmp;
+-
+-		/* scan-build really can't figure reallocs, workaround it */
+-		tmp = realloc(blob->active.extent_pages, sizeof(uint32_t) * blob->active.num_extent_pages);
+-		assert(tmp != NULL);
+-		blob->active.extent_pages = tmp;
+-#endif
+-		blob->active.extent_pages_array_size = blob->active.num_extent_pages;
+-	}
++	blob->active.extent_pages_array_size = blob->active.num_extent_pages;
+ 
+ 	blob_persist_complete(seq, ctx, bserrno);
+ }
+@@ -2669,22 +2655,9 @@ blob_persist_clear_clusters_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserr
+ 	}
+ 	spdk_spin_unlock(&bs->used_lock);
+ 
+-	if (blob->active.num_clusters == 0) {
+-		free(blob->active.clusters);
+-		blob->active.clusters = NULL;
+-		blob->active.cluster_array_size = 0;
+-	} else if (blob->active.num_clusters != blob->active.cluster_array_size) {
+-#ifndef __clang_analyzer__
+-		void *tmp;
+-
+-		/* scan-build really can't figure reallocs, workaround it */
+-		tmp = realloc(blob->active.clusters, sizeof(*blob->active.clusters) * blob->active.num_clusters);
+-		assert(tmp != NULL);
+-		blob->active.clusters = tmp;
+-
+-#endif
+-		blob->active.cluster_array_size = blob->active.num_clusters;
+-	}
++	/* Evariops 0190: the I/O of every thread reads the maps, and is not held here: they stay where
++	 * they are, and keep their memory until the volume grows, or closes. */
++	blob->active.cluster_array_size = blob->active.num_clusters;
+ 
+ 	/* Move on to clearing extent pages */
+ 	blob_persist_clear_extents(seq, ctx);

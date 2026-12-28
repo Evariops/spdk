@@ -1,0 +1,244 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 0721092..6ef0d74 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -3390,10 +3390,13 @@ struct spdk_blob_copy_cluster_ctx {
+ 	uint64_t io_unit;
+ 	uint64_t new_cluster;
+ 	uint32_t new_extent_page;
+-	spdk_bs_sequence_t *seq;
+-	struct spdk_blob_md_page *new_cluster_page;
++	spdk_bs_sequence_t *seq;	/* NULL while it waits for its turn */
++	uint32_t page_idx;		/* in new_cluster_pages */
+ 	/* The write that fills the whole cluster, done before the blob has it */
+ 	spdk_bs_user_op_t *covering_op;
++	/* Evariops 0186: what waits for this cluster, in order, the one that needed it first */
++	TAILQ_HEAD(, spdk_bs_request_set) ops;
++	TAILQ_ENTRY(spdk_blob_copy_cluster_ctx) link;
+ };
+ 
+ struct spdk_blob_free_cluster_ctx {
+@@ -3407,20 +3410,23 @@ struct spdk_blob_free_cluster_ctx {
+ 	struct spdk_bs_channel *bs_channel;
+ };
+ 
++/* The first page no allocation of the channel uses, or BS_MAX_CLUSTER_ALLOCS. */
++static inline uint32_t
++bs_channel_free_cluster_page(struct spdk_bs_channel *ch)
++{
++	return __builtin_ctz(~ch->new_cluster_pages_used);
++}
++
++/* The operations on the cluster go through the map again, or fail with it. */
+ static void
+-blob_allocate_and_copy_cluster_cpl(void *cb_arg, int bserrno)
++bs_cluster_alloc_end(struct spdk_bs_channel *ch, struct spdk_blob_copy_cluster_ctx *ctx,
++		     int bserrno)
+ {
+-	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
+-	struct spdk_bs_request_set *set = (struct spdk_bs_request_set *)ctx->seq;
+-	TAILQ_HEAD(, spdk_bs_request_set) requests;
+ 	spdk_bs_user_op_t *op;
+ 
+-	TAILQ_INIT(&requests);
+-	TAILQ_SWAP(&set->channel->need_cluster_alloc, &requests, spdk_bs_request_set, link);
+-
+-	while (!TAILQ_EMPTY(&requests)) {
+-		op = TAILQ_FIRST(&requests);
+-		TAILQ_REMOVE(&requests, op, link);
++	TAILQ_REMOVE(&ch->cluster_allocs, ctx, link);
++	while ((op = TAILQ_FIRST(&ctx->ops)) != NULL) {
++		TAILQ_REMOVE(&ctx->ops, op, link);
+ 		if (bserrno == 0 && op != ctx->covering_op) {
+ 			bs_user_op_execute(op);
+ 		} else {
+@@ -3432,6 +3438,32 @@ blob_allocate_and_copy_cluster_cpl(void *cb_arg, int bserrno)
+ 	free(ctx);
+ }
+ 
++static void
++blob_allocate_and_copy_cluster_cpl(void *cb_arg, int bserrno)
++{
++	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
++	struct spdk_bs_channel *ch = ctx->seq->channel;
++	uint32_t page_idx = ctx->page_idx;
++
++	bs_cluster_alloc_end(ch, ctx, bserrno);
++	/* Not before: what these completions send would go ahead of those that wait. */
++	ch->new_cluster_pages_used &= ~(1u << page_idx);
++
++	/* The first that waits, or the next when that one has no use for its turn: it finds the
++	 * cluster there, or its blob frozen. */
++	while (bs_channel_free_cluster_page(ch) != BS_MAX_CLUSTER_ALLOCS) {
++		TAILQ_FOREACH(ctx, &ch->cluster_allocs, link) {
++			if (ctx->seq == NULL) {
++				break;
++			}
++		}
++		if (ctx == NULL) {
++			break;
++		}
++		bs_cluster_alloc_end(ch, ctx, 0);
++	}
++}
++
+ static void
+ blob_free_cluster_cpl(void *cb_arg, int bserrno)
+ {
+@@ -3549,12 +3581,15 @@ static void
+ blob_new_cluster_durable(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+ 	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
++	struct spdk_blob_md_page *page;
+ 	uint32_t cluster_number;
+ 
+ 	if (bserrno == 0) {
+ 		cluster_number = bs_io_unit_to_cluster(ctx->blob->bs, ctx->io_unit);
++		page = (void *)(seq->channel->new_cluster_pages +
++				ctx->page_idx * ctx->blob->bs->md_page_size);
+ 		bserrno = blob_insert_cluster_on_md_thread(ctx->blob, cluster_number, ctx->new_cluster,
+-				ctx->new_extent_page, ctx->new_cluster_page, blob_insert_cluster_cpl, ctx);
++				ctx->new_extent_page, page, blob_insert_cluster_cpl, ctx);
+ 	}
+ 	if (bserrno != 0) {
+ 		/* Evariops 0101: the cluster was never handed to the blob, it goes back to the pool. */
+@@ -3695,17 +3730,19 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 
+ 	ch = spdk_io_channel_get_ctx(_ch);
+ 
+-	if (!TAILQ_EMPTY(&ch->need_cluster_alloc)) {
+-		/* There are already operations pending. Queue this user op
+-		 * and return because it will be re-executed when the outstanding
+-		 * cluster allocation completes. */
+-		TAILQ_INSERT_TAIL(&ch->need_cluster_alloc, op, link);
+-		return;
+-	}
+-
+ 	/* Round the io_unit offset down to the first io_unit in the cluster */
+ 	cluster_start_io_unit = bs_io_unit_to_cluster_start(blob, io_unit);
+ 
++	TAILQ_FOREACH(ctx, &ch->cluster_allocs, link) {
++		if (ctx->blob == blob && ctx->io_unit == cluster_start_io_unit) {
++			/* There are already operations pending on this cluster. Queue this
++			 * user op and return because it will be re-executed when the
++			 * outstanding cluster allocation completes. */
++			TAILQ_INSERT_TAIL(&ctx->ops, op, link);
++			return;
++		}
++	}
++
+ 	/* Calculate which index in the metadata cluster array the corresponding
+ 	 * cluster is supposed to be at. */
+ 	cluster_number = bs_io_unit_to_cluster_number(blob, io_unit);
+@@ -3720,7 +3757,13 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 
+ 	ctx->blob = blob;
+ 	ctx->io_unit = cluster_start_io_unit;
+-	ctx->new_cluster_page = ch->new_cluster_page;
++	TAILQ_INIT(&ctx->ops);
++	ctx->page_idx = bs_channel_free_cluster_page(ch);
++	if (ctx->page_idx == BS_MAX_CLUSTER_ALLOCS) {
++		TAILQ_INSERT_TAIL(&ctx->ops, op, link);
++		TAILQ_INSERT_TAIL(&ch->cluster_allocs, ctx, link);
++		return;
++	}
+ 
+ 	/* Check if the cluster that we intend to do CoW for is valid for
+ 	 * the backing dev. For zeroes backing dev, it'll be always valid.
+@@ -3777,8 +3820,10 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 		return;
+ 	}
+ 
+-	/* Queue the user op to block other incoming operations */
+-	TAILQ_INSERT_TAIL(&ch->need_cluster_alloc, op, link);
++	/* Queue the user op to block other incoming operations on this cluster */
++	TAILQ_INSERT_TAIL(&ctx->ops, op, link);
++	TAILQ_INSERT_TAIL(&ch->cluster_allocs, ctx, link);
++	ch->new_cluster_pages_used |= 1u << ctx->page_idx;
+ 
+ 	if (blob->parent_id != SPDK_BLOBID_INVALID && !is_zeroes) {
+ 		if (can_copy) {
+@@ -4547,9 +4592,9 @@ bs_channel_create(void *io_device, void *ctx_buf)
+ 		return -1;
+ 	}
+ 
+-	channel->new_cluster_page = spdk_zmalloc(bs->md_page_size, 0, NULL, SPDK_ENV_NUMA_ID_ANY,
+-				    SPDK_MALLOC_DMA);
+-	if (!channel->new_cluster_page) {
++	channel->new_cluster_pages = spdk_zmalloc(BS_MAX_CLUSTER_ALLOCS * bs->md_page_size, 0, NULL,
++				     SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
++	if (!channel->new_cluster_pages) {
+ 		SPDK_ERRLOG("Failed to allocate new cluster page\n");
+ 		free(channel->req_mem);
+ 		channel->dev->destroy_channel(channel->dev, channel->dev_channel);
+@@ -4560,13 +4605,13 @@ bs_channel_create(void *io_device, void *ctx_buf)
+ 					SPDK_MALLOC_DMA);
+ 	if (!channel->release_cluster_page) {
+ 		SPDK_ERRLOG("Failed to allocate release cluster page\n");
+-		spdk_free(channel->new_cluster_page);
++		spdk_free(channel->new_cluster_pages);
+ 		free(channel->req_mem);
+ 		channel->dev->destroy_channel(channel->dev, channel->dev_channel);
+ 		return -1;
+ 	}
+ 
+-	TAILQ_INIT(&channel->need_cluster_alloc);
++	TAILQ_INIT(&channel->cluster_allocs);
+ 	TAILQ_INIT(&channel->queued_io);
+ 	TAILQ_INIT(&channel->pending_free_cluster);
+ 	TAILQ_INIT(&channel->drains);
+@@ -4580,12 +4625,11 @@ static void
+ bs_channel_destroy(void *io_device, void *ctx_buf)
+ {
+ 	struct spdk_bs_channel *channel = ctx_buf;
++	struct spdk_blob_copy_cluster_ctx *alloc;
+ 	spdk_bs_user_op_t *op;
+ 
+-	while (!TAILQ_EMPTY(&channel->need_cluster_alloc)) {
+-		op = TAILQ_FIRST(&channel->need_cluster_alloc);
+-		TAILQ_REMOVE(&channel->need_cluster_alloc, op, link);
+-		bs_user_op_abort(op, -EIO);
++	while ((alloc = TAILQ_FIRST(&channel->cluster_allocs)) != NULL) {
++		bs_cluster_alloc_end(channel, alloc, -EIO);
+ 	}
+ 
+ 	while (!TAILQ_EMPTY(&channel->queued_io)) {
+@@ -4597,7 +4641,7 @@ bs_channel_destroy(void *io_device, void *ctx_buf)
+ 	blob_esnap_destroy_bs_channel(channel);
+ 
+ 	free(channel->req_mem);
+-	spdk_free(channel->new_cluster_page);
++	spdk_free(channel->new_cluster_pages);
+ 	spdk_free(channel->release_cluster_page);
+ 	assert(TAILQ_EMPTY(&channel->pending_free_cluster));
+ 	assert(TAILQ_EMPTY(&channel->drains));
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index 381df4a..87f1d27 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -241,6 +241,9 @@ struct spdk_blob_store {
+ 	void				*esnap_unload_cb_arg;
+ };
+ 
++/* Evariops 0186: at once, on a channel. Each may take a buffer of a cluster. */
++#define BS_MAX_CLUSTER_ALLOCS	8
++
+ struct spdk_bs_channel {
+ 	struct spdk_bs_request_set	*req_mem;
+ 	TAILQ_HEAD(, spdk_bs_request_set) reqs;
+@@ -252,10 +255,12 @@ struct spdk_bs_channel {
+ 	struct spdk_bs_dev		*dev;
+ 	struct spdk_io_channel		*dev_channel;
+ 
+-	/* This page is only used during insert of a new cluster. */
+-	struct spdk_blob_md_page	*new_cluster_page;
++	/* These pages are only used during insert of a new cluster: one for each under way. */
++	uint8_t				*new_cluster_pages;
++	uint32_t			new_cluster_pages_used;	/* a bit each */
+ 
+-	TAILQ_HEAD(, spdk_bs_request_set) need_cluster_alloc;
++	/* Evariops 0186: the clusters being allocated, and those that wait for one of them to end */
++	TAILQ_HEAD(, spdk_blob_copy_cluster_ctx) cluster_allocs;
+ 	TAILQ_HEAD(, spdk_bs_request_set) queued_io;
+ 
+ 	/* This page is only used during release of an existing cluster. */
