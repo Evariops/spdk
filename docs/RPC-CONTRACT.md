@@ -103,6 +103,13 @@ No params, read-only, idempotent. Returns `boot_id` (per-process uuid), `tier_sb
 - A `bdev_lvol_delete` sent during a call waits for the end of that call, then deletes the volume.
 - `-EBUSY`: another operation holds the volume. `-ENOSPC`: the store has no room for what is left, looked at by the call that starts at 0. `-EINVAL`: a decouple of a volume without a parent. `-ENODEV`: no such volume, or its deletion waits for its hosts.
 
+## Deleting a volume under an operation (patch 0151)
+
+- `bdev_lvol_delete` answers `-EBUSY` while a snapshot, a clone, an inflate, a decouple or a shallow copy runs on the volume, and on the clone of the snapshot it is asked to delete: the deletion of a snapshot writes to its clone. **The volume stays, under its name.** Ask again later: a shallow copy may take hours.
+- Before 0151 the answer was the same, and the volume was gone from the store until its next load, with its clusters still taken. **A caller that read "no such volume" at its second try took it for deleted.** What was lost that way is back after a restart of the target: look for volumes that no one knows.
+- `bdev_lvol_inflate_step`, `bdev_lvol_relocate_cluster` and `bdev_lvol_relocate_clusters` are the exceptions: they keep the volume open, and its deletion waits for their end, as before.
+- `bdev_lvol_start_shallow_copy` answers `-ENODEV` for a volume whose deletion waits for its hosts.
+
 ## Capacity and ENOSPC (patch 0009)
 
 A raid1 write to a **thin** member that is full returns NVMe `CAPACITY_EXCEEDED` to the host **without** failing the member: the write is NACKed and no leg is silently degraded away. **Divergence follows, by design**: both legs stay ONLINE but now disagree on that block. A NACKed write has indeterminate content, so this is correct block semantics, and the fork does **not** auto-reconverge. Treat that LBA as undefined until it is rewritten, and keep thin reservations symmetric across legs (placement-side) so the case stays rare. The raid counts it in `content_doubts` (below): it is for the control-plane to order the verify, and the repair, that settle it.
