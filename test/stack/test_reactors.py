@@ -12,7 +12,7 @@ import uuid
 
 from node import Node
 from nvmf_tcp import Host, NvmeError, Queue, Volume, export
-from stack import BLOCK, KIB, MIB, StackTest, bdev, free_port, rebuilt
+from stack import BLOCK, KIB, MIB, RpcError, StackTest, bdev, free_port, rebuilt
 
 HOSTS = 3
 PER_CLUSTER = MIB // BLOCK
@@ -285,6 +285,21 @@ class Reactors(StackTest):
                 t.join()
         self.assertEqual(failures, [])
         self.assertTrue(all(visits), visits)
+
+    def test_a_transport_created_by_two(self):
+        """The two agents of a node find a new target without its transport, and both create it. One
+        is refused, and takes nothing from the transport in place."""
+        self.plug([])
+        asked = [self.rpc.send("nvmf_create_transport", {"trtype": "TCP"}) for _ in range(2)]
+        done = 0
+        for i in asked:
+            try:
+                done += self.rpc.wait(i)
+            except RpcError as e:
+                self.assertTrue("already exists" in e.message or "(-17)" in e.message, e)
+        self.assertEqual(done, 1)
+        self.assertEqual([t["trtype"] for t in self.rpc("nvmf_get_transports")], ["TCP"])
+        self.assertIn("nvmf_TCP", [m["module"] for m in self.rpc("iobuf_get_stats")])
 
 
 if __name__ == "__main__":
