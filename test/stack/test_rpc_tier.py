@@ -291,6 +291,46 @@ class Tier(ContractTest):
         vol.check(self)
         vol.host.close()
 
+    def test_delete_during_a_copy(self):
+        """A volume that a copy reads is not deleted, nor the snapshot under it, and both stay within
+        reach. The refusal came once the volume had left its store: its clusters were lost until the
+        next load, that brought it back."""
+        def free_clusters():
+            return self.rpc("bdev_lvol_get_lvstores", lvs_name="lvs")[0]["free_clusters"]
+
+        self.rpc("bdev_lvol_create_lvstore", bdev_name="d0", lvs_name="lvs", cluster_sz=MIB)
+        free = free_clusters()
+        self.rpc("bdev_lvol_create", lvol_name="v", size_in_mib=8, lvs_name="lvs",
+                 thin_provision=True)
+        port = free_port()
+        export(self.tgt, port, "nqn.2026-12.io.evariops:v", "lvs/v")
+        vol = Volume(8 * MIB, self.rng)
+        vol.host = Host(port, "nqn.2026-12.io.evariops:v")
+        for snapshot in ("s1", "s2"):
+            for c in range(5):
+                vol.write(c * CLUSTER_BLOCKS, 9)
+            self.rpc("bdev_lvol_snapshot", lvol_name="lvs/v", snapshot_name=snapshot)
+
+        ms = 1000
+        self.rpc("bdev_delay_create", base_bdev_name="d1", name="slow", avg_read_latency=0,
+                 p99_read_latency=0, avg_write_latency=400 * ms, p99_write_latency=400 * ms)
+        copy = self.rpc("bdev_lvol_start_shallow_copy", src_lvol_name="lvs/s2",
+                        dst_bdev_name="slow")["operation_id"]
+        for name in ("lvs/s2", "lvs/s1"):
+            self.refused(errno.EBUSY, self.tgt, "bdev_lvol_delete", name=name)
+            bdev(self.tgt, name)
+
+        def state():
+            return self.rpc("bdev_lvol_check_shallow_copy", operation_id=copy)["state"]
+        self.assertEqual(state(), "in progress")
+        self.until("the copy ends", lambda: state() != "in progress", 30)
+        for name in ("lvs/s2", "lvs/s1"):
+            self.rpc("bdev_lvol_delete", name=name)
+        vol.check(self)
+        vol.host.close()
+        self.rpc("bdev_lvol_delete", name="lvs/v")
+        self.assertEqual(free_clusters(), free)
+
 
 if __name__ == "__main__":
     unittest.main()

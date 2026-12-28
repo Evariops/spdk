@@ -1,0 +1,375 @@
+diff --git a/include/spdk/blob.h b/include/spdk/blob.h
+index 9c32314..3c92b82 100644
+--- a/include/spdk/blob.h
++++ b/include/spdk/blob.h
+@@ -1073,6 +1073,17 @@ void spdk_bs_inflate_blob_step(struct spdk_blob_store *bs, struct spdk_io_channe
+ 			       spdk_blob_id blobid, struct spdk_blob_inflate_step *step,
+ 			       spdk_blob_op_complete cb_fn, void *cb_arg);
+ 
++/**
++ * Evariops 0151: whether an operation under way would have spdk_bs_delete_blob() refused, -EBUSY: a
++ * snapshot, a clone, an inflate, a copy... of the blob, or of the one clone that the deletion of a
++ * snapshot writes to.
++ *
++ * \param blob An open blob.
++ *
++ * \return true if so.
++ */
++bool spdk_blob_is_busy(struct spdk_blob *blob);
++
+ /**
+  * Perform a shallow copy of a blob to a blobstore device.
+  *
+diff --git a/include/spdk_internal/lvolstore.h b/include/spdk_internal/lvolstore.h
+index e68c904..63f6e0e 100644
+--- a/include/spdk_internal/lvolstore.h
++++ b/include/spdk_internal/lvolstore.h
+@@ -49,7 +49,8 @@ struct spdk_lvol_req {
+ struct spdk_lvol_copy_req {
+ 	spdk_lvol_op_complete	cb_fn;
+ 	void			*cb_arg;
+-	struct spdk_lvol	*lvol;
++	/* Evariops 0151: not the lvol, which may go before the copy ends. */
++	char			name[SPDK_LVOL_NAME_MAX];
+ 	struct spdk_io_channel	*channel;
+ 	struct spdk_bs_dev	*ext_dev;
+ };
+@@ -117,6 +118,8 @@ struct spdk_lvol {
+ 	struct spdk_bdev		*bdev;
+ 	int				ref_count;
+ 	bool				action_in_progress;
++	/* Evariops 0151: the calls to bdev_lvol_inflate_step that run. A deletion waits for them. */
++	uint32_t			inflate_steps;
+ 	enum blob_clear_method		clear_method;
+ 	TAILQ_ENTRY(spdk_lvol)		link;
+ 	struct spdk_lvs_degraded_lvol_set *degraded_set;
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 022e8a5..7737754 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -9587,6 +9587,33 @@ bs_delete_enomem_close_cpl(void *cb_arg, int bserrno)
+ 	bs_sequence_finish(seq, -ENOMEM);
+ }
+ 
++bool
++spdk_blob_is_busy(struct spdk_blob *blob)
++{
++	struct spdk_blob_list *snapshot_entry, *clone_entry;
++	struct spdk_blob *clone;
++
++	blob_verify_md_op(blob);
++
++	if (blob->locked_operation_in_progress) {
++		return true;
++	}
++
++	snapshot_entry = bs_get_snapshot_entry(blob->bs, blob->id);
++	if (snapshot_entry == NULL) {
++		return false;
++	}
++
++	TAILQ_FOREACH(clone_entry, &snapshot_entry->clones, link) {
++		clone = blob_lookup(blob->bs, clone_entry->id);
++		if (clone != NULL && clone->locked_operation_in_progress) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ static void
+ bs_delete_open_cpl(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ {
+diff --git a/lib/blob/spdk_blob.map b/lib/blob/spdk_blob.map
+index a57bd27..8cfdfd1 100644
+--- a/lib/blob/spdk_blob.map
++++ b/lib/blob/spdk_blob.map
+@@ -54,6 +54,7 @@
+ 	spdk_bs_delete_blob;
+ 	spdk_bs_inflate_blob;
+ 	spdk_bs_inflate_blob_step;
++	spdk_blob_is_busy;
+ 	spdk_bs_blob_decouple_parent;
+ 	spdk_bs_blob_shallow_copy;
+ 	spdk_bs_blob_set_parent;
+diff --git a/lib/lvol/lvol.c b/lib/lvol/lvol.c
+index 18a2b8f..d42d818 100644
+--- a/lib/lvol/lvol.c
++++ b/lib/lvol/lvol.c
+@@ -2242,12 +2242,11 @@ static void
+ lvol_shallow_copy_cb(void *cb_arg, int lvolerrno)
+ {
+ 	struct spdk_lvol_copy_req *req = cb_arg;
+-	struct spdk_lvol *lvol = req->lvol;
+ 
+ 	spdk_bs_free_io_channel(req->channel);
+ 
+ 	if (lvolerrno < 0) {
+-		SPDK_ERRLOG("Could not make a shallow copy of lvol %s, error %d\n", lvol->unique_id, lvolerrno);
++		SPDK_ERRLOG("Could not make a shallow copy of lvol %s, error %d\n", req->name, lvolerrno);
+ 	}
+ 
+ 	req->cb_fn(req->cb_arg, lvolerrno);
+@@ -2283,7 +2282,7 @@ spdk_lvol_shallow_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev,
+ 		return -ENOMEM;
+ 	}
+ 
+-	req->lvol = lvol;
++	snprintf(req->name, sizeof(req->name), "%s", lvol->unique_id);
+ 	req->cb_fn = cb_fn;
+ 	req->cb_arg = cb_arg;
+ 	req->channel = spdk_bs_alloc_io_channel(lvol->lvol_store->blobstore);
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index 18d884e..1518bb8 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -834,6 +834,16 @@ vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb
+ 		return;
+ 	}
+ 
++	/* Evariops 0151: the blobstore was asked once the bdev was gone. When it refused, the volume
++	 * stayed on the disk with its clusters, out of reach until the next load of the store, and
++	 * the caller who asked again was told that there was no such volume. */
++	if (lvol->blob != NULL && lvol->inflate_steps == 0 && spdk_blob_is_busy(lvol->blob)) {
++		SPDK_NOTICELOG("lvol %s: not deleted, an operation runs on it or on its clone\n",
++			       lvol->unique_id);
++		cb_fn(cb_arg, -EBUSY);
++		return;
++	}
++
+ 	_vbdev_lvol_destroy(lvol, cb_fn, cb_arg);
+ }
+ 
+@@ -2169,11 +2179,10 @@ static void
+ _vbdev_lvol_shallow_copy_cb(void *cb_arg, int lvolerrno)
+ {
+ 	struct spdk_lvol_copy_req *req = cb_arg;
+-	struct spdk_lvol *lvol = req->lvol;
+ 
+ 	if (lvolerrno != 0) {
+ 		SPDK_ERRLOG("Could not make a shallow copy of lvol %s due to error: %d\n",
+-			    lvol->name, lvolerrno);
++			    req->name, lvolerrno);
+ 	}
+ 
+ 	req->ext_dev->destroy(req->ext_dev);
+@@ -2226,7 +2235,7 @@ vbdev_lvol_shallow_copy(struct spdk_lvol *lvol, const char *bdev_name,
+ 
+ 	req->cb_fn = cb_fn;
+ 	req->cb_arg = cb_arg;
+-	req->lvol = lvol;
++	snprintf(req->name, sizeof(req->name), "%s", lvol->name);
+ 	req->ext_dev = ext_dev;
+ 
+ 	rc = spdk_lvol_shallow_copy(lvol, ext_dev, status_cb_fn, status_cb_arg, _vbdev_lvol_shallow_copy_cb,
+diff --git a/module/bdev/lvol/vbdev_lvol_inflate_rpc.c b/module/bdev/lvol/vbdev_lvol_inflate_rpc.c
+index 2bf8e02..332a6ea 100644
+--- a/module/bdev/lvol/vbdev_lvol_inflate_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_inflate_rpc.c
+@@ -26,6 +26,7 @@ struct rpc_lvol_inflate_step {
+ 	/* A volume whose deletion waits for its hosts lets no step in, and a deletion that comes
+ 	 * later waits for the end of this one: the blob it opens could not be deleted. */
+ 	struct spdk_bdev_desc		*desc;
++	struct spdk_lvol		*lvol;
+ 	struct spdk_io_channel		*channel;
+ 	struct spdk_jsonrpc_request	*request;
+ };
+@@ -60,6 +61,7 @@ inflate_step_done(void *cb_arg, int bserrno)
+ 	struct spdk_json_write_ctx *w;
+ 
+ 	spdk_bs_free_io_channel(req->channel);
++	req->lvol->inflate_steps--;
+ 	if (bserrno != 0) {
+ 		spdk_jsonrpc_send_error_response(req->request, bserrno, spdk_strerror(-bserrno));
+ 		inflate_step_free(req);
+@@ -120,6 +122,9 @@ rpc_bdev_lvol_inflate_step(struct spdk_jsonrpc_request *request, const struct sp
+ 		goto invalid;
+ 	}
+ 
++	/* The descriptor keeps the lvol until the end of the step. */
++	req->lvol = lvol;
++	lvol->inflate_steps++;
+ 	spdk_bs_inflate_blob_step(lvol->lvol_store->blobstore, req->channel, spdk_blob_get_id(lvol->blob),
+ 				  &req->step, inflate_step_done, req);
+ 	return;
+diff --git a/module/bdev/lvol/vbdev_lvol_rpc.c b/module/bdev/lvol/vbdev_lvol_rpc.c
+index b4be93e..b8d9b79 100644
+--- a/module/bdev/lvol/vbdev_lvol_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_rpc.c
+@@ -1042,6 +1042,13 @@ rpc_bdev_lvol_shallow_copy_status_cb(uint64_t copied_clusters, void *cb_arg)
+ 	status->copied_clusters = copied_clusters;
+ }
+ 
++static void
++rpc_bdev_lvol_shallow_copy_event(enum spdk_bdev_event_type type, struct spdk_bdev *bdev,
++				 void *event_ctx)
++{
++	/* The descriptor is closed as soon as the copy has begun. */
++}
++
+ static void
+ rpc_bdev_lvol_start_shallow_copy(struct spdk_jsonrpc_request *request,
+ 				 const struct spdk_json_val *params)
+@@ -1051,6 +1058,7 @@ rpc_bdev_lvol_start_shallow_copy(struct spdk_jsonrpc_request *request,
+ 	struct spdk_lvol *src_lvol;
+ 	struct spdk_bdev *src_lvol_bdev;
+ 	struct rpc_shallow_copy_status *status;
++	struct spdk_bdev_desc *desc = NULL;
+ 	struct spdk_json_write_ctx *w;
+ 	int rc;
+ 
+@@ -1079,6 +1087,14 @@ rpc_bdev_lvol_start_shallow_copy(struct spdk_jsonrpc_request *request,
+ 		goto cleanup;
+ 	}
+ 
++	/* Evariops 0151: a volume whose deletion waits for its hosts is still found by name, and does
++	 * not open any more. No copy of it begins, that would have the deletion refused too late. */
++	rc = spdk_bdev_open_ext(req.src_lvol_name, false, rpc_bdev_lvol_shallow_copy_event, NULL, &desc);
++	if (rc != 0) {
++		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
++		goto cleanup;
++	}
++
+ 	status = calloc(1, sizeof(*status));
+ 	if (status == NULL) {
+ 		SPDK_ERRLOG("Cannot allocate status entry for shallow copy of '%s'\n", req.src_lvol_name);
+@@ -1121,6 +1137,9 @@ rpc_bdev_lvol_start_shallow_copy(struct spdk_jsonrpc_request *request,
+ 	}
+ 
+ cleanup:
++	if (desc != NULL) {
++		spdk_bdev_close(desc);
++	}
+ 	free_rpc_bdev_lvol_start_shallow_copy(&req);
+ }
+ 
+diff --git a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+index 519fd2b..f440777 100644
+--- a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+@@ -57,6 +57,7 @@ bool g_ext_api_called;
+ bool g_bdev_is_missing = false;
+ 
+ DEFINE_STUB_V(spdk_bdev_module_fini_start_done, (void));
++DEFINE_STUB(spdk_blob_is_busy, bool, (struct spdk_blob *blob), false);
+ DEFINE_STUB_V(spdk_bdev_update_bs_blockcnt, (struct spdk_bs_dev *bs_dev));
+ /* Evariops 0009: an ENOSPC completes the I/O with an NVMe status. */
+ DEFINE_STUB_V(spdk_bdev_io_complete_nvme_status, (struct spdk_bdev_io *bdev_io, uint32_t cdw0,
+@@ -1092,9 +1093,23 @@ ut_lvol_init(void)
+ 	CU_ASSERT(g_lvolerrno == 0);
+ 	assert_blockcnt(g_lvol, sz);
+ 
++	/* Evariops 0151: refused during an operation, the lvol keeps its bdev */
++	g_lvol->blob = (struct spdk_blob *)0xb10b;
++	MOCK_SET(spdk_blob_is_busy, true);
++	vbdev_lvol_destroy(g_lvol, lvol_store_op_complete, NULL);
++	CU_ASSERT(g_lvserrno == -EBUSY);
++	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
++	CU_ASSERT(g_lvol->bdev != NULL);
++
++	/* A step of an inflate is short, and holds the bdev: the deletion waits for it there */
++	g_lvol->inflate_steps = 1;
++	g_lvserrno = -1;
++
+ 	/* Successful lvol destroy */
+ 	vbdev_lvol_destroy(g_lvol, lvol_store_op_complete, NULL);
++	CU_ASSERT(g_lvserrno == 0);
+ 	CU_ASSERT(g_lvol == NULL);
++	MOCK_CLEAR(spdk_blob_is_busy);
+ 
+ 	/* Destroy lvol store */
+ 	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 8856d30..da769a4 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -12177,6 +12177,80 @@ bs_dev_io_complete_cb(struct spdk_io_channel *channel, void *cb_arg, int bserrno
+ 	g_bserrno = bserrno;
+ }
+ 
++/* Evariops 0151: what refuses the deletion of a blob is known before it is asked. */
++static void
++blob_busy_during_a_copy(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts blob_opts;
++	struct spdk_blob *blob, *snapshot, *parent;
++	spdk_blob_id parentid, snapshotid;
++	struct spdk_bs_dev *ext_dev;
++	struct spdk_io_channel *blob_ch;
++	uint8_t buf[DEV_BUFFER_BLOCKLEN] = {1};
++	int rc;
++
++	blob_ch = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(blob_ch != NULL);
++
++	ut_spdk_blob_opts_init(&blob_opts);
++	blob_opts.thin_provision = true;
++	blob_opts.num_clusters = 4;
++	blob = ut_blob_create_and_open(bs, &blob_opts);
++
++	/* blob -> snapshot -> parent */
++	spdk_bs_create_snapshot(bs, spdk_blob_get_id(blob), NULL, blob_op_with_id_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	parentid = g_blobid;
++	spdk_blob_io_write(blob, blob_ch, buf, 0, 1, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_bs_create_snapshot(bs, spdk_blob_get_id(blob), NULL, blob_op_with_id_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	snapshotid = g_blobid;
++
++	spdk_bs_open_blob(bs, parentid, blob_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	parent = g_blob;
++	spdk_bs_open_blob(bs, snapshotid, blob_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	snapshot = g_blob;
++
++	CU_ASSERT(!spdk_blob_is_busy(blob));
++	CU_ASSERT(!spdk_blob_is_busy(snapshot));
++	CU_ASSERT(!spdk_blob_is_busy(parent));
++
++	ext_dev = init_ext_dev(4 * 1024 * 1024, DEV_BUFFER_BLOCKLEN);
++	rc = spdk_bs_blob_shallow_copy(bs, blob_ch, snapshotid, ext_dev, blob_shallow_copy_status_cb,
++				       NULL, blob_op_complete, NULL);
++	CU_ASSERT(rc == 0);
++
++	/* The deletion of the parent would write to the snapshot. */
++	CU_ASSERT(!spdk_blob_is_busy(blob));
++	CU_ASSERT(spdk_blob_is_busy(snapshot));
++	CU_ASSERT(spdk_blob_is_busy(parent));
++
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(!spdk_blob_is_busy(snapshot));
++	CU_ASSERT(!spdk_blob_is_busy(parent));
++
++	ext_dev->destroy(ext_dev);
++	spdk_blob_close(parent, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_blob_close(snapshot, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_bs_free_io_channel(blob_ch);
++	ut_blob_close_and_delete(bs, blob);
++	poll_threads();
++}
++
+ static void
+ blob_shallow_copy(void)
+ {
+@@ -12956,6 +13030,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_clone_resize);
+ 		CU_ADD_TEST(suite, blob_esnap_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_shallow_copy);
++		CU_ADD_TEST(suite_bs, blob_busy_during_a_copy);
+ 		CU_ADD_TEST(suite_esnap_bs, blob_set_parent);
+ 		CU_ADD_TEST(suite_esnap_bs, blob_set_external_parent);
+ 	}
