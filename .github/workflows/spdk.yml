@@ -102,7 +102,7 @@ jobs:
   # again as it is built, on each arch, without the sanitizers.
   unit-tests:
     needs: [lint]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     permissions:
       contents: read
@@ -148,7 +148,7 @@ jobs:
   # its own.
   stack-races:
     needs: [lint]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     permissions:
       contents: read
