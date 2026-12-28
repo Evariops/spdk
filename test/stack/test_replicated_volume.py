@@ -9,7 +9,7 @@ import unittest
 import uuid
 
 from node import MIB, Node
-from nvmf_tcp import Host, NvmeError, Volume, export
+from nvmf_tcp import WRITE, Host, NvmeError, Volume, export
 from stack import BLOCK, RpcError, StackTest, bdev, free_port
 
 SIZE = 64 * MIB
@@ -153,17 +153,58 @@ class ReplicatedVolume(StackTest):
             self.check_legs_agree()
             self.vol.check(self)
 
+    def test_the_other_node_dies_during_its_rebuild(self):
+        """The host writes where the leg was already copied: these writes fail on it."""
+        self.vol.write_some(100)
+        self.rpc("bdev_raid_remove_base_bdev", name="bn1")
+        self.rpc("bdev_raid_set_envelopes", rebuild_nominal_mb_sec=8)
+        self.rpc("bdev_raid_add_base_bdev", raid_bdev="r", base_bdev="bn1")
+        copied = 2 * MIB // BLOCK
+        self.until("the first windows are copied", lambda: self.rebuilt() > copied)
+        self.b.tgt.kill()
+        self.assertEqual(self.vol.write_some(30, (0, copied)), 30)
+        self.until("the leg is ejected", lambda: "bn1" not in self.members())
+        self.assertEqual(self.vol.write_some(30), 30)
+        self.vol.check(self)
+
+    def rebuilt(self):
+        """How many blocks the rebuild under way has copied."""
+        raid = bdev(self.a.tgt, "r")["driver_specific"]["raid"]
+        return raid["process"]["progress"]["blocks"] if "process" in raid else 0
+
+    def test_the_other_node_hangs(self):
+        """Its connections stay up and nobody answers. The detach of the leg ends the wait of the
+        host, and leaves nothing of the leg behind."""
+        self.vol.write_some(20)
+        with self.b.tgt.hung():
+            values, data = self.vol.payload(0, 8)
+            command = self.vol.host.start(WRITE, 0, len(data), data)
+            with self.assertRaises(TimeoutError):
+                self.vol.host.wait(command, 1)
+            self.rpc("bdev_nvme_detach_controller", name="b")
+            self.vol.host.wait(command, 1)
+            self.vol.spread(0, values, True)
+            self.assertNotIn("bn1", self.members())
+            self.assertIsNone(bdev(self.a.tgt, "bn1"))
+            self.assertEqual(self.vol.write_some(20), 20)
+        self.vol.check(self)
+
     def test_the_node_of_the_volume_dies(self):
         """The volume is made again from both legs: every acknowledged write is there. Then
         from the leg that stayed, and the one behind is not let in."""
         self.vol.write_some(100)
-        self.vol.crash_writes(16)
-        self.a.tgt.kill()
+        # the leg of b does not get the last writes
+        with self.b.tgt.hung():
+            self.assertEqual(self.vol.crash_writes(self.vol.anywhere(16, 8), 8, 0.5), 0)
+            self.a.tgt.kill()
         self.a.reassemble()
         self.serve_leg(self.a)
         self.create()
-        self.vol.check(self)
         self.assertEqual(self.members(), {"an1": "configured", "bn1": "configured"})
+        # what the host reads there once, it reads for good, whatever leg serves it later
+        self.vol.check(self)
+        self.check_legs_agree()
+        self.vol.check(self)
 
         # one leg out, writes, and the death of the node: the leg out is behind
         self.rpc("bdev_raid_remove_base_bdev", name="bn1", expected_incarnation=f"i{self.view}")
@@ -174,6 +215,17 @@ class ReplicatedVolume(StackTest):
         self.create()
         self.assertEqual(self.members(), {"an1": "configured"})
         self.vol.check(self)
+        # what it missed was tracked by the target that died: an epoch opened now lacks it
+        self.rpc("bdev_cbt_epoch_open", name="vol", epoch_id="late", generation=1,
+                 stale_backend_id=str(self.ids[self.b]))
+        self.rpc("bdev_raid_add_base_bdev", raid_bdev="r", base_bdev="bn1", write_only=True)
+        self.until("the leg is write-only", lambda: self.members().get("bn1") == "write_only")
+        self.rpc("bdev_cbt_epoch_freeze", name="vol", epoch_id="late")
+        self.refused(errno.ENODATA, self.a.tgt, "bdev_raid_start_seeded_rebuild_from_epoch",
+                     name="r", base_bdev="bn1", cbt_bdev="vol", epoch_id="late")
+        self.rpc("bdev_cbt_epoch_close", name="vol", epoch_id="late")
+        self.rpc("bdev_raid_remove_base_bdev", name="bn1")
+        self.until("the leg is out", lambda: "bn1" not in self.members())
         # a full rebuild brings it back
         self.rpc("bdev_raid_add_base_bdev", raid_bdev="r", base_bdev="bn1")
         self.vol.write_some(50)

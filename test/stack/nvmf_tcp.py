@@ -5,6 +5,8 @@ flush, unmap, write zeroes, several commands at once. The kernel's host needs a 
 and a module that an image build has not.
 """
 
+import hashlib
+import select
 import socket
 import struct
 import time
@@ -15,7 +17,7 @@ from stack import BLOCK, MIB
 ICREQ, ICRESP, CMD, RSP, H2C_DATA, C2H_DATA, R2T = 0, 1, 4, 5, 6, 7, 9
 FLUSH, WRITE, READ, WRITE_ZEROES, DSM = 0x00, 0x01, 0x02, 0x08, 0x09
 FABRICS = 0x7f
-IN_CAPSULE = 4096
+IN_CAPSULE = 16384
 
 PATH_ERROR = 3
 
@@ -180,6 +182,17 @@ class Host:
     def flush(self):
         self.wait(self.start(FLUSH, 0, 0))
 
+    def push(self, commands, seconds):
+        """Sends the target the data that it asks for, for so long at most. Returns, for each
+        command, whether it was answered."""
+        end = time.monotonic() + seconds
+        queues = {io.sock: io for io, _ in commands}
+        while (left := end - time.monotonic()) > 0 and any(c not in io.done for io, c in commands):
+            for sock in select.select(queues, [], [], left)[0]:
+                queues[sock].sock.settimeout(10)
+                queues[sock]._pump()
+        return [cid in io.done for io, cid in commands]
+
     def close(self):
         for q in (*self.io, self.admin):
             q.close()
@@ -211,10 +224,14 @@ class Volume:
         # block -> the set of values it may hold; a block not in it is all zeroes
         self.may_hold = {}
         self.stamp = 0
+        # value -> the write that it is of, and the block
+        self.origin = {}
 
     def payload(self, block, count):
+        """A digest, or the parity of an old block and a new one would pass for a third one."""
         self.stamp += 1
-        values = [struct.pack("<QQ", self.stamp, block + i) for i in range(count)]
+        values = [hashlib.md5(b"%d %d" % (self.stamp, block + i)).digest() for i in range(count)]
+        self.origin.update((v, (self.stamp, block + i)) for i, v in enumerate(values))
         return values, b"".join(v * (BLOCK // 16) for v in values)
 
     def spread(self, block, values, acknowledged):
@@ -250,16 +267,21 @@ class Volume:
             acked += self.write(self.rng.randrange(first, last - count + 1), count)
         return acked
 
-    def crash_writes(self, n):
-        """n writes sent together and not waited for: the target is about to die."""
-        for _ in range(n):
-            block = self.rng.randrange(0, self.blocks - 8)
-            values, data = self.payload(block, 8)
-            try:
-                self.host.start(WRITE, block * BLOCK, len(data), data)
-            except ConnectionError:
-                pass
-            self.spread(block, values, False)
+    def crash_writes(self, blocks, count, seconds):
+        """Writes sent together, of count blocks at each of these. The target has so long to do
+        them: it is about to die. Returns how many it answered."""
+        sent = []
+        for block in blocks:
+            values, data = self.payload(block, count)
+            sent.append((block, values, self.host.start(WRITE, block * BLOCK, len(data), data)))
+        answered = self.host.push([command for _, _, command in sent], seconds)
+        for (block, values, _), done in zip(sent, answered):
+            self.spread(block, values, done)
+        return sum(answered)
+
+    def anywhere(self, n, count):
+        """n places for as many blocks each, that do not overlap."""
+        return [i * count for i in self.rng.sample(range(self.blocks // count), n)]
 
     def check(self, test, blocks=None, read=None):
         """Every block written, or those given, holds one of the values it may hold. The value
@@ -280,7 +302,6 @@ class Volume:
         if data != value * (BLOCK // 16):
             test.fail(f"block {block} is torn")
         if value not in self.may_hold.get(block, {bytes(16)}):
-            stamp, of = struct.unpack("<QQ", value)
-            test.fail(f"block {block} holds write {stamp} of block {of}, instead of "
-                      f"{[struct.unpack('<Q', v[:8])[0] for v in self.may_hold.get(block, ())]}")
+            test.fail(f"block {block} holds (write, block) {self.origin.get(value, value.hex())}, "
+                      f"instead of {[self.origin.get(v, 0) for v in self.may_hold.get(block, ())]}")
         self.may_hold[block] = {value}

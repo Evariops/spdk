@@ -211,6 +211,8 @@ class Reactors(StackTest):
                 self.rpc("bdev_lvol_snapshot", lvol_name="lvs/vol", snapshot_name=f"s{i}")
                 # copies on write, on every reactor
                 load.go_on()
+            self.rpc("bdev_lvol_decouple_parent", **name)
+            load.go_on()
             self.rpc("bdev_tier_retire_band", name="tier", band_id=2)
             load.go_on()
         node.check_accounting()

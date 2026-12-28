@@ -250,6 +250,31 @@ test_cancel_is_for_a_quiesce(void)
 	disk_teardown();
 }
 
+/* The I/O to what a bdev grew by waits for the end of its quiesce too, which does come. */
+static void
+test_bdev_grows_while_quiesced(void)
+{
+	uint64_t num_blocks;
+	int status = -EINPROGRESS;
+
+	disk_setup();
+	num_blocks = g_disk->bdev.blockcnt;
+	CU_ASSERT(spdk_bdev_quiesce(&g_disk->bdev, &g_ut_disk_module, quiesced, &status) == 0);
+	poll_threads();
+	CU_ASSERT(status == 0);
+	ut_disk_grow(g_disk, 2 * num_blocks);
+	write_start(1, num_blocks, 'a');
+	poll_threads();
+	CU_ASSERT(g_h[1].outstanding == 1);
+
+	status = -EINPROGRESS;
+	CU_ASSERT(spdk_bdev_unquiesce(&g_disk->bdev, &g_ut_disk_module, quiesced, &status) == 0);
+	poll_threads();
+	CU_ASSERT(status == 0);
+	CU_ASSERT(g_h[1].outstanding == 0 && ut_holds(g_disk, num_blocks, 1, 'a'));
+	disk_teardown();
+}
+
 /* The largest I/O a bdev that wants aligned buffers is handed, with buffers of 132 KiB. */
 static void
 test_max_rw_size(void)
@@ -325,6 +350,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_lock_without_memory);
 	CU_ADD_TEST(suite, test_owner_goes_through);
 	CU_ADD_TEST(suite, test_cancel_is_for_a_quiesce);
+	CU_ADD_TEST(suite, test_bdev_grows_while_quiesced);
 	CU_ADD_TEST(suite, test_max_rw_size);
 
 	num_failures = spdk_ut_run_tests(argc, argv, NULL);

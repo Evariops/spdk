@@ -4,7 +4,8 @@
  */
 
 /* What bdev_uring says of its device, a disk or a partition, with and without memory: zoned,
- * cached, in the ublk-zc domain. And its flush, and an I/O the bdev layer tries again. */
+ * cached, in the ublk-zc domain, able to write zeroes. And its flush, its zeroes, and an I/O the
+ * bdev layer tries again. */
 
 int upstream_main(int argc, char **argv);
 #define main upstream_main
@@ -27,6 +28,11 @@ static struct {
 	/* The file of the cache, and what it holds */
 	const char	*cache_file;
 	char		*cache;
+	/* What the queue says of zeroes and discards; a file takes PUNCH_HOLE */
+	char		*zeroes;
+	char		*discards;
+	bool		punches;
+	uint32_t	punched;
 } g_dev;
 
 static int
@@ -49,10 +55,31 @@ dev_ioctl(unsigned long request, void *arg)
 static FILE *
 dev_fopen(const char *path)
 {
-	if (g_dev.cache_file == NULL || strcmp(path, g_dev.cache_file) != 0) {
-		return NULL;
+	const char *partition = g_dev.queue != NULL && strcmp(g_dev.queue, DISK) != 0 ? "../" : "";
+	char *value = NULL;
+	char zeroes[96], discards[96];
+
+	snprintf(zeroes, sizeof(zeroes), "/sys/dev/block/259:3/%squeue/write_zeroes_max_bytes", partition);
+	snprintf(discards, sizeof(discards), "/sys/dev/block/259:3/%squeue/discard_max_bytes", partition);
+	if (g_dev.cache_file != NULL && strcmp(path, g_dev.cache_file) == 0) {
+		value = g_dev.cache;
+	} else if (strcmp(path, zeroes) == 0) {
+		value = g_dev.zeroes;
+	} else if (strcmp(path, discards) == 0) {
+		value = g_dev.discards;
 	}
-	return fmemopen(g_dev.cache, strlen(g_dev.cache), "r");
+	return value == NULL ? NULL : fmemopen(value, strlen(value), "r");
+}
+
+/* The bdev punches only past the end of its file, which loses nothing. */
+static int
+dev_fallocate(int mode, uint64_t offset, uint64_t len)
+{
+	CU_ASSERT(mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE));
+	CU_ASSERT(offset >= g_ut.size && len > 0);
+	g_dev.punched++;
+	errno = EOPNOTSUPP;
+	return g_dev.punches ? 0 : -1;
 }
 
 static bool
@@ -242,6 +269,128 @@ test_write_cache(void)
 	memset(&g_dev, 0, sizeof(g_dev));
 }
 
+/* Write zeroes and unmap are announced if the device or the file does them. */
+static void
+test_zeroing_announced(void)
+{
+	static const struct {
+		const char	*queue;
+		const char	*zoned;
+		char		*zeroes;
+		char		*discards;
+		bool		punches;
+		bool		write_zeroes;
+		bool		unmap;
+	} cases[] = {
+		{ DISK, "none", "2097152\n", "2199023255040\n", false, true, true },
+		{ PARTITION, "none", "2097152\n", "2199023255040\n", false, true, true },
+		/* nothing is given back: a host would trim for nothing */
+		{ DISK, "none", "2097152\n", "0\n", false, true, false },
+		{ DISK, "none", "2097152\n", NULL, false, true, false },
+		/* the kernel would write the zeroes */
+		{ DISK, "none", "0\n", "2199023255040\n", false, false, false },
+		/* it does not say */
+		{ DISK, "none", NULL, NULL, false, false, false },
+		{ DISK, "host-managed", "2097152\n", "2199023255040\n", false, false, false },
+		/* a file, whose filesystem punches holes or not */
+		{ NULL, "none", NULL, NULL, true, true, true },
+		{ NULL, "none", NULL, NULL, false, false, false },
+	};
+	struct spdk_bdev *bdev;
+	size_t i;
+
+	for (i = 0; i < SPDK_COUNTOF(cases); i++) {
+		g_dev.queue = cases[i].queue;
+		g_dev.zoned = cases[i].zoned;
+		g_dev.zeroes = cases[i].zeroes;
+		g_dev.discards = cases[i].discards;
+		g_dev.punches = cases[i].punches;
+		g_dev.punched = 0;
+		bench_up();
+		bdev = create();
+		SPDK_CU_ASSERT_FATAL(bdev != NULL);
+		CU_ASSERT(bdev->fn_table->io_type_supported(bdev->ctxt, SPDK_BDEV_IO_TYPE_WRITE_ZEROES) ==
+			  cases[i].write_zeroes);
+		CU_ASSERT(bdev->fn_table->io_type_supported(bdev->ctxt, SPDK_BDEV_IO_TYPE_UNMAP) ==
+			  cases[i].unmap);
+		CU_ASSERT(cases[i].queue == NULL || g_dev.zeroes == NULL || g_dev.punched == 0);
+		CU_ASSERT(bdev->fn_table->destruct(bdev->ctxt) == 0);
+		bench_down();
+	}
+	memset(&g_dev, 0, sizeof(g_dev));
+}
+
+/* The operation a write zeroes or an unmap of 3 blocks has just sent. */
+static bool
+sent(int mode)
+{
+	const struct io_uring_sqe *sqe = &g_ut.own.sqes[(g_ut.own.r->sq.sqe_tail - 1) & (UT_RING - 1)];
+
+	return sqe->opcode == IORING_OP_FALLOCATE && sqe->fd == uring_from_bdev(g_ut.bdev)->fd &&
+	       (int)sqe->len == (mode | FALLOC_FL_KEEP_SIZE) && sqe->off == 16 * UT_BLOCK &&
+	       sqe->addr == 3 * UT_BLOCK;
+}
+
+/* Zeroes are written and blocks given back with no data. A mode that is refused is replaced by the
+ * other, which reads as zeroes too; with none, nothing is said to be zeroed. */
+static void
+test_zeroing(void)
+{
+	static const struct {
+		enum spdk_bdev_io_type	type;
+		int			mode;
+		int			other;
+	} cases[] = {
+		{ SPDK_BDEV_IO_TYPE_WRITE_ZEROES, FALLOC_FL_ZERO_RANGE, FALLOC_FL_PUNCH_HOLE },
+		{ SPDK_BDEV_IO_TYPE_UNMAP, FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE },
+	};
+	const struct spdk_bdev_fn_table *fn;
+	struct ut_io *io, *second;
+	size_t i;
+
+	for (i = 0; i < SPDK_COUNTOF(cases); i++) {
+		ut_start();
+		fn = g_ut.bdev->fn_table;
+		io = ut_submit(cases[i].type, 3, NULL);
+		CU_ASSERT(sent(cases[i].mode));
+		poll_threads();
+		CU_ASSERT(io->completions == 0);
+		ut_own_done(io, 0);
+		ut_check(io, SPDK_BDEV_IO_STATUS_SUCCESS);
+
+		io = ut_submit(cases[i].type, 3, NULL);
+		ut_own_done(io, -ENOSPC);
+		ut_check(io, SPDK_BDEV_IO_STATUS_FAILED);
+
+		/* The ring is full: the bdev layer tries again. */
+		while (io_uring_get_sqe(g_ut.own.r) != NULL) {}
+		io = ut_submit(cases[i].type, 3, NULL);
+		ut_check(io, SPDK_BDEV_IO_STATUS_NOMEM);
+		g_ut.own.sq_head = g_ut.own.r->sq.sqe_tail;
+
+		/* Refused, of two in flight: each is tried again, the other way. */
+		io = ut_submit(cases[i].type, 3, NULL);
+		second = ut_submit(cases[i].type, 3, NULL);
+		ut_own_done(io, -EOPNOTSUPP);
+		ut_own_done(second, -EOPNOTSUPP);
+		ut_check(second, SPDK_BDEV_IO_STATUS_NOMEM);
+		CU_ASSERT(io->completions == 1 && io->status == SPDK_BDEV_IO_STATUS_NOMEM);
+		io->completions = 0;
+		fn->submit_request(g_ut.ch, &io->bdev_io);
+		CU_ASSERT(sent(cases[i].other));
+		ut_own_done(io, 0);
+		ut_check(io, SPDK_BDEV_IO_STATUS_SUCCESS);
+
+		/* The other is refused too. */
+		io = ut_submit(cases[i].type, 3, NULL);
+		CU_ASSERT(sent(cases[i].other));
+		ut_own_done(io, -EOPNOTSUPP);
+		ut_check(io, SPDK_BDEV_IO_STATUS_FAILED);
+		CU_ASSERT(g_ut.unregistered == 0);
+		ut_stop();
+	}
+}
+
 /* A flush is an fdatasync of the file, and ends with it. */
 static void
 test_flush(void)
@@ -345,6 +494,8 @@ main(int argc, char **argv)
 	suite = CU_add_suite("uring_faults", NULL, NULL);
 	CU_ADD_TEST(suite, test_create);
 	CU_ADD_TEST(suite, test_write_cache);
+	CU_ADD_TEST(suite, test_zeroing_announced);
+	CU_ADD_TEST(suite, test_zeroing);
 	CU_ADD_TEST(suite, test_flush);
 	CU_ADD_TEST(suite, test_ublk_domain);
 	CU_ADD_TEST(suite, test_no_site_missed);

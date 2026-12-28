@@ -21,11 +21,11 @@ Real `spdk_tgt` processes, on files, driven over their RPC socket by [`stack/sta
 
 | File | What it does |
 |:-----|:-------------|
-| `test_replicated_volume.py` | the volume of the product: two nodes, a tier and an lvol on each, a raid1 over LOCAL and TCP, a cbt, a host. Loses a node, a disk, the bytes of a disk, and stops during a rebuild. |
+| `test_replicated_volume.py` | the volume of the product: two nodes, a tier and an lvol on each, a raid1 over LOCAL and TCP, a cbt, a host. Loses a node, a disk, the bytes of a disk, has a node that hangs, dies with writes on their way, and stops during a rebuild. |
 | `test_tier_lvol.py` | moves under load, quiesce, retirement of a disk, crashes, a metadata disk that leaves and comes back |
-| `test_parity.py` | raid5f: corruption on data and on parity, a missing member, a crash |
+| `test_parity.py` | raid5f: corruption on data and on parity, a missing member, a crash with writes on their way |
 | `test_reactors.py` | several hosts that write on every reactor while members leave, clusters move, snapshots are taken |
-| `test_zero_copy.py` | a host disconnected with reads under way receives its own data or nothing. Goes by the address of a real interface: SPDK copies what it sends to the loopback |
+| `test_zero_copy.py` | a host disconnected with reads under way receives its own data or nothing. Goes by the address of a real interface: SPDK copies what it sends to the loopback. A read is answered with its data, without waiting for the host's TCP to acknowledge them |
 | `test_rpc_*.py` | the contract of each RPC of the fork ([`stack/contract.py`](stack/contract.py)) |
 
 The host remembers each write it was acknowledged, and reads them all back: `Volume.check()`.

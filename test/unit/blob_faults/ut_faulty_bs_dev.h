@@ -49,6 +49,7 @@ TAILQ_HEAD(ut_medium_writes, ut_medium_write);
 
 struct ut_medium_io {
 	struct spdk_bs_dev_cb_args	*cb_args;
+	struct spdk_thread		*thread;
 	struct ut_medium_write		*write;
 	uint64_t			flush_seq;
 	enum ut_medium_op		op;
@@ -79,14 +80,19 @@ static struct {
 	uint32_t		num_landing;
 	/* Writes go to the medium past those the cache holds, which stay there */
 	bool			through;
-	/* The I/O and the requests of this thread do not fail */
-	struct spdk_thread	*spared;
 	/* A channel always has a request left */
 	bool			spare_requests;
-	/* The writes to this LBA wait for ut_medium_release(), which does the newest first: a device
-	 * orders nothing between two writes in flight */
+	/* The writes and the discards to this LBA wait for ut_medium_release(), which does the newest
+	 * first: a device orders nothing between two writes in flight */
 	uint64_t		hold_lba;
+	/* The writes of zeroes wait too */
+	bool			hold_zeroes;
 	struct ut_medium_ios	held;
+	/* The next I/O to this LBA fails */
+	uint64_t		fail_lba;
+	/* The power goes with this write, the first being 1: what comes before it is as it was after
+	 * the last one */
+	uint32_t		cut_at;
 
 	uint64_t		count[UT_MEDIUM_NUM_OPS];
 } g_medium;
@@ -171,25 +177,30 @@ ut_medium_land(struct ut_medium_write *w)
 	return w;
 }
 
-static inline bool
-ut_medium_spared(void)
-{
-	return g_medium.spared != NULL && spdk_get_thread() == g_medium.spared;
-}
+static inline void ut_medium_power_off(void);
 
 static inline void
 ut_medium_submit(enum ut_medium_op op, uint64_t lba, uint64_t num_blocks, struct iovec *iov,
 		 int iovcnt, struct spdk_bs_dev_cb_args *cb_args)
 {
 	struct ut_medium_io *io = calloc(1, sizeof(*io));
-	bool failed = !ut_medium_spared() && UT_FAULT("I/O of the store's device");
+	bool failed = UT_FAULT("I/O of the store's device");
 	struct ut_medium_write *w;
 	/* the iovecs may be longer than that */
 	size_t len, off = lba * UT_LBA, end = off + num_blocks * UT_LBA;
 	int i;
 
 	SPDK_CU_ASSERT_FATAL(io != NULL);
+	if ((op == UT_MEDIUM_WRITE || op == UT_MEDIUM_ZERO) && g_medium.cut_at != 0 &&
+	    --g_medium.cut_at == 0) {
+		ut_medium_power_off();
+	}
+	if (g_medium.fail_lba != 0 && lba == g_medium.fail_lba) {
+		g_medium.fail_lba = 0;
+		failed = true;
+	}
 	io->cb_args = cb_args;
+	io->thread = spdk_get_thread();
 	io->op = op;
 	io->rc = failed ? -EIO : 0;
 	io->done = !failed || g_medium.num_landing > 0;
@@ -210,11 +221,18 @@ ut_medium_submit(enum ut_medium_op op, uint64_t lba, uint64_t num_blocks, struct
 		case UT_MEDIUM_WRITE:
 		case UT_MEDIUM_ZERO:
 			io->write = ut_medium_write_alloc(lba, num_blocks, iov, iovcnt);
-			if (g_medium.hold_lba != 0 && lba == g_medium.hold_lba) {
+			if ((g_medium.hold_lba != 0 && lba == g_medium.hold_lba) ||
+			    (g_medium.hold_zeroes && op == UT_MEDIUM_ZERO)) {
 				TAILQ_INSERT_TAIL(&g_medium.held, io, link);
 				return;
 			}
 			io->write = ut_medium_land(io->write);
+			break;
+		case UT_MEDIUM_UNMAP:
+			if (g_medium.hold_lba != 0 && lba == g_medium.hold_lba) {
+				TAILQ_INSERT_TAIL(&g_medium.held, io, link);
+				return;
+			}
 			break;
 		case UT_MEDIUM_FLUSH:
 			/* It covers the writes up to the first one still in flight. */
@@ -240,10 +258,13 @@ ut_medium_release(void)
 	uint32_t n = 0;
 
 	g_medium.hold_lba = 0;
+	g_medium.hold_zeroes = false;
 	while ((io = TAILQ_LAST(&g_medium.held, ut_medium_ios)) != NULL) {
 		TAILQ_REMOVE(&g_medium.held, io, link);
-		io->write = ut_medium_land(io->write);
-		spdk_thread_send_msg(spdk_get_thread(), ut_medium_done, io);
+		if (io->write != NULL) {
+			io->write = ut_medium_land(io->write);
+		}
+		spdk_thread_send_msg(io->thread, ut_medium_done, io);
 		n++;
 	}
 	return n;
@@ -333,9 +354,13 @@ ut_medium_destroy_channel(struct spdk_bs_dev *dev, struct spdk_io_channel *ch)
 {
 }
 
+/* Those the store has not given back */
+static uint32_t g_medium_num_devs;
+
 static void
 ut_medium_destroy_dev(struct spdk_bs_dev *dev)
 {
+	g_medium_num_devs--;
 	free(dev);
 }
 
@@ -346,6 +371,7 @@ ut_medium_dev(uint64_t num_blocks)
 	struct spdk_bs_dev *dev = calloc(1, sizeof(*dev));
 
 	SPDK_CU_ASSERT_FATAL(dev != NULL && num_blocks <= UT_MEDIUM_BLOCKS);
+	g_medium_num_devs++;
 	dev->create_channel = ut_medium_create_channel;
 	dev->destroy_channel = ut_medium_destroy_channel;
 	dev->destroy = ut_medium_destroy_dev;
@@ -368,7 +394,7 @@ ut_medium_dev(uint64_t num_blocks)
 static inline bool
 ut_faulty_request(void)
 {
-	return !ut_medium_spared() && !g_medium.spare_requests && UT_FAULT("a request of the channel");
+	return !g_medium.spare_requests && UT_FAULT("a request of the channel");
 }
 
 /* ── The bench ─────────────────────────────────────────────────────── */
@@ -412,8 +438,8 @@ ut_medium_move(uint64_t dst, uint64_t src, uint64_t num_blocks)
 	memcpy(g_medium_now.data + dst * UT_LBA, g_medium_data + src * UT_LBA, num_blocks * UT_LBA);
 }
 
-/* The power goes, with nothing in flight. What the device had is put aside, to come back from it
- * in each of the ways it may, until ut_medium_forget(). */
+/* The power goes. What the device had is put aside, to come back from it in each of the ways it may,
+ * until ut_medium_forget(). What it is asked from there on is to nobody. */
 static inline void
 ut_medium_power_off(void)
 {

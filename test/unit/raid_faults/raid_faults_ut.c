@@ -668,6 +668,66 @@ test_superblock_of_a_leg(void)
 	CU_ASSERT(ut_each_fault(run_restamp) > 5);
 }
 
+/* ── The flush of a raid5f ─────────────────────────────────────────── */
+
+static uint8_t g_r5_legs;
+
+static int
+flush_r5(void)
+{
+	struct ut_host *h = &g_host;
+
+	h->outstanding++;
+	h->last_status = -EINPROGRESS;
+	SPDK_CU_ASSERT_FATAL(spdk_bdev_flush_blocks(h->desc, h->ch, 0, 4, ut_host_done, h) == 0);
+	settle();
+	CU_ASSERT(h->outstanding == 0);
+	return h->last_status;
+}
+
+/* What the host wrote is on the medium of every member once the flush is answered. */
+static void
+run_flush_raid5f(void)
+{
+	int rc;
+	uint8_t i;
+
+	bench_open(3);
+	SPDK_CU_ASSERT_FATAL(raid_create(SPDK_BDEV_RAID_LEVEL_RAID5F, 8, true) == 0);
+	raid_open();
+	CU_ASSERT(spdk_bdev_io_type_supported(&g_raid->bdev, SPDK_BDEV_IO_TYPE_FLUSH));
+	CU_ASSERT(!spdk_bdev_io_type_supported(&g_raid->bdev, SPDK_BDEV_IO_TYPE_UNMAP));
+	if (g_r5_legs == 2) {
+		CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg2'}") == 0);
+	}
+	host_fill(0x11);
+
+	ut_faults_on();
+	rc = flush_r5();
+	ut_faults_off();
+
+	CU_ASSERT(rc == 0 || ut_fault_fired());
+	if (rc != 0) {
+		CU_ASSERT(flush_r5() == 0);
+	}
+	for (i = 0; i < g_r5_legs; i++) {
+		CU_ASSERT(memcmp(g_legs[i]->durable + DATA_OFFSET * UT_BLOCKLEN, leg_data(g_legs[i]),
+				 DATA * UT_BLOCKLEN) == 0);
+	}
+
+	ut_host_close(&g_host);
+	CU_ASSERT(raid_delete() == 0);
+	legs_teardown();
+}
+
+static void
+test_flush_raid5f(void)
+{
+	for (g_r5_legs = 2; g_r5_legs <= 3; g_r5_legs++) {
+		CU_ASSERT(ut_each_fault(run_flush_raid5f) >= 2u * g_r5_legs);
+	}
+}
+
 /* ── The end ───────────────────────────────────────────────────────── */
 
 static void
@@ -705,6 +765,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_membership);
 	CU_ADD_TEST(suite, test_ownership);
 	CU_ADD_TEST(suite, test_superblock_of_a_leg);
+	CU_ADD_TEST(suite, test_flush_raid5f);
 	/* the last: it counts what the others failed */
 	CU_ADD_TEST(suite, test_every_site_failed);
 

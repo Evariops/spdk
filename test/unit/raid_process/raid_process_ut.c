@@ -261,19 +261,6 @@ at_each_turn_of_each_pass(const struct event *event)
 	}
 }
 
-/* Upstream's: from the start of its add until it is a member, which is once its superblock was
- * read, the raid neither lets go of a disk that goes, nor knows of itself going down with its
- * other member (raid_bdev_configure() asserts). What would do that comes after. */
-static void
-let_leg1_join(void)
-{
-	const struct raid_base_bdev_info *base_info = member(g_legs[1]);
-
-	while (base_info != NULL && !base_info->is_configured) {
-		turn();
-	}
-}
-
 /* ── The raid is deleted ───────────────────────────────────────────── */
 
 static uint64_t g_writes_at_answer;
@@ -303,10 +290,6 @@ note_answer(void)
 static void
 delete_raid(void)
 {
-	if (g_pass->slow_disks) {
-		/* upstream's too: a delete frees the member under the read of its superblock */
-		let_leg1_join();
-	}
 	spdk_put_io_channel(g_host.ch);
 	spdk_bdev_close(g_host.desc);
 	free(g_host.buf);
@@ -370,15 +353,11 @@ static void
 check_target_gone(void)
 {
 	CU_ASSERT(g_other.answers == 1);
-	if (g_joining) {
-		/* not there to be removed: its add goes on to its end */
-		CU_ASSERT(g_other.rc == -ENODEV);
-		CU_ASSERT(g_rpc.rc == 0 && serves(g_legs[1]));
-	} else {
-		CU_ASSERT(g_other.rc == 0);
-		CU_ASSERT(member(g_legs[1]) == NULL && leg_is_free(g_legs[1]));
-		CU_ASSERT(num_serving() == g_num_legs - 1);
-	}
+	CU_ASSERT(g_other.rc == 0);
+	/* its add ends there, unless the raid heard of the disk once it was a member */
+	CU_ASSERT(!g_joining || g_pulled != NULL || g_rpc.rc == -ENODEV);
+	CU_ASSERT(member(g_legs[1]) == NULL && leg_is_free(g_legs[1]));
+	CU_ASSERT(num_serving() == g_num_legs - 1);
 	check_raid();
 	raid_close();
 }
@@ -387,9 +366,6 @@ check_target_gone(void)
 static void
 remove_source(void)
 {
-	if (g_num_legs == 2) {
-		let_leg1_join();
-	}
 	remove_member("leg0");
 }
 
@@ -435,8 +411,9 @@ pulled(void *ctx, int rc)
 static void
 pull(struct ut_disk *leg)
 {
-	let_leg1_join();
-	g_joining = false;
+	const struct raid_base_bdev_info *base_info = member(leg);
+
+	g_joining = base_info != NULL && !base_info->is_configured;
 	g_pulled = leg;
 	spdk_bdev_unregister(&leg->bdev, pulled, NULL);
 }
@@ -501,6 +478,13 @@ write_across_windows(void)
 	CU_ASSERT(host_write(DATA - 4, 4, 0x55) == 0);
 }
 
+static void
+write_zeroes_across_windows(void)
+{
+	CU_ASSERT(host_io(SPDK_BDEV_IO_TYPE_WRITE_ZEROES, 10, 8, 0) == 0);
+	CU_ASSERT(host_io(SPDK_BDEV_IO_TYPE_WRITE_ZEROES, DATA - 4, 4, 0) == 0);
+}
+
 /* The pass ended as if nothing had come. */
 static void
 check_pass_done(void)
@@ -517,6 +501,85 @@ test_host_writes_during_a_pass(void)
 	static const struct event event = {
 		"host write", write_across_windows, check_pass_done, true, true
 	};
+	static const struct event zeroes = {
+		"host write of zeroes", write_zeroes_across_windows, check_pass_done, true, true
+	};
+
+	at_each_turn_of_each_pass(&event);
+	at_each_turn_of_each_pass(&zeroes);
+}
+
+/* Over the end of a window, twice, with the same I/O of the bdev layer: the buffers of the first
+ * are its caller's own again. */
+static void
+unmap_after_a_write(void)
+{
+	struct ut_host *h = &g_host;
+	struct iovec iov = { h->buf, 8 * UT_BLOCKLEN };
+	uint64_t lba;
+
+	h->outstanding++;
+	CU_ASSERT(spdk_bdev_writev_blocks(h->desc, h->ch, &iov, 1, 10, 8, ut_host_done, h) == 0);
+	while (h->outstanding > 0) {
+		turn();
+	}
+	iov.iov_base = NULL;
+	h->outstanding++;
+	CU_ASSERT(spdk_bdev_unmap_blocks(h->desc, h->ch, 10, 8, ut_host_done, h) == 0);
+	while (h->outstanding > 0) {
+		turn();
+	}
+	CU_ASSERT(h->last_status == 0 && iov.iov_base == NULL);
+	for (lba = 10; lba < 18; lba++) {
+		g_want[lba] = FILL(0);
+	}
+}
+
+static void
+test_host_unmaps_during_a_pass(void)
+{
+	static const struct event event = {
+		"host unmap", unmap_after_a_write, check_pass_done, true, true
+	};
+
+	/* its windows wait for each other: the offset stands at the end of the first */
+	at_each_turn(&g_passes[2], &event);
+}
+
+/* ── The raid grows ────────────────────────────────────────────────── */
+
+/* With its disks, and the host writes there at once. */
+static void
+grow(void)
+{
+	uint8_t i;
+
+	for (i = 0; i < g_num_legs; i++) {
+		ut_disk_grow_start(g_legs[i], DATA_OFFSET + 2 * DATA);
+	}
+	while (g_raid->bdev.blockcnt == DATA) {
+		turn();
+	}
+	ut_host_write_start(&g_host, 2 * DATA - 4, 4, 0x77);
+}
+
+/* Every member has it. */
+static void
+check_grown(void)
+{
+	uint8_t i;
+
+	CU_ASSERT(g_host.outstanding == 0 && g_host.last_status == 0);
+	for (i = 0; i < g_num_legs; i++) {
+		CU_ASSERT(ut_holds(g_legs[i], DATA_OFFSET + 2 * DATA - 4, 4, 0x77));
+	}
+	check_pass_done();
+}
+
+static void
+test_raid_grows_during_a_pass(void)
+{
+	static const struct event event = { "raid grown", grow, check_grown, false, true };
 
 	at_each_turn_of_each_pass(&event);
 }
@@ -562,6 +625,184 @@ test_another_thread_during_a_pass(void)
 	at_each_turn_of_each_pass(&event);
 }
 
+static struct spdk_io_channel *(*g_get_module_channel)(struct raid_bdev *raid_bdev);
+
+/* In the middle of raid_bdev_create_cb(): the other threads go on until the rebuild is over. */
+static struct spdk_io_channel *
+get_module_channel_late(struct raid_bdev *raid_bdev)
+{
+	int n, i;
+
+	raid_bdev->module->get_io_channel = g_get_module_channel;
+	for (i = 0; i < 1000 && raid_bdev->channel_process != NULL; i++) {
+		for (n = 0; n < UT_NUM_THREADS + UT_MAX_RAID_THREADS; n++) {
+			if (n != 1) {
+				poll_one_thread(n);
+			}
+		}
+		spdk_delay_us(10 * 1000);
+	}
+	set_thread(1);
+	return g_get_module_channel(raid_bdev);
+}
+
+static void
+open_as_the_pass_ends(void)
+{
+	g_get_module_channel = g_raid->module->get_io_channel;
+	g_raid->module->get_io_channel = get_module_channel_late;
+	open_on_another_thread();
+	CU_ASSERT(g_raid->module->get_io_channel == g_get_module_channel);
+}
+
+static void
+test_another_thread_as_a_pass_ends(void)
+{
+	static const struct event event = {
+		"end while the raid is opened", open_as_the_pass_ends, check_other_thread, true
+	};
+
+	at_each_turn(&g_passes[0], &event);
+	at_each_turn(&g_passes[3], &event);
+}
+
+/* Whether the raid gives leg1 the I/O of that thread */
+static bool
+has_leg1(int thread)
+{
+	struct raid_bdev_io_channel *raid_ch;
+	struct spdk_io_channel *ch;
+	bool has;
+
+	set_thread(thread);
+	ch = spdk_get_io_channel(g_raid);
+	raid_ch = spdk_io_channel_get_ctx(ch);
+	has = raid_ch->base_channel[1] != NULL;
+	spdk_put_io_channel(ch);
+	set_thread(0);
+	return has;
+}
+
+/* leg0 is removed as its copy ends, and the thread of the rebuild hears of it late: leg1 is a member
+ * for every channel, or for none. */
+static void
+test_source_removed_as_a_pass_ends(void)
+{
+	struct raid_bdev_process *process;
+	uint32_t at, i;
+	bool over = false;
+	int n;
+
+	for (at = 0; !over; at++) {
+		bench_open_raid(2);
+		prepare_out();
+		open_on_another_thread();
+		start_rebuild();
+		for (i = 0; i < at && !pass_is_over(); i++) {
+			turn();
+		}
+		over = pass_is_over();
+		g_pass = &g_passes[0];
+		g_pulled = NULL;
+		memset(&g_other, 0, offsetof(struct spdk_jsonrpc_request, text));
+		process = g_raid->process;
+		remove_source();
+		while (poll_one_thread(0)) {
+		}
+		for (n = 0; n < UT_MAX_RAID_THREADS; n++) {
+			poll_one_thread(UT_NUM_THREADS + n);
+		}
+		while (process != NULL && process->state != RAID_PROCESS_STATE_STOPPED) {
+			turn();
+		}
+		if (process == NULL) {
+			/* the raid is about to tell the last channels */
+			settle();
+		}
+		CU_ASSERT(has_leg1(0) == has_leg1(1));
+		set_thread(1);
+		ut_host_close(&g_other_host);
+		set_thread(0);
+		settle_for(SPDK_SEC_TO_USEC);
+		check_source_gone();
+		restart(9);
+		bench_end();
+		SPDK_CU_ASSERT_FATAL(at < 1000);
+	}
+}
+
+/* It writes at once into the window that is ending, at any step of that end: the leg that is given
+ * its data has the write too. The verify that follows looks at 64 windows, and corrects what it
+ * finds there: the raid has more. */
+static void
+test_another_thread_as_a_window_ends(void)
+{
+	const uint64_t lba = 70;
+	struct spdk_raid_bdev_opts opts;
+	uint32_t at, i;
+	bool over = false;
+
+	for (at = 0; !over; at++) {
+		bench_open_raid(2);
+		for (i = 0; i < 2; i++) {
+			ut_disk_grow(g_legs[i], DATA_OFFSET + 2 * DATA);
+		}
+		raid_bdev_get_opts(&opts);
+		opts.process_window_size_kb = UT_BLOCKLEN / 1024;
+		CU_ASSERT(raid_bdev_set_opts(&opts) == 0);
+		prepare_out();
+		start_rebuild();
+		while (g_raid->process == NULL || g_raid->process->window_offset < lba) {
+			turn();
+		}
+		for (i = 0; i < at; i++) {
+			turn();
+		}
+		over = g_raid->process->window_offset > lba;
+		set_thread(1);
+		ut_host_open(&g_other_host, "r", true);
+		ut_host_write_start(&g_other_host, lba, 1, 0x77);
+		set_thread(0);
+		settle_for(SPDK_SEC_TO_USEC);
+
+		CU_ASSERT(ut_holds(g_legs[0], DATA_OFFSET + lba, 1, 0x77));
+		CU_ASSERT(ut_holds(g_legs[1], DATA_OFFSET + lba, 1, 0x77));
+		set_thread(1);
+		ut_host_close(&g_other_host);
+		set_thread(0);
+		check_pass_done();
+		restart(9);
+		bench_end();
+		SPDK_CU_ASSERT_FATAL(at < 1000);
+	}
+	/* less would be a window that did not go through its steps */
+	CU_ASSERT(at > 5);
+}
+
+/* ── No memory ─────────────────────────────────────────────────────── */
+
+/* For a time, for a quiesce of the whole raid: a pass that reaches its end then waits for it. */
+static void
+refuse_quiesces(void)
+{
+	int i;
+
+	g_ut_no_quiesce = true;
+	for (i = 0; i < 100 && !pass_is_over(); i++) {
+		turn();
+	}
+	g_ut_no_quiesce = false;
+}
+
+static void
+test_no_memory_as_a_pass_ends(void)
+{
+	static const struct event event = { "no quiesce", refuse_quiesces, check_pass_done };
+
+	at_each_turn(&g_passes[0], &event);
+	at_each_turn(&g_passes[3], &event);
+}
+
 /* ── A disk fails ──────────────────────────────────────────────────── */
 
 static void
@@ -570,7 +811,15 @@ fail_write_of_target(void)
 	g_legs[1]->fail_next_writes = 1;
 }
 
-/* leg1 failed a write, of the pass or of the superblock, and is out; or no write came. */
+/* Below the offset of a rebuild and above it. */
+static void
+fail_host_write_on_target(void)
+{
+	g_legs[1]->fail_next_writes = 1;
+	write_across_windows();
+}
+
+/* leg1 failed a write, of the pass, of the host or of the superblock, and is out; or none came. */
 static void
 check_target_failed(void)
 {
@@ -599,18 +848,55 @@ check_source_unreadable(void)
 	raid_close();
 }
 
+/* One of the two is out of the window that the rebuild holds. The thread of the rebuild comes
+ * late: it hears of the failure when it is about to read leg0. */
+static void
+fail_host_write_on_source(void)
+{
+	int i, n;
+
+	g_legs[0]->fail_next_writes = 1;
+	ut_host_write_start(&g_host, 0, 1, 0x44);
+	ut_host_write_start(&g_host, DATA - 1, 1, 0x44);
+	g_want[0] |= FILL(0x44);
+	g_want[DATA - 1] |= FILL(0x44);
+	for (i = 0; i < 100; i++) {
+		for (n = 0; n < UT_NUM_THREADS; n++) {
+			poll_one_thread(n);
+		}
+	}
+}
+
+/* leg0 was the last with the data: the raid goes, unless leg1 has them too. */
+static void
+check_source_failed(void)
+{
+	g_legs[0]->fail_next_writes = 0;
+	CU_ASSERT(g_host.outstanding == 0);
+	CU_ASSERT(raid_is_down() == (g_rpc.rc != 0 || !serves(g_legs[1])));
+	raid_close();
+}
+
 static void
 test_disk_fails_during_a_pass(void)
 {
 	static const struct event target = {
 		"a write of leg1 fails", fail_write_of_target, check_target_failed
 	};
+	static const struct event write = {
+		"a host write fails on leg1", fail_host_write_on_target, check_target_failed, true, true
+	};
 	static const struct event source = {
 		"leg0 reads no more", fail_reads_of_source, check_source_unreadable
 	};
+	static const struct event source_write = {
+		"a host write fails on leg0", fail_host_write_on_source, check_source_failed
+	};
 
 	at_each_turn_of_each_pass(&target);
+	at_each_turn_of_each_pass(&write);
 	at_each_turn_of_each_pass(&source);
+	at_each_turn(&g_passes[0], &source_write);
 }
 
 /* ── Another pass starts ───────────────────────────────────────────── */
@@ -673,7 +959,13 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_member_removed_during_a_pass);
 	CU_ADD_TEST(suite, test_disk_pulled_during_a_pass);
 	CU_ADD_TEST(suite, test_host_writes_during_a_pass);
+	CU_ADD_TEST(suite, test_host_unmaps_during_a_pass);
+	CU_ADD_TEST(suite, test_raid_grows_during_a_pass);
 	CU_ADD_TEST(suite, test_another_thread_during_a_pass);
+	CU_ADD_TEST(suite, test_another_thread_as_a_window_ends);
+	CU_ADD_TEST(suite, test_another_thread_as_a_pass_ends);
+	CU_ADD_TEST(suite, test_source_removed_as_a_pass_ends);
+	CU_ADD_TEST(suite, test_no_memory_as_a_pass_ends);
 	CU_ADD_TEST(suite, test_disk_fails_during_a_pass);
 	CU_ADD_TEST(suite, test_another_pass_during_a_pass);
 

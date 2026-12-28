@@ -75,7 +75,7 @@ class Cbt(ContractTest):
         self.export()
 
         # ── Without an epoch: one that is opened covers what was written since the last reset
-        # or the last rotation ──
+        # or the last rotation but one ──
         self.write(3)
         self.ask("bdev_cbt_reset", {"name": "c"}, refused=[UNKNOWN])
         self.write(9)
@@ -111,7 +111,7 @@ class Cbt(ContractTest):
         self.write(50)
         dirty = self.ask("bdev_cbt_epoch_get_dirty_ranges", epoch, {"max_ranges": 9},
                          [UNKNOWN, NO_EPOCH])
-        self.assertEqual((self.chunks(dirty), dirty["truncated"]), ([5, 6, 12, 40], False))
+        self.assertEqual((self.chunks(dirty), dirty["truncated"]), ([5, 6, 9, 12, 40], False))
         some = self.rpc("bdev_cbt_epoch_get_dirty_ranges", max_ranges=1, **epoch)
         self.assertEqual((self.chunks(some), some["truncated"]), ([5, 6], True))
         listed = self.ask("bdev_cbt_epoch_list", {"name": "c"}, refused=[UNKNOWN])
@@ -124,8 +124,8 @@ class Cbt(ContractTest):
                  (errno.EPERM, {"target_bdev_name": "c"})]
         copy = {**epoch, "target_bdev_name": "copy"}
         done = self.ask("bdev_cbt_partial_rebuild", copy, options, wrong)
-        self.assertEqual((done["completed"], done["chunks_copied"]), (True, 4))
-        self.same_as_the_volume([5, 6, 12, 40])
+        self.assertEqual((done["completed"], done["chunks_copied"]), (True, 5))
+        self.same_as_the_volume([5, 6, 9, 12, 40])
         # a target that ends before the last dirty chunk
         self.refused(errno.EINVAL, self.tgt, "bdev_cbt_partial_rebuild", **epoch,
                      target_bdev_name="small")

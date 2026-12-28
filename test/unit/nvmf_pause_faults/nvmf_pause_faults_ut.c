@@ -151,19 +151,22 @@ namespace_joins(void)
 }
 
 static bool g_force, g_joins;
+static int g_half_way;
 
 static void
 run_resume(void)
 {
 	struct spdk_jsonrpc_request resume;
-	struct ut_cmd w;
+	struct ut_cmd first, w;
 	char token[64];
+	bool half_way, began;
 
 	ut_setup();
 	snprintf(token, sizeof(token), "%s", ut_pause(TTL));
 	if (g_joins) {
 		namespace_joins();
 	}
+	ut_write(&first, 0, 1);
 	ut_write(&w, 1, 1);
 	ut_faults_on();
 	if (g_force) {
@@ -172,41 +175,63 @@ run_resume(void)
 		ut_rpc_start(&resume, RESUME, token);
 	}
 	ut_faults_off();
+	half_way = !resume.replied;
+	if (half_way) {
+		/* Evariops 0179: the first poll group let its write through, then the second
+		 * failed. The first pauses again, once its write is done. */
+		CU_ASSERT(first.at_bdev && !w.at_bdev);
+		ut_write_done(&first);
+		g_half_way++;
+	}
 
 	CU_ASSERT(resume.replied);
 	CU_ASSERT(resume.error == 0 || ut_fault_fired());
 	if (resume.error != 0) {
-		/* It stands: the same resume may be asked again, and knows the barrier for intact.
-		 * If nobody does, the deadline is left. */
+		/* It stands: the same resume may be asked again. If nobody does, the deadline is
+		 * left. The barrier is intact if no poll group was asked to resume. */
+		began = strstr(resume.msg, "resume failed") != NULL;
+		CU_ASSERT(began || !half_way);
 		ut_check_held(&w);
 		if (g_force) {
 			time_passes(TTL_MS);
 		} else {
-			ut_check_resume(token, true, true);
+			ut_check_resume(token, true, !began);
 		}
+	}
+	if (!half_way) {
+		ut_write_done(&first);
 	}
 	ut_write_done(&w);
 	check_works();
 	ut_teardown();
 }
 
-/* Nobody resumes: the deadline does, at its second try if the first found no memory. */
+/* Nobody resumes: the deadline does, at its second try if the first found no memory. Evariops 0179:
+ * unless the pause's owner comes between, who learns of a write let through by the first try. */
 static void
 run_deadline(void)
 {
-	struct ut_cmd w;
+	struct ut_cmd first, w;
+	char token[64];
 
 	ut_setup();
-	ut_pause(TTL);
+	snprintf(token, sizeof(token), "%s", ut_pause(TTL));
 	if (g_joins) {
 		namespace_joins();
 	}
+	ut_write(&first, 0, 1);
 	ut_write(&w, 1, 1);
 	ut_faults_on();
 	time_passes(TTL_MS);
 	ut_faults_off();
 	CU_ASSERT(w.at_bdev || ut_fault_fired());
-	time_passes(TTL_MS);
+	if (first.at_bdev && !w.at_bdev) {
+		ut_write_done(&first);
+		ut_check_resume(token, true, false);
+	} else {
+		time_passes(TTL_MS);
+		ut_write_done(&first);
+	}
 	ut_write_done(&w);
 	check_works();
 	ut_teardown();
@@ -289,6 +314,7 @@ test_resume(void)
 		CU_ASSERT(ut_each_fault(run_resume) > 0);
 		CU_ASSERT(ut_each_fault(run_deadline) > 0);
 	}
+	CU_ASSERT(g_half_way > 0);
 }
 
 static void

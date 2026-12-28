@@ -350,10 +350,14 @@ static void
 test_one_at_a_time(void)
 {
 	static struct spdk_jsonrpc_request first;
+	uint64_t reads;
 	int rc = -EINPROGRESS;
 
 	raid5f_setup(NUM_STRIPES, true);
+	reads = g_legs[2]->count[SPDK_BDEV_IO_TYPE_READ];
 	verify_stopped_at(&first, 1);
+	/* the strips of a stripe are read together: that of leg2 did not wait for leg1 */
+	CU_ASSERT(g_legs[2]->count[SPDK_BDEV_IO_TYPE_READ] == reads + 1);
 	CU_ASSERT(rpc(rpc_bdev_raid_verify_ranges, "{'name':'r','token':'w'}") == -EBUSY);
 	CU_ASSERT(rpc_told(&g_rpc, "a verify ('v') is already running on raid bdev r"));
 	verify_goes_on(1);

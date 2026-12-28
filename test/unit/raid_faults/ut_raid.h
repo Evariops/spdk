@@ -420,6 +420,9 @@ static uint32_t g_ut_level_write_refused;
  * would copy, some thousands of times. */
 #undef RAID_BDEV_MIN_DATA_OFFSET_SIZE
 #define RAID_BDEV_MIN_DATA_OFFSET_SIZE	(64 * 1024)
+/* of the write-intent map: more than one for the few blocks of a bench */
+#undef RAID_WIB_REGION_SIZE
+#define RAID_WIB_REGION_SIZE	(8 * UT_BLOCKLEN)
 
 #define raid_bdev_readv_blocks_ext(...) \
 	UT_FAULT_SUBMIT("raid_bdev_readv_blocks_ext", raid_bdev_readv_blocks_ext(__VA_ARGS__))
@@ -437,6 +440,7 @@ static uint32_t g_ut_level_write_refused;
 #include "bdev/raid/bdev_raid_envelopes.c"
 #include "bdev/raid/bdev_raid_heat.c"
 #include "bdev/raid/bdev_raid_verify_ranges.c"
+#include "bdev/raid/bdev_raid_wib.c"
 #include "bdev/raid/bdev_raid_repair.c"
 #include "bdev/raid/bdev_raid_rpc.c"
 #undef raid_bdev_writev_blocks_ext
