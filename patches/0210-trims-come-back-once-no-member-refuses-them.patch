@@ -1,0 +1,64 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 2c29da5..86ffe9d 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -543,6 +543,23 @@ raid_bdev_deconfigure_base_bdev(struct raid_base_bdev_info *base_info)
+ 	__atomic_store_n(&base_info->read_preferred, false, __ATOMIC_RELAXED);
+ }
+ 
++/* Evariops 0188: whether a member takes no UNMAP. Asked before the channels have a new one, and
++ * (Evariops 0210) once one is out: the disks were given no trim any more after it left, or was only
++ * tried. */
++static void
++raid_bdev_update_no_unmap(struct raid_bdev *raid_bdev)
++{
++	struct raid_base_bdev_info *base_info;
++	bool no_unmap = false;
++
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		no_unmap |= base_info->desc != NULL &&
++			    !spdk_bdev_io_type_supported(spdk_bdev_desc_get_bdev(base_info->desc),
++					    SPDK_BDEV_IO_TYPE_UNMAP);
++	}
++	__atomic_store_n(&raid_bdev->no_unmap, no_unmap, __ATOMIC_RELAXED);
++}
++
+ /*
+  * brief:
+  * free resource of base bdev for raid bdev
+@@ -595,6 +612,7 @@ raid_bdev_free_base_bdev_resource(struct raid_base_bdev_info *base_info)
+ 	base_info->desc = NULL;
+ 	spdk_put_io_channel(base_info->app_thread_ch);
+ 	base_info->app_thread_ch = NULL;
++	raid_bdev_update_no_unmap(raid_bdev);
+ 
+ 	if (base_info->is_configured) {
+ 		raid_bdev_deconfigure_base_bdev(base_info);
+@@ -6532,11 +6550,9 @@ raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info, bool existi
+ 			      raid_bdev_action_cb cb_fn, void *cb_ctx)
+ {
+ 	struct raid_bdev *raid_bdev = base_info->raid_bdev;
+-	struct raid_base_bdev_info *iter;
+ 	struct spdk_bdev_desc *desc;
+ 	struct spdk_bdev *bdev;
+ 	const struct spdk_uuid *bdev_uuid;
+-	bool no_unmap;
+ 	int rc;
+ 
+ 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
+@@ -6704,14 +6720,7 @@ raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info, bool existi
+ 	 * to every member: an fsync on a replicated volume reaches every replica's drive. */
+ 	raid_bdev->bdev.write_cache |= bdev->write_cache;
+ 
+-	/* Evariops 0188: before the channels have this member */
+-	no_unmap = false;
+-	RAID_FOR_EACH_BASE_BDEV(raid_bdev, iter) {
+-		no_unmap |= iter->desc != NULL &&
+-			    !spdk_bdev_io_type_supported(spdk_bdev_desc_get_bdev(iter->desc),
+-					    SPDK_BDEV_IO_TYPE_UNMAP);
+-	}
+-	__atomic_store_n(&raid_bdev->no_unmap, no_unmap, __ATOMIC_RELAXED);
++	raid_bdev_update_no_unmap(raid_bdev);
+ 
+ 	assert(base_info->configure_cb == NULL);
+ 	base_info->configure_cb = cb_fn;

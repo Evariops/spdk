@@ -1,0 +1,59 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 7079a49..00059c6 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -6964,6 +6964,22 @@ raid_bdev_add_base_bdev(struct raid_bdev *raid_bdev, const char *name,
+ 	return rc;
+ }
+ 
++/* Evariops 0217: whether a raid can be made of the members that this superblock tells of. A raid5f
++ * that lost two of them used to write one that says so, and its last members then had every write
++ * that it acknowledged. */
++static bool
++raid_bdev_sb_has_enough_members(const struct raid_bdev_superblock *sb,
++				const struct raid_bdev *raid_bdev)
++{
++	uint8_t i, num = 0;
++
++	for (i = 0; i < sb->base_bdevs_size; i++) {
++		num += sb->base_bdevs[i].state == RAID_SB_BASE_BDEV_CONFIGURED;
++	}
++
++	return num >= raid_bdev->min_base_bdevs_operational;
++}
++
+ static int
+ raid_bdev_create_from_sb(const struct raid_bdev_superblock *sb, struct raid_bdev **raid_bdev_out)
+ {
+@@ -6977,7 +6993,11 @@ raid_bdev_create_from_sb(const struct raid_bdev_superblock *sb, struct raid_bdev
+ 		return rc;
+ 	}
+ 
+-	rc = raid_bdev_alloc_superblock(raid_bdev, sb->block_size);
++	if (raid_bdev_sb_has_enough_members(sb, raid_bdev)) {
++		rc = raid_bdev_alloc_superblock(raid_bdev, sb->block_size);
++	} else {
++		rc = -ENODEV;
++	}
+ 	if (rc != 0) {
+ 		/* Evariops 0205: out of the list too. Upstream left it there, freed. */
+ 		raid_bdev_cleanup_and_free(raid_bdev);
+@@ -7184,7 +7204,8 @@ raid_bdev_examine_sb(const struct raid_bdev_superblock *sb, struct spdk_bdev *bd
+ 			goto out;
+ 		}
+ 
+-		if (sb->seq_number > raid_bdev->sb->seq_number) {
++		if (sb->seq_number > raid_bdev->sb->seq_number &&
++		    raid_bdev_sb_has_enough_members(sb, raid_bdev)) {
+ 			SPDK_DEBUGLOG(bdev_raid,
+ 				      "raid superblock seq_number on bdev %s (%lu) greater than existing raid bdev %s (%lu)\n",
+ 				      bdev->name, sb->seq_number, raid_bdev->bdev.name, raid_bdev->sb->seq_number);
+@@ -7201,7 +7222,7 @@ raid_bdev_examine_sb(const struct raid_bdev_superblock *sb, struct spdk_bdev *bd
+ 			raid_bdev = NULL;
+ 		} else {
+ 			SPDK_DEBUGLOG(bdev_raid,
+-				      "raid superblock seq_number on bdev %s (%lu) not greater than existing raid bdev %s (%lu)\n",
++				      "raid superblock seq_number on bdev %s (%lu) does not replace existing raid bdev %s (%lu)\n",
+ 				      bdev->name, sb->seq_number, raid_bdev->bdev.name, raid_bdev->sb->seq_number);
+ 			/* use the current raid bdev superblock
+ 			 * Evariops 0216: with the same number too: a member that alone took the

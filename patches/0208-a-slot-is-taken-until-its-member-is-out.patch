@@ -1,0 +1,54 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index b7719a2..e40ee1c 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -6742,6 +6742,7 @@ raid_bdev_add_base_bdev(struct raid_bdev *raid_bdev, const char *name,
+ 			raid_bdev_action_cb cb_fn, void *cb_ctx)
+ {
+ 	struct raid_base_bdev_info *base_info = NULL, *iter;
++	bool leaving = false;
+ 	int rc;
+ 
+ 	assert(name != NULL);
+@@ -6778,13 +6779,25 @@ raid_bdev_add_base_bdev(struct raid_bdev *raid_bdev, const char *name,
+ 
+ 	if (base_info == NULL || raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE) {
+ 		RAID_FOR_EACH_BASE_BDEV(raid_bdev, iter) {
+-			if (iter->name == NULL && spdk_uuid_is_null(&iter->uuid)) {
+-				base_info = iter;
+-				break;
++			if (iter->name != NULL || !spdk_uuid_is_null(&iter->uuid)) {
++				continue;
+ 			}
++			/* Evariops 0208: the removal of the one before it is not over */
++			if (iter->remove_scheduled) {
++				leaving = true;
++				continue;
++			}
++			base_info = iter;
++			break;
+ 		}
+ 	}
+ 
++	if (base_info == NULL && leaving) {
++		SPDK_ERRLOG("the slot of raid bdev '%s' for new base bdev '%s' is not free yet\n",
++			    raid_bdev->bdev.name, name);
++		return -EBUSY;
++	}
++
+ 	if (base_info == NULL) {
+ 		SPDK_ERRLOG("no empty slot found in raid bdev '%s' for new base bdev '%s'\n",
+ 			    raid_bdev->bdev.name, name);
+@@ -7115,10 +7128,10 @@ raid_bdev_examine_sb(const struct raid_bdev_superblock *sb, struct spdk_bdev *bd
+ 		base_info = &raid_bdev->base_bdev_info[sb_base_bdev->slot];
+ 		/* Evariops 0099: the superblock names a joiner once it is promoted. Until then the
+ 		 * member it replaces is still named there, and may come back. */
+-		if (base_info->name != NULL) {
++		if (base_info->name != NULL || base_info->remove_scheduled) {
+ 			SPDK_ERRLOG("Bdev %s had slot %u of raid bdev %s, where %s is now\n",
+ 				    bdev->name, sb_base_bdev->slot, raid_bdev->bdev.name,
+-				    base_info->name);
++				    base_info->name != NULL ? base_info->name : "one that leaves");
+ 			rc = -EBUSY;
+ 			goto out;
+ 		}

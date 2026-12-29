@@ -1,0 +1,22 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index ef25be4..7079a49 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -7199,11 +7199,14 @@ raid_bdev_examine_sb(const struct raid_bdev_superblock *sb, struct spdk_bdev *bd
+ 			/* remove and then recreate the raid bdev using the newer superblock */
+ 			raid_bdev_delete(raid_bdev, false, NULL, NULL);
+ 			raid_bdev = NULL;
+-		} else if (sb->seq_number < raid_bdev->sb->seq_number) {
++		} else {
+ 			SPDK_DEBUGLOG(bdev_raid,
+-				      "raid superblock seq_number on bdev %s (%lu) smaller than existing raid bdev %s (%lu)\n",
++				      "raid superblock seq_number on bdev %s (%lu) not greater than existing raid bdev %s (%lu)\n",
+ 				      bdev->name, sb->seq_number, raid_bdev->bdev.name, raid_bdev->sb->seq_number);
+-			/* use the current raid bdev superblock */
++			/* use the current raid bdev superblock
++			 * Evariops 0216: with the same number too: a member that alone took the
++			 * last one may say something else than that of a raid assembled without
++			 * it */
+ 			sb = raid_bdev->sb;
+ 		}
+ 	}

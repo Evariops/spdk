@@ -1,0 +1,147 @@
+diff --git a/lib/bdev/bdev.c b/lib/bdev/bdev.c
+index e8c4f8a..c154b20 100644
+--- a/lib/bdev/bdev.c
++++ b/lib/bdev/bdev.c
+@@ -10180,14 +10180,24 @@ bdev_write_zero_buffer(void *ctx)
+ 	}
+ }
+ 
++/* Evariops 0212: what emulates an I/O gives it its status, with the cause of a failure, as the
++ * parts of a split one do: a raid1 keeps a member that is full, and fails one that only says that
++ * it failed. */
++static void
++bdev_io_take_status(struct spdk_bdev_io *parent_io, const struct spdk_bdev_io *bdev_io)
++{
++	parent_io->internal.status = bdev_io->internal.status;
++	parent_io->internal.error = bdev_io->internal.error;
++}
++
+ static void
+ bdev_write_zero_buffer_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ {
+ 	struct spdk_bdev_io *parent_io = cb_arg;
+ 
++	bdev_io_take_status(parent_io, bdev_io);
+ 	spdk_bdev_free_io(bdev_io);
+ 
+-	parent_io->internal.status = success ? SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_FAILED;
+ 	parent_io->internal.cb(parent_io, success, parent_io->internal.caller_ctx);
+ }
+ 
+@@ -11556,10 +11566,9 @@ bdev_copy_do_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg
+ {
+ 	struct spdk_bdev_io *parent_io = cb_arg;
+ 
++	bdev_io_take_status(parent_io, bdev_io);
+ 	spdk_bdev_free_io(bdev_io);
+ 
+-	/* Check return status of write */
+-	parent_io->internal.status = success ? SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_FAILED;
+ 	parent_io->internal.cb(parent_io, success, parent_io->internal.caller_ctx);
+ }
+ 
+@@ -11589,11 +11598,10 @@ bdev_copy_do_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ {
+ 	struct spdk_bdev_io *parent_io = cb_arg;
+ 
++	bdev_io_take_status(parent_io, bdev_io);
+ 	spdk_bdev_free_io(bdev_io);
+ 
+-	/* Check return status of read */
+ 	if (!success) {
+-		parent_io->internal.status = SPDK_BDEV_IO_STATUS_FAILED;
+ 		parent_io->internal.cb(parent_io, false, parent_io->internal.caller_ctx);
+ 		return;
+ 	}
+diff --git a/test/unit/lib/bdev/bdev.c/bdev_ut.c b/test/unit/lib/bdev/bdev.c/bdev_ut.c
+index a09e87d..d78dc5e 100644
+--- a/test/unit/lib/bdev/bdev.c/bdev_ut.c
++++ b/test/unit/lib/bdev/bdev.c/bdev_ut.c
+@@ -7221,6 +7221,79 @@ bdev_copy(void)
+ 	ut_fini_bdev();
+ }
+ 
++static void
++emulated_io_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	uint32_t cdw0;
++	int sct, *sc = cb_arg;
++
++	CU_ASSERT(!success);
++	spdk_bdev_io_get_nvme_status(bdev_io, &cdw0, &sct, sc);
++	CU_ASSERT_EQUAL(sct, SPDK_NVME_SCT_GENERIC);
++	spdk_bdev_free_io(bdev_io);
++}
++
++/* The I/O that a command is made of finds the bdev full. */
++static void
++emulated_io_fails(void)
++{
++	struct bdev_ut_io *bio = TAILQ_FIRST(&g_bdev_ut_channel->outstanding_io);
++
++	SPDK_CU_ASSERT_FATAL(bio != NULL);
++	TAILQ_REMOVE(&g_bdev_ut_channel->outstanding_io, bio, link);
++	g_bdev_ut_channel->outstanding_io_count--;
++	spdk_bdev_io_complete_nvme_status(spdk_bdev_io_from_ctx(bio), 0, SPDK_NVME_SCT_GENERIC,
++					  SPDK_NVME_SC_CAPACITY_EXCEEDED);
++}
++
++/* Evariops 0212: a command that the bdev layer makes of others fails for the reason that one of
++ * them did. */
++static void
++bdev_emulated_io_status(void)
++{
++	struct spdk_bdev *bdev;
++	struct spdk_bdev_desc *desc = NULL;
++	struct spdk_io_channel *ioch;
++	int sc;
++
++	ut_init_bdev(NULL);
++	bdev = allocate_bdev("bdev");
++	bdev->blocklen = 512;
++	ut_enable_io_type(bdev, SPDK_BDEV_IO_TYPE_WRITE_ZEROES, false);
++	ut_enable_io_type(bdev, SPDK_BDEV_IO_TYPE_COPY, false);
++	CU_ASSERT(spdk_bdev_open_ext("bdev", true, bdev_ut_event_cb, NULL, &desc) == 0);
++	SPDK_CU_ASSERT_FATAL(desc != NULL);
++	ioch = spdk_bdev_get_io_channel(desc);
++	SPDK_CU_ASSERT_FATAL(ioch != NULL);
++	fn_table.submit_request = stub_submit_request;
++	g_io_exp_status = SPDK_BDEV_IO_STATUS_SUCCESS;
++
++	sc = 0;
++	CU_ASSERT(spdk_bdev_write_zeroes_blocks(desc, ioch, 0, 8, emulated_io_done, &sc) == 0);
++	emulated_io_fails();
++	CU_ASSERT_EQUAL(sc, SPDK_NVME_SC_CAPACITY_EXCEEDED);
++
++	/* the read of a copy */
++	sc = 0;
++	CU_ASSERT(spdk_bdev_copy_blocks(desc, ioch, 0, 64, 8, emulated_io_done, &sc) == 0);
++	emulated_io_fails();
++	CU_ASSERT_EQUAL(sc, SPDK_NVME_SC_CAPACITY_EXCEEDED);
++
++	/* and its write */
++	sc = 0;
++	CU_ASSERT(spdk_bdev_copy_blocks(desc, ioch, 0, 64, 8, emulated_io_done, &sc) == 0);
++	CU_ASSERT_EQUAL(stub_complete_io(1), 1);
++	emulated_io_fails();
++	CU_ASSERT_EQUAL(sc, SPDK_NVME_SC_CAPACITY_EXCEEDED);
++
++	ut_enable_io_type(bdev, SPDK_BDEV_IO_TYPE_WRITE_ZEROES, true);
++	ut_enable_io_type(bdev, SPDK_BDEV_IO_TYPE_COPY, true);
++	spdk_put_io_channel(ioch);
++	spdk_bdev_close(desc);
++	free_bdev(bdev);
++	ut_fini_bdev();
++}
++
+ static void
+ bdev_copy_split_test(void)
+ {
+@@ -9011,6 +9084,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, for_each_bdev_test);
+ 	CU_ADD_TEST(suite, bdev_seek_test);
+ 	CU_ADD_TEST(suite, bdev_copy);
++	CU_ADD_TEST(suite, bdev_emulated_io_status);
+ 	CU_ADD_TEST(suite, bdev_copy_split_test);
+ 	CU_ADD_TEST(suite, examine_locks);
+ 	CU_ADD_TEST(suite, claim_v2_rwo);

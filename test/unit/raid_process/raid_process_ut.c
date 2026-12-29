@@ -325,6 +325,42 @@ test_raid_deleted_during_a_pass(void)
 	at_each_turn_of_each_pass(&event);
 }
 
+/* The target stops: the bdev layer unregisters the raid, and nobody asks the module for
+ * anything. */
+static void
+raid_unregistered(void *ctx, int rc)
+{
+	g_other.answers++;
+	g_other.rc = rc;
+}
+
+static void
+stop_target(void)
+{
+	spdk_put_io_channel(g_host.ch);
+	spdk_bdev_close(g_host.desc);
+	free(g_host.buf);
+	g_shutdown_started = true;
+	spdk_bdev_unregister(&g_raid->bdev, raid_unregistered, NULL);
+}
+
+static void
+check_stopped(void)
+{
+	g_shutdown_started = false;
+	CU_ASSERT(g_other.answers == 1 && g_other.rc == 0);
+	CU_ASSERT(raid_bdev_find_by_name("r") == NULL);
+	g_raid = NULL;
+}
+
+static void
+test_target_stops_during_a_pass(void)
+{
+	static const struct event event = { "the target stopped", stop_target, check_stopped };
+
+	at_each_turn_of_each_pass(&event);
+}
+
 /* ── A member leaves ───────────────────────────────────────────────── */
 
 /* leg1 when the event came: its add was read, and it was no member yet */
@@ -379,7 +415,9 @@ check_source_gone(void)
 	/* The raid that goes down waits for its host, and the answer to the request for the raid.
 	 * A disk that goes is let go of at once. */
 	CU_ASSERT(g_other.answers == (rebuilt || g_pulled != NULL ? 1 : 0));
-	CU_ASSERT(member(g_legs[0]) == NULL && leg_is_free(g_legs[0]));
+	/* leg1 may have been given all of the data by then, and leaves too: both stay until the
+	 * raid is gone, for no write to be on one of them alone */
+	CU_ASSERT((member(g_legs[0]) == NULL && leg_is_free(g_legs[0])) || g_other.answers == 0);
 	CU_ASSERT(raid_is_down() == !rebuilt);
 	if (rebuilt) {
 		CU_ASSERT(serves(g_legs[1]));
@@ -387,6 +425,7 @@ check_source_gone(void)
 	}
 	raid_close();
 	CU_ASSERT(g_other.answers == 1 && g_other.rc == 0);
+	CU_ASSERT(member(g_legs[0]) == NULL && leg_is_free(g_legs[0]));
 }
 
 static void
@@ -584,6 +623,36 @@ test_raid_grows_during_a_pass(void)
 	at_each_turn_of_each_pass(&event);
 }
 
+static void
+grow_and_remove_source(void)
+{
+	grow();
+	remove_source();
+}
+
+/* leg1 goes on alone if it was given what the raid gained too. */
+static void
+check_grown_without_source(void)
+{
+	CU_ASSERT(g_host.outstanding == 0);
+	CU_ASSERT(raid_is_down() || g_host.last_status != 0 ||
+		  ut_holds(g_legs[1], DATA_OFFSET + 2 * DATA - 4, 4, 0x77));
+	raid_close();
+	CU_ASSERT(g_other.answers == 1 && g_other.rc == 0);
+}
+
+static void
+test_raid_grows_and_loses_the_source(void)
+{
+	static const struct event event = {
+		"raid grown, leg0 removed", grow_and_remove_source, check_grown_without_source
+	};
+
+	at_each_turn(&g_passes[0], &event);
+	at_each_turn(&g_passes[3], &event);
+	at_each_turn(&g_passes[7], &event);
+}
+
 /* ── Another thread opens the raid ─────────────────────────────────── */
 
 static struct ut_host g_other_host;
@@ -731,6 +800,248 @@ test_source_removed_as_a_pass_ends(void)
 	}
 }
 
+/* leg0 leaves for good once leg1 was given all that it had, and is about to be a member: leg1 goes on
+ * alone, and the raid is created again of it and of a new disk. */
+static void
+test_source_lost_once_it_is_copied(void)
+{
+	static const struct event events[] = {
+		{ "leg0 removed", remove_source }, { "leg0 pulled", pull_source }
+	};
+	static const size_t passes[] = { 0, 3, 7 };
+	const struct raid_bdev_process *process;
+	const struct pass *pass;
+	uint32_t at, i, num_copied;
+	unsigned int failures;
+	size_t n, e;
+	bool over, copied;
+
+	for (n = 0; n < SPDK_COUNTOF(passes) * SPDK_COUNTOF(events); n++) {
+		pass = &g_passes[passes[n / SPDK_COUNTOF(events)]];
+		e = n % SPDK_COUNTOF(events);
+		over = false;
+		num_copied = 0;
+		for (at = 0; !over; at++) {
+			failures = CU_get_number_of_failures();
+			g_pulled = NULL;
+			bench_open_raid(2);
+			pass->prepare();
+			memset(&g_other, 0, offsetof(struct spdk_jsonrpc_request, text));
+			hold_disks(pass->slow_disks);
+			pass->start();
+			for (i = 0; i < at && !pass_is_over(); i++) {
+				turn();
+			}
+			over = pass_is_over();
+			process = g_raid->process;
+			copied = process != NULL ? process->target_flushed :
+				 serves(g_legs[1]) && member(g_legs[1])->is_configured;
+			num_copied += copied;
+			events[e].happen();
+			hold_disks(false);
+			settle_for(SPDK_SEC_TO_USEC);
+			if (copied) {
+				CU_ASSERT(g_other.answers == 1);
+				CU_ASSERT(!raid_is_down() && serves(g_legs[1]));
+				CU_ASSERT(member(g_legs[0]) == NULL);
+			}
+			raid_close();
+			if (g_pulled != NULL) {
+				plug_again();
+			}
+			if (copied) {
+				memset(g_legs[0]->data, 0, g_legs[0]->bdev.blockcnt * UT_BLOCKLEN);
+				memset(g_legs[0]->durable, 0, g_legs[0]->bdev.blockcnt * UT_BLOCKLEN);
+			}
+			restart(9);
+			CU_ASSERT(!copied || serves(g_legs[1]));
+			bench_end();
+			if (CU_get_number_of_failures() != failures) {
+				printf("\n  %s at the turn %u of %s%s\n", events[e].name, at,
+				       pass->name, copied ? ", copied" : "");
+			}
+			SPDK_CU_ASSERT_FATAL(at < 1000);
+		}
+		/* the end of a pass has several turns */
+		CU_ASSERT(num_copied > 3);
+	}
+}
+
+/* ── The power goes in the middle of a copy ────────────────────────── */
+
+/* A leg as the power leaves it: its superblock is the last one that it was asked to keep, its data
+ * all that it was given. */
+static uint8_t g_leg_left[(DATA_OFFSET + DATA) * UT_BLOCKLEN];
+
+static void
+power_goes(void)
+{
+	const size_t sb_size = DATA_OFFSET * UT_BLOCKLEN;
+
+	memcpy(g_leg_left, g_legs[1]->durable, sb_size);
+	memcpy(g_leg_left + sb_size, g_legs[1]->data + sb_size, sizeof(g_leg_left) - sb_size);
+}
+
+static void
+leg_put(struct ut_disk *leg, const uint8_t *data)
+{
+	uint8_t *copies[] = { leg->data, leg->durable };
+	size_t i;
+
+	for (i = 0; i < SPDK_COUNTOF(copies); i++) {
+		if (data != NULL) {
+			memcpy(copies[i], data, sizeof(g_leg_left));
+		} else {
+			memset(copies[i], 0, sizeof(g_leg_left));
+		}
+	}
+}
+
+/* The raid is as one of a volume that was in no view yet. */
+static void
+prepare_out_of_a_view(void)
+{
+	raid_close();
+	leg_put(g_legs[0], NULL);
+	leg_put(g_legs[1], NULL);
+	SPDK_CU_ASSERT_FATAL(create(2, 0) == 0);
+	raid_open();
+	CU_ASSERT(host_write(0, DATA, 0x11) == 0);
+	prepare_out();
+}
+
+static void
+prepare_out_and_blank(void)
+{
+	prepare_out();
+	leg_put(g_legs[1], NULL);
+}
+
+/* It was given what the host writes since, and nothing of what it missed. */
+static void
+prepare_write_only_and_write(void)
+{
+	prepare_write_only();
+	CU_ASSERT(host_write(20, 2, 0x44) == 0);
+}
+
+struct copy {
+	struct pass	pass;
+	/* leg1 holds all there is, before and after */
+	bool		whole;
+};
+
+static const struct copy g_copies[] = {
+	{ { "a rebuild", 2, prepare_out, start_rebuild } },
+	{ { "a rebuild of slow disks", 2, prepare_out, start_rebuild, .slow_disks = true } },
+	{ { "a rebuild of a new disk", 2, prepare_out_and_blank, start_rebuild } },
+	{ { "a rebuild out of a view", 2, prepare_out_of_a_view, start_rebuild } },
+	{ { "a seeded rebuild", 2, prepare_write_only_and_write, start_seeded_rebuild } },
+	{
+		{
+			"an add without a rebuild", 2, prepare_out_without_a_write,
+			start_add_without_rebuild
+		}, true
+	},
+};
+
+/* What is left of the volume is leg1, and a new disk or none in place of leg0. The raid of the two
+ * serves the whole volume, or what leg1 was before the copy, on the word of who asks for it. */
+static void
+check_what_is_left(const struct copy *copy, bool changed, uint8_t num_legs)
+{
+	bool is_whole = as_wanted(g_leg_left + DATA_OFFSET * UT_BLOCKLEN, NULL);
+	int rc;
+
+	leg_put(g_legs[0], NULL);
+	leg_put(g_legs[1], g_leg_left);
+	if (num_legs == 1) {
+		/* alone */
+		rc = rpc(rpc_bdev_raid_create, "{'name':'r','raid_level':'raid1','superblock':true,"
+			 "'uuid':'" RAID_UUID "','incarnation':'ut','base_bdevs':['leg1'],"
+			 "'declared_slots':2,'view_epoch':9,'lineage':'" LINEAGE "'}");
+		settle_for(100 * 1000);
+		g_raid = raid_bdev_find_by_name("r");
+	} else {
+		rc = create(2, 9);
+	}
+	CU_ASSERT(rc == 0 || rc == -ENODATA);
+	CU_ASSERT(rc != 0 || is_whole || !changed);
+	CU_ASSERT(rc == 0 || !copy->whole);
+	CU_ASSERT((rc == 0) == (g_raid != NULL));
+	if (rc == 0) {
+		raid_open();
+		CU_ASSERT(serves(g_legs[1]));
+		raid_close();
+	}
+}
+
+/* Both legs are there: the raid serves what leg0 has, and leg1 is given it again. */
+static void
+check_after_the_power_cut(void)
+{
+	leg_put(g_legs[1], g_leg_left);
+	SPDK_CU_ASSERT_FATAL(create(2, 9) == 0);
+	raid_open();
+	CU_ASSERT(serves(g_legs[0]));
+	bench_end();
+}
+
+static void
+test_power_goes_during_a_copy(void)
+{
+	static uint8_t before[DATA * UT_BLOCKLEN], leg0[sizeof(g_leg_left)];
+	const uint8_t *left = g_leg_left + DATA_OFFSET * UT_BLOCKLEN;
+	const struct pass *pass;
+	unsigned int failures;
+	uint32_t at, i, num_mixed;
+	bool over, changed;
+	size_t n;
+
+	for (n = 0; n < SPDK_COUNTOF(g_copies); n++) {
+		pass = &g_copies[n].pass;
+		over = false;
+		num_mixed = 0;
+		for (at = 0; !over; at++) {
+			failures = CU_get_number_of_failures();
+			bench_open_raid(2);
+			memcpy(before, leg_data(g_legs[1]), sizeof(before));
+			pass->prepare();
+			if (pass->prepare == prepare_out_and_blank) {
+				memset(before, 0, sizeof(before));
+			}
+			hold_disks(pass->slow_disks);
+			pass->start();
+			for (i = 0; i < at && !pass_is_over(); i++) {
+				turn();
+			}
+			over = pass_is_over();
+			power_goes();
+			memcpy(leg0, g_legs[0]->durable, sizeof(leg0));
+			hold_disks(false);
+			settle_for(SPDK_SEC_TO_USEC);
+			raid_close();
+
+			changed = memcmp(left, before, sizeof(before)) != 0;
+			num_mixed += changed && !as_wanted(left, NULL);
+			check_what_is_left(&g_copies[n], changed, 1);
+			check_what_is_left(&g_copies[n], changed, 2);
+			leg_put(g_legs[0], leg0);
+			/* out of a view, nothing tells a leg that was out from the others */
+			if (changed || pass->prepare != prepare_out_of_a_view) {
+				check_after_the_power_cut();
+			} else {
+				legs_teardown();
+			}
+			if (CU_get_number_of_failures() != failures) {
+				printf("\n  the power went at the turn %u of %s\n", at, pass->name);
+			}
+			SPDK_CU_ASSERT_FATAL(at < 1000);
+		}
+		CU_ASSERT(g_copies[n].whole ? num_mixed == 0 : num_mixed > 3);
+	}
+}
+
 /* It writes at once into the window that is ending, at any step of that end: the leg that is given
  * its data has the write too. The verify that follows looks at 64 windows, and corrects what it
  * finds there: the raid has more. */
@@ -801,6 +1112,65 @@ test_no_memory_as_a_pass_ends(void)
 
 	at_each_turn(&g_passes[0], &event);
 	at_each_turn(&g_passes[3], &event);
+}
+
+/* It asks again from time to time: the thread that would, at each of its turns, serves the hosts
+ * too. */
+static void
+test_pass_that_waits_for_memory(void)
+{
+	uint32_t i;
+	int n;
+
+	bench_open_raid(2);
+	prepare_out();
+	g_ut_quiesces_refused = 0;
+	g_ut_no_quiesce = true;
+	start_rebuild();
+	for (i = 0; i < 5000; i++) {
+		for (n = 0; n < UT_NUM_THREADS + UT_MAX_RAID_THREADS; n++) {
+			poll_one_thread(n);
+		}
+		spdk_delay_us(1000);
+	}
+	CU_ASSERT(g_ut_quiesces_refused >= 3 && g_ut_quiesces_refused <= 6);
+	g_ut_no_quiesce = false;
+	settle_for(2 * SPDK_SEC_TO_USEC);
+	CU_ASSERT(num_serving() == 2);
+	bench_end();
+}
+
+/* Another thread opens a channel during a rebuild, and there is no memory for a part of it. Nothing
+ * of it is left: the raid could not go. */
+static void
+run_open_channel(void)
+{
+	struct spdk_io_channel *ch;
+
+	bench_open_raid(2);
+	prepare_out_and_slow();
+	start_rebuild();
+	settle();
+	CU_ASSERT(g_raid->process != NULL);
+
+	set_thread(1);
+	ut_faults_on();
+	ch = spdk_bdev_get_io_channel(g_host.desc);
+	ut_faults_off();
+	CU_ASSERT((ch == NULL) == ut_fault_fired());
+	if (ch != NULL) {
+		spdk_put_io_channel(ch);
+	}
+	set_thread(0);
+	settle_for(SPDK_SEC_TO_USEC);
+	CU_ASSERT(g_rpc.answers == 1 && g_rpc.rc == 0);
+	bench_end();
+}
+
+static void
+test_no_memory_for_a_channel(void)
+{
+	CU_ASSERT(ut_each_fault(run_open_channel) >= 4);
 }
 
 /* ── A disk fails ──────────────────────────────────────────────────── */
@@ -956,16 +1326,22 @@ main(int argc, char **argv)
 	CU_initialize_registry();
 	suite = CU_add_suite("raid_process", NULL, NULL);
 	CU_ADD_TEST(suite, test_raid_deleted_during_a_pass);
+	CU_ADD_TEST(suite, test_target_stops_during_a_pass);
 	CU_ADD_TEST(suite, test_member_removed_during_a_pass);
 	CU_ADD_TEST(suite, test_disk_pulled_during_a_pass);
 	CU_ADD_TEST(suite, test_host_writes_during_a_pass);
 	CU_ADD_TEST(suite, test_host_unmaps_during_a_pass);
 	CU_ADD_TEST(suite, test_raid_grows_during_a_pass);
+	CU_ADD_TEST(suite, test_raid_grows_and_loses_the_source);
 	CU_ADD_TEST(suite, test_another_thread_during_a_pass);
 	CU_ADD_TEST(suite, test_another_thread_as_a_window_ends);
 	CU_ADD_TEST(suite, test_another_thread_as_a_pass_ends);
 	CU_ADD_TEST(suite, test_source_removed_as_a_pass_ends);
+	CU_ADD_TEST(suite, test_source_lost_once_it_is_copied);
+	CU_ADD_TEST(suite, test_power_goes_during_a_copy);
 	CU_ADD_TEST(suite, test_no_memory_as_a_pass_ends);
+	CU_ADD_TEST(suite, test_pass_that_waits_for_memory);
+	CU_ADD_TEST(suite, test_no_memory_for_a_channel);
 	CU_ADD_TEST(suite, test_disk_fails_during_a_pass);
 	CU_ADD_TEST(suite, test_another_pass_during_a_pass);
 

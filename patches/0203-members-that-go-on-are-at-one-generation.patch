@@ -1,0 +1,163 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 70d5a30..a3d4ecc 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -2734,6 +2734,8 @@ raid_bdev_remove_base_bdev_failed_unquiesced(void *ctx, int status)
+ 	raid_bdev_release(raid_bdev);
+ }
+ 
++static uint64_t raid_bdev_sb_max_content_generation(const struct raid_bdev_superblock *sb);
++
+ static void
+ raid_bdev_remove_base_bdev_write_sb_cb(int status, struct raid_bdev *raid_bdev, void *ctx)
+ {
+@@ -2745,12 +2747,21 @@ raid_bdev_remove_base_bdev_write_sb_cb(int status, struct raid_bdev *raid_bdev,
+ 		SPDK_ERRLOG("Failed to write raid bdev '%s' superblock: %s\n",
+ 			    raid_bdev->bdev.name, spdk_strerror(-status));
+ 		/* Evariops 0098: still a member, and its entry says so again, for the next attempt
+-		 * to be written too. It stays behind the generation its peers may have recorded. */
++		 * to be written too.
++		 * Evariops 0203: at the generation of its peers, which took no write without it,
++		 * unless it missed one before. */
+ 		for (i = 0; i < sb->base_bdevs_size; i++) {
+-			if (sb->base_bdevs[i].slot == raid_bdev_base_bdev_slot(base_info)) {
+-				sb->base_bdevs[i].state = RAID_SB_BASE_BDEV_CONFIGURED;
+-				break;
++			if (sb->base_bdevs[i].slot != raid_bdev_base_bdev_slot(base_info)) {
++				continue;
++			}
++			if (!__atomic_load_n(&base_info->missed_write, __ATOMIC_ACQUIRE)) {
++				base_info->content_generation =
++					raid_bdev_sb_max_content_generation(sb);
++				sb->base_bdevs[i].content_generation =
++					base_info->content_generation;
+ 			}
++			sb->base_bdevs[i].state = RAID_SB_BASE_BDEV_CONFIGURED;
++			break;
+ 		}
+ 		base_info->remove_sb_status = status;
+ 		spdk_bdev_unquiesce(&raid_bdev->bdev, &g_raid_if,
+@@ -2761,7 +2772,6 @@ raid_bdev_remove_base_bdev_write_sb_cb(int status, struct raid_bdev *raid_bdev,
+ 	raid_bdev_remove_base_bdev_cont(base_info);
+ }
+ 
+-static uint64_t raid_bdev_sb_max_content_generation(const struct raid_bdev_superblock *sb);
+ static bool raid_bdev_sb_stamped(const struct raid_bdev_superblock *sb);
+ 
+ /* Evariops 0052: whether the member leaving held every write the raid acknowledged
+@@ -2821,6 +2831,38 @@ raid_bdev_open_ejection_epoch(struct raid_base_bdev_info *base_info)
+ 	}
+ }
+ 
++/* Evariops 0203: leaves behind what misses a write from now on, or did: the members that took them
++ * all go to one generation, past every one there is. Each used to advance its own: one that lagged,
++ * because its removal had failed, caught up with a member that left after it, whose superblock then
++ * told the next create that the two were alike. Returns whether there is any to go on. */
++static bool
++raid_bdev_sb_leave_behind(struct raid_bdev *raid_bdev, const struct raid_bdev_sb_base_bdev *behind)
++{
++	struct raid_bdev_superblock *sb = raid_bdev->sb;
++	uint64_t generation = raid_bdev_sb_max_content_generation(sb) + 1;
++	struct raid_bdev_sb_base_bdev *peer;
++	struct raid_base_bdev_info *base_info;
++	bool any = false;
++	uint8_t i;
++
++	for (i = 0; i < sb->base_bdevs_size; i++) {
++		peer = &sb->base_bdevs[i];
++		if (peer == behind || peer->state != RAID_SB_BASE_BDEV_CONFIGURED ||
++		    peer->slot >= raid_bdev->num_base_bdevs) {
++			continue;
++		}
++		base_info = &raid_bdev->base_bdev_info[peer->slot];
++		if (__atomic_load_n(&base_info->missed_write, __ATOMIC_ACQUIRE)) {
++			continue;
++		}
++		peer->content_generation = generation;
++		base_info->content_generation = generation;
++		any = true;
++	}
++
++	return any;
++}
++
+ /* Evariops 0099: whether the superblock records a CONFIGURED member besides slot's. */
+ static bool
+ raid_bdev_sb_has_configured_peer(const struct raid_bdev_superblock *sb, uint8_t slot)
+@@ -2867,8 +2909,6 @@ raid_bdev_remove_base_bdev_on_quiesced(void *ctx, int status)
+ 
+ 			if (sb_base_bdev->state == RAID_SB_BASE_BDEV_CONFIGURED &&
+ 			    sb_base_bdev->slot == slot) {
+-				uint8_t j;
+-
+ 				/* Evariops 0099: the last CONFIGURED member takes the raid
+ 				 * down with it and misses no write. Its slot stays CONFIGURED
+ 				 * on the joiners it leaves, so that the next assembly takes
+@@ -2888,17 +2928,7 @@ raid_bdev_remove_base_bdev_on_quiesced(void *ctx, int status)
+ 				 * records the ejection, so that no write can land on
+ 				 * content the ejected member is still credited with.
+ 				 * The ejected slot keeps its now-lagging generation. */
+-				for (j = 0; j < sb->base_bdevs_size; j++) {
+-					struct raid_bdev_sb_base_bdev *survivor = &sb->base_bdevs[j];
+-
+-					if (survivor->state == RAID_SB_BASE_BDEV_CONFIGURED &&
+-					    survivor->slot != slot &&
+-					    survivor->slot < raid_bdev->num_base_bdevs) {
+-						survivor->content_generation++;
+-						raid_bdev->base_bdev_info[survivor->slot].content_generation =
+-							survivor->content_generation;
+-					}
+-				}
++				raid_bdev_sb_leave_behind(raid_bdev, sb_base_bdev);
+ 
+ 				raid_bdev_write_superblock(raid_bdev, raid_bdev_remove_base_bdev_write_sb_cb, base_info);
+ 				return;
+@@ -3330,9 +3360,8 @@ raid_bdev_record_miss(struct raid_base_bdev_info *base_info)
+ {
+ 	struct raid_bdev *raid_bdev = base_info->raid_bdev;
+ 	struct raid_bdev_superblock *sb = raid_bdev->sb;
+-	struct raid_bdev_sb_base_bdev *own = NULL, *peer;
++	struct raid_bdev_sb_base_bdev *own = NULL;
+ 	uint8_t slot = raid_bdev_base_bdev_slot(base_info);
+-	bool has_peer = false;
+ 	uint8_t i;
+ 
+ 	if (!__atomic_load_n(&base_info->missed_write, __ATOMIC_ACQUIRE) ||
+@@ -3357,19 +3386,7 @@ raid_bdev_record_miss(struct raid_base_bdev_info *base_info)
+ 	if (own->content_generation == raid_bdev_sb_max_content_generation(sb)) {
+ 		base_info->was_current = true;
+ 	}
+-	for (i = 0; i < sb->base_bdevs_size; i++) {
+-		peer = &sb->base_bdevs[i];
+-		if (peer->state != RAID_SB_BASE_BDEV_CONFIGURED || peer == own ||
+-		    peer->slot >= raid_bdev->num_base_bdevs ||
+-		    __atomic_load_n(&raid_bdev->base_bdev_info[peer->slot].missed_write,
+-				    __ATOMIC_ACQUIRE)) {
+-			continue;
+-		}
+-		has_peer = true;
+-		peer->content_generation++;
+-		raid_bdev->base_bdev_info[peer->slot].content_generation = peer->content_generation;
+-	}
+-	if (!has_peer) {
++	if (!raid_bdev_sb_leave_behind(raid_bdev, own)) {
+ 		/* No member took every write: there is none to record as the current one */
+ 		return;
+ 	}
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 6b7f867..23de1f1 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -5339,9 +5339,10 @@ test_raid_ejection_whose_superblock_write_fails(void)
+ 	CU_ASSERT(g_ut_quiesced == 0);
+ 	CU_ASSERT(raid_bdev->base_bdev_info[0].is_configured);
+ 	CU_ASSERT(raid_bdev->num_base_bdevs_operational == 2);
+-	/* still a member, of a content that may be behind what its peer recorded */
++	/* Evariops 0203: still a member, that missed nothing: as current as its peer, at what that
++	 * one may have recorded */
+ 	CU_ASSERT(raid_bdev->sb->base_bdevs[0].state == RAID_SB_BASE_BDEV_CONFIGURED);
+-	CU_ASSERT(raid_bdev->sb->base_bdevs[0].content_generation <
++	CU_ASSERT(raid_bdev->sb->base_bdevs[0].content_generation ==
+ 		  raid_bdev->sb->base_bdevs[1].content_generation);
+ 
+ 	g_ut_sb_write_status = 0;

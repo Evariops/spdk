@@ -1,0 +1,368 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 594d285..713defe 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -98,7 +98,8 @@ struct raid_bdev_process {
+ 	uint64_t			channel_offset;
+ 	struct raid_base_bdev_info	*target;
+ 	int				status;
+-	TAILQ_HEAD(, raid_process_finish_action) finish_actions;
++	/* Members to remove once it has ended */
++	TAILQ_HEAD(, raid_bdev_process_base_bdev_remove_ctx) removals;
+ 	struct raid_process_qos		qos;
+ 	/* Seeded rebuild: sorted, non-overlapping dirty ranges, owned by the
+ 	 * process and freed with it. A window intersecting no range completes
+@@ -127,12 +128,6 @@ struct raid_bdev_process {
+ 	struct spdk_bdev_io_wait_entry	flush_wait;
+ };
+ 
+-struct raid_process_finish_action {
+-	spdk_msg_fn cb;
+-	void *cb_ctx;
+-	TAILQ_ENTRY(raid_process_finish_action) link;
+-};
+-
+ static struct spdk_raid_bdev_opts g_opts = {
+ 	.process_window_size_kb = RAID_BDEV_PROCESS_WINDOW_SIZE_KB_DEFAULT,
+ 	.process_max_bandwidth_mb_sec = RAID_BDEV_PROCESS_MAX_BANDWIDTH_MB_SEC_DEFAULT,
+@@ -2264,10 +2259,8 @@ raid_bdev_create_empty(const char *name, uint32_t strip_size, uint8_t num_base_b
+ }
+ 
+ static void
+-_raid_bdev_unregistering_cont(void *ctx)
++raid_bdev_unregistering_cont(struct raid_bdev *raid_bdev)
+ {
+-	struct raid_bdev *raid_bdev = ctx;
+-
+ 	/* Evariops 0122: closed under a quiesce, the raid would be destroyed with its whole range
+ 	 * locked, and the unquiesce would come to a raid that is gone. A shutdown gets here while
+ 	 * the members leave: the bdev layer unregisters every bdev, the raid too. */
+@@ -2276,10 +2269,6 @@ _raid_bdev_unregistering_cont(void *ctx)
+ 		return;
+ 	}
+ 
+-	/* Evariops 0165: a raid that a shutdown unregisters goes as one that is deleted. Upstream had it
+-	 * online until its members were closed: one that left meanwhile had it quiesced, by a lock
+-	 * that was gone. */
+-	raid_bdev->state = SPDK_BDEV_RAID_STATE_OFFLINE;
+ 	spdk_bdev_close(raid_bdev->self_desc);
+ 	raid_bdev->self_desc = NULL;
+ }
+@@ -2301,57 +2290,13 @@ raid_bdev_release(struct raid_bdev *raid_bdev)
+ 	raid_bdev->num_holds--;
+ 	if (raid_bdev->num_holds == 0 && raid_bdev->close_waits) {
+ 		raid_bdev->close_waits = false;
+-		_raid_bdev_unregistering_cont(raid_bdev);
++		raid_bdev_unregistering_cont(raid_bdev);
+ 	} else {
+ 		raid_bdev_free_if_unused(raid_bdev, false);
+ 	}
+ }
+ 
+-static void
+-raid_bdev_unregistering_cont(void *ctx)
+-{
+-	spdk_thread_exec_msg(spdk_thread_get_app_thread(), _raid_bdev_unregistering_cont, ctx);
+-}
+-
+-static int
+-raid_bdev_process_add_finish_action(struct raid_bdev_process *process, spdk_msg_fn cb, void *cb_ctx)
+-{
+-	struct raid_process_finish_action *finish_action;
+-
+-	assert(spdk_get_thread() == process->thread);
+-	assert(process->state < RAID_PROCESS_STATE_STOPPED);
+-
+-	finish_action = calloc(1, sizeof(*finish_action));
+-	if (finish_action == NULL) {
+-		return -ENOMEM;
+-	}
+-
+-	finish_action->cb = cb;
+-	finish_action->cb_ctx = cb_ctx;
+-
+-	TAILQ_INSERT_TAIL(&process->finish_actions, finish_action, link);
+-
+-	return 0;
+-}
+-
+-static void
+-raid_bdev_unregistering_stop_process(void *ctx)
+-{
+-	struct raid_bdev_process *process = ctx;
+-	struct raid_bdev *raid_bdev = process->raid_bdev;
+-	int rc;
+-
+-	process->state = RAID_PROCESS_STATE_STOPPING;
+-	if (process->status == 0) {
+-		process->status = -ECANCELED;
+-	}
+-
+-	rc = raid_bdev_process_add_finish_action(process, raid_bdev_unregistering_cont, raid_bdev);
+-	if (rc != 0) {
+-		SPDK_ERRLOG("Failed to add raid bdev '%s' process finish action: %s\n",
+-			    raid_bdev->bdev.name, spdk_strerror(-rc));
+-	}
+-}
++static void raid_bdev_process_stop(void *ctx);
+ 
+ static void
+ raid_bdev_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *event_ctx)
+@@ -2359,12 +2304,17 @@ raid_bdev_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void
+ 	struct raid_bdev *raid_bdev = event_ctx;
+ 
+ 	if (type == SPDK_BDEV_EVENT_REMOVE) {
++		/* Evariops 0165: a raid that a shutdown unregisters goes as one that is deleted.
++		 * Upstream had it online until its members were closed: one that left meanwhile had
++		 * it quiesced, by a lock that was gone.
++		 * Evariops 0206: from now on, for nothing to join it, and no process to start on
++		 * it, while something else holds it. */
++		raid_bdev->state = SPDK_BDEV_RAID_STATE_OFFLINE;
+ 		if (raid_bdev->process != NULL) {
+-			spdk_thread_send_msg(raid_bdev->process->thread, raid_bdev_unregistering_stop_process,
++			spdk_thread_send_msg(raid_bdev->process->thread, raid_bdev_process_stop,
+ 					     raid_bdev->process);
+-		} else {
+-			raid_bdev_unregistering_cont(raid_bdev);
+ 		}
++		raid_bdev_unregistering_cont(raid_bdev);
+ 	}
+ }
+ 
+@@ -2975,24 +2925,26 @@ struct raid_bdev_process_base_bdev_remove_ctx {
+ 	struct raid_bdev_process *process;
+ 	struct raid_base_bdev_info *base_info;
+ 	uint8_t num_base_bdevs_readable;
++	TAILQ_ENTRY(raid_bdev_process_base_bdev_remove_ctx) link;
+ };
+ 
+ static void
+ _raid_bdev_process_base_bdev_remove_cont(void *ctx)
+ {
+ 	struct raid_base_bdev_info *base_info = ctx;
++	struct raid_bdev *raid_bdev = base_info->raid_bdev;
+ 	int ret;
+ 
+ 	ret = raid_bdev_remove_base_bdev_quiesce(base_info);
+ 	if (ret != 0) {
+ 		raid_bdev_remove_base_bdev_done(base_info, ret);
+ 	}
++	raid_bdev_release(raid_bdev);
+ }
+ 
+ static void
+-raid_bdev_process_base_bdev_remove_cont(void *_ctx)
++raid_bdev_process_base_bdev_remove_cont(struct raid_bdev_process_base_bdev_remove_ctx *ctx)
+ {
+-	struct raid_bdev_process_base_bdev_remove_ctx *ctx = _ctx;
+ 	struct raid_base_bdev_info *base_info = ctx->base_info;
+ 
+ 	free(ctx);
+@@ -3006,7 +2958,6 @@ _raid_bdev_process_base_bdev_remove(void *_ctx)
+ {
+ 	struct raid_bdev_process_base_bdev_remove_ctx *ctx = _ctx;
+ 	struct raid_bdev_process *process = ctx->process;
+-	int ret;
+ 
+ 	if (ctx->base_info != process->target &&
+ 	    ctx->num_base_bdevs_readable >= process->raid_bdev->min_base_bdevs_operational) {
+@@ -3018,12 +2969,7 @@ _raid_bdev_process_base_bdev_remove(void *_ctx)
+ 	assert(process->state > RAID_PROCESS_STATE_INIT &&
+ 	       process->state < RAID_PROCESS_STATE_STOPPED);
+ 
+-	ret = raid_bdev_process_add_finish_action(process, raid_bdev_process_base_bdev_remove_cont, ctx);
+-	if (ret != 0) {
+-		raid_bdev_remove_base_bdev_done(ctx->base_info, ret);
+-		free(ctx);
+-		return;
+-	}
++	TAILQ_INSERT_TAIL(&process->removals, ctx, link);
+ 
+ 	process->state = RAID_PROCESS_STATE_STOPPING;
+ 
+@@ -3062,6 +3008,8 @@ raid_bdev_process_base_bdev_remove(struct raid_bdev_process *process,
+ 	 */
+ 	ctx->num_base_bdevs_readable = raid_bdev_num_readable_base_bdevs(process->raid_bdev, true);
+ 
++	/* Evariops 0206: the process may end first, and the raid with it */
++	raid_bdev_hold(process->raid_bdev);
+ 	spdk_thread_send_msg(process->thread, _raid_bdev_process_base_bdev_remove, ctx);
+ 
+ 	return 0;
+@@ -3610,8 +3558,6 @@ raid_bdev_delete_clear_sb_cb(int status, struct raid_bdev *raid_bdev, void *ctx)
+  * cb_fn - callback function
+  * cb_arg - argument to callback function
+  */
+-static void raid_bdev_delete_stop_process(void *ctx);
+-
+ void
+ raid_bdev_delete(struct raid_bdev *raid_bdev, bool clear_sb, raid_bdev_action_cb cb_fn,
+ 		 void *cb_arg)
+@@ -3640,7 +3586,7 @@ raid_bdev_delete(struct raid_bdev *raid_bdev, bool clear_sb, raid_bdev_action_cb
+ 			       raid_bdev->bdev.name,
+ 			       raid_bdev_process_to_str(raid_bdev->process->type));
+ 		spdk_thread_send_msg(raid_bdev->process->thread,
+-				     raid_bdev_delete_stop_process, raid_bdev->process);
++				     raid_bdev_process_stop, raid_bdev->process);
+ 	}
+ 
+ 	raid_bdev_hold(raid_bdev);
+@@ -3769,13 +3715,6 @@ static void
+ _raid_bdev_process_finish_done(void *ctx)
+ {
+ 	struct raid_bdev_process *process = ctx;
+-	struct raid_process_finish_action *finish_action;
+-
+-	while ((finish_action = TAILQ_FIRST(&process->finish_actions)) != NULL) {
+-		TAILQ_REMOVE(&process->finish_actions, finish_action, link);
+-		finish_action->cb(finish_action->cb_ctx);
+-		free(finish_action);
+-	}
+ 
+ 	spdk_poller_unregister(&process->qos.process_continue_poller);
+ 
+@@ -3788,7 +3727,6 @@ _raid_bdev_process_finish_done(void *ctx)
+ static void
+ raid_bdev_process_finish_last(struct raid_bdev_process *process)
+ {
+-	raid_bdev_release(process->raid_bdev);
+ 	spdk_thread_send_msg(process->thread, _raid_bdev_process_finish_done, process);
+ }
+ 
+@@ -3823,21 +3761,32 @@ static void
+ raid_bdev_process_finish_unquiesced(void *ctx, int status)
+ {
+ 	struct raid_bdev_process *process = ctx;
++	struct raid_bdev *raid_bdev = process->raid_bdev;
++	struct raid_bdev_process_base_bdev_remove_ctx *removal;
+ 
+ 	if (status != 0) {
+ 		SPDK_ERRLOG("Failed to unquiesce bdev: %s\n", spdk_strerror(-status));
+ 	}
+ 
++	/* Evariops 0206: without waiting for the target to be out: when that takes the raid down,
++	 * it is answered once they let go of the raid */
++	while ((removal = TAILQ_FIRST(&process->removals)) != NULL) {
++		TAILQ_REMOVE(&process->removals, removal, link);
++		raid_bdev_process_base_bdev_remove_cont(removal);
++	}
++
+ 	if (process->status != 0) {
+ 		status = _raid_bdev_remove_base_bdev(process->target, raid_bdev_process_finish_target_removed,
+ 						     process);
+ 		if (status != 0) {
+ 			raid_bdev_process_finish_target_removed(process, status);
+ 		}
+-		return;
++	} else {
++		raid_bdev_process_finish_last(process);
+ 	}
+ 
+-	raid_bdev_process_finish_last(process);
++	/* That removal holds the raid by itself, and may be answered once the raid is gone. */
++	raid_bdev_release(raid_bdev);
+ }
+ 
+ static void
+@@ -3998,8 +3947,7 @@ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ 		return;
+ 	}
+ 
+-	/* Evariops 0122: no longer the raid's, the process still has it to unquiesce */
+-	raid_bdev_hold(raid_bdev);
++	/* Evariops 0122: the process still has the raid to unquiesce, and holds it */
+ 	raid_bdev->process = NULL;
+ 	/* A target that was not given all the data stays one until it is out: the channels opened
+ 	 * until then must not read from it. */
+@@ -4156,7 +4104,7 @@ raid_bdev_process_flush_target(void *ctx)
+  * update already in flight. Every resting state of the cycle has a pending
+  * continuation that observes STOPPING, so the running cycle owns the follow-up. */
+ static void
+-raid_bdev_delete_stop_process(void *ctx)
++raid_bdev_process_stop(void *ctx)
+ {
+ 	struct raid_bdev_process *process = ctx;
+ 
+@@ -5095,6 +5043,7 @@ raid_bdev_process_thread_init(void *ctx)
+ 	ch = spdk_get_io_channel(raid_bdev);
+ 	if (ch == NULL) {
+ 		process->status = -ENOMEM;
++		process->state = RAID_PROCESS_STATE_STOPPING;
+ 		raid_bdev_process_do_finish(process);
+ 		return;
+ 	}
+@@ -5118,10 +5067,12 @@ static void
+ raid_bdev_channels_abort_start_process_done(struct spdk_io_channel_iter *i, int status)
+ {
+ 	struct raid_bdev_process *process = spdk_io_channel_iter_get_ctx(i);
++	struct raid_bdev *raid_bdev = process->raid_bdev;
+ 
+-	process->raid_bdev->process_starting = false;
++	raid_bdev->process_starting = false;
+ 	_raid_bdev_remove_base_bdev(process->target, NULL, NULL);
+ 	raid_bdev_process_free(process);
++	raid_bdev_release(raid_bdev);
+ 
+ 	/* TODO: update sb */
+ }
+@@ -5146,10 +5097,11 @@ raid_bdev_channels_start_process_done(struct spdk_io_channel_iter *i, int status
+ 	char thread_name[RAID_BDEV_SB_NAME_SIZE + 16];
+ 
+ 	if (status == 0 &&
+-	    (process->target->remove_scheduled || !process->target->is_configured ||
++	    (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE ||
++	     process->target->remove_scheduled || !process->target->is_configured ||
+ 	     raid_bdev_num_readable_base_bdevs(raid_bdev, true) <
+ 	     raid_bdev->min_base_bdevs_operational)) {
+-		/* a base bdev was removed before we got here */
++		/* a base bdev was removed before we got here, or the raid goes */
+ 		status = -ENODEV;
+ 	}
+ 
+@@ -5211,6 +5163,8 @@ raid_bdev_process_start(struct raid_bdev_process *process)
+ 	/* Evariops 0099: claimed here, not once every channel took part: another start, an add
+ 	 * or the admission of a rebuild elsewhere may come before that. */
+ 	raid_bdev->process_starting = true;
++	/* Evariops 0206: until raid_bdev_process_finish_unquiesced, or this start is given up */
++	raid_bdev_hold(raid_bdev);
+ 	/* Evariops 0100: a channel created on a thread that was already asked for its own would
+ 	 * know nothing of the process, and crash on the first write below its offset. */
+ 	__atomic_store_n(&raid_bdev->channel_process, process, __ATOMIC_RELEASE);
+@@ -5309,7 +5263,7 @@ raid_bdev_process_alloc(struct raid_bdev *raid_bdev, enum raid_process_type type
+ 					    raid_bdev->bdev.write_unit_size);
+ 	process->nominal_window_size = process->max_window_size;
+ 	TAILQ_INIT(&process->requests);
+-	TAILQ_INIT(&process->finish_actions);
++	TAILQ_INIT(&process->removals);
+ 
+ 	/* Evariops 0021: the rebuild envelope takes precedence over the legacy
+ 	 * global option, and is frozen here — bytes_per_tsc is per-process, so a
+@@ -5404,6 +5358,11 @@ raid_bdev_start_seeded_rebuild(struct raid_base_bdev_info *target,
+ 		return -EINVAL;
+ 	}
+ 
++	/* Evariops 0206: it leaves, or the raid does */
++	if (target->remove_scheduled || target->raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
++		return -ENODEV;
++	}
++
+ 	if (raid_bdev_has_process(target->raid_bdev)) {
+ 		return -EBUSY;
+ 	}
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index e5dbb80..4f86091 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -6245,9 +6245,11 @@ test_raid_process_is_claimed_when_it_starts(void)
+ 
+ 	/* the claim went with the process, and goes with a start that fails */
+ 	target = ut_attach_write_only(raid_bdev, "Nvme1n1");
+-	target->remove_scheduled = true;
+ 	CU_ASSERT(raid_bdev_start_seeded_rebuild(target, NULL, 0, NULL) == 0);
++	target->remove_scheduled = true;
+ 	poll_app_thread();
++	/* Evariops 0206: and none starts to a member that leaves */
++	CU_ASSERT(raid_bdev_start_seeded_rebuild(target, NULL, 0, NULL) == -ENODEV);
+ 	target->remove_scheduled = false;
+ 	CU_ASSERT(raid_bdev->process == NULL);
+ 	ut_poll_process(ut_start_seeded_rebuild(target));
