@@ -3303,6 +3303,7 @@ test_first_writes_side_by_side(void)
 	g_medium.fail_lba = bs_cluster_to_lba(g_bs,
 					      spdk_bit_pool_find_first_free_from(g_bs->used_clusters, 0));
 	g_medium.hold_zeroes = true;
+	g_bs->unclear_clusters = 9;	/* 0307: drives that take no trim, each is cleared unread */
 	memset(buf, 'c', sizeof(buf));
 	set_thread(1);
 	for (i = 0; i < SPDK_COUNTOF(rcs); i++) {
