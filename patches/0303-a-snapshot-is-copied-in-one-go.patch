@@ -1,0 +1,603 @@
+diff --git a/include/spdk/blob.h b/include/spdk/blob.h
+index be2c484..83188cf 100644
+--- a/include/spdk/blob.h
++++ b/include/spdk/blob.h
+@@ -1113,6 +1113,16 @@ int spdk_bs_blob_shallow_copy(struct spdk_blob_store *bs, struct spdk_io_channel
+ 			      spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
+ 			      spdk_blob_op_complete cb_fn, void *cb_arg);
+ 
++/**
++ * Evariops 0303: copy all that a blob reads to a blobstore device, each cluster once, whichever of the
++ * blob and its parents holds it. One that none of them holds is left as it is on the device.
++ * The rest is that of spdk_bs_blob_shallow_copy(), parameters included.
++ */
++int spdk_bs_blob_flat_copy(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
++			   spdk_blob_id blobid, struct spdk_bs_dev *ext_dev,
++			   spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
++			   spdk_blob_op_complete cb_fn, void *cb_arg);
++
+ 
+ /**
+  * Set a snapshot as the parent of a blob
+diff --git a/include/spdk/lvol.h b/include/spdk/lvol.h
+index 0937e5b..62ffc50 100644
+--- a/include/spdk/lvol.h
++++ b/include/spdk/lvol.h
+@@ -413,6 +413,11 @@ int spdk_lvol_shallow_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev,
+ 			   spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
+ 			   spdk_lvol_op_complete cb_fn, void *cb_arg);
+ 
++/** Evariops 0303: the same, of all that the lvol reads: see spdk_bs_blob_flat_copy(). */
++int spdk_lvol_flat_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev,
++			spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
++			spdk_lvol_op_complete cb_fn, void *cb_arg);
++
+ /**
+  * Set a snapshot as the parent of a lvol
+  *
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 0de0717..d4554d8 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -9893,6 +9893,9 @@ struct shallow_copy_ctx {
+ 	/* Current cluster for copy operation */
+ 	uint64_t cluster;
+ 
++	/* Evariops 0303: what the blob reads from its parents is copied too */
++	bool flat;
++
+ 	/* Buffer for blob reading */
+ 	uint8_t *read_buff;
+ 
+@@ -9976,16 +9979,46 @@ bs_shallow_copy_blob_read_cpl(void *cb_arg, int bserrno)
+ 		       &ctx->ext_args);
+ }
+ 
++/* Evariops 0303: how many clusters one pass of the reactor looks at. Each may be asked of every parent. */
++#define BS_FLAT_COPY_CLUSTERS_LOOKED_AT	1024
++
++/* Evariops 0303: whether the blob reads anything there that it does not hold itself. */
++static bool
++bs_shallow_copy_cluster_is_inherited(struct spdk_blob *blob, uint64_t cluster)
++{
++	struct spdk_bs_dev *dev = blob->back_bs_dev;
++	uint64_t lba, lba_count;
++
++	if (dev == NULL) {
++		return false;
++	}
++	lba = bs_dev_io_unit_to_lba(blob, dev, cluster * blob->bs->io_units_per_cluster);
++	lba_count = bs_dev_byte_to_lba(dev, blob->bs->cluster_sz);
++
++	return dev->is_range_valid(dev, lba, lba_count) && !dev->is_zeroes(dev, lba, lba_count);
++}
++
+ static void
+ bs_shallow_copy_cluster_find_next(void *cb_arg)
+ {
+ 	struct shallow_copy_ctx *ctx = cb_arg;
+ 	struct spdk_blob *_blob = ctx->blob;
++	uint32_t looked_at = 0;
+ 
+ 	while (ctx->cluster < _blob->active.num_clusters) {
+ 		if (_blob->active.clusters[ctx->cluster] != 0) {
+ 			break;
+ 		}
++		if (ctx->flat) {
++			if (bs_shallow_copy_cluster_is_inherited(_blob, ctx->cluster)) {
++				break;
++			}
++			if (++looked_at == BS_FLAT_COPY_CLUSTERS_LOOKED_AT) {
++				ctx->cluster++;
++				spdk_thread_send_msg(spdk_get_thread(), bs_shallow_copy_cluster_find_next, ctx);
++				return;
++			}
++		}
+ 
+ 		ctx->cluster++;
+ 	}
+@@ -10063,11 +10096,11 @@ blobstore block size\n", _blob->id);
+ 	bs_shallow_copy_cluster_find_next(ctx);
+ }
+ 
+-int
+-spdk_bs_blob_shallow_copy(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
+-			  spdk_blob_id blobid, struct spdk_bs_dev *ext_dev,
+-			  spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
+-			  spdk_blob_op_complete cb_fn, void *cb_arg)
++static int
++bs_blob_copy(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
++	     spdk_blob_id blobid, struct spdk_bs_dev *ext_dev, bool flat,
++	     spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
++	     spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+ 	struct shallow_copy_ctx *ctx;
+ 	struct spdk_io_channel *ext_channel;
+@@ -10079,6 +10112,7 @@ spdk_bs_blob_shallow_copy(struct spdk_blob_store *bs, struct spdk_io_channel *ch
+ 
+ 	ctx->bs = bs;
+ 	ctx->blobid = blobid;
++	ctx->flat = flat;
+ 	ctx->cpl.type = SPDK_BS_CPL_TYPE_BLOB_BASIC;
+ 	ctx->cpl.u.bs_basic.cb_fn = cb_fn;
+ 	ctx->cpl.u.bs_basic.cb_arg = cb_arg;
+@@ -10106,6 +10140,25 @@ spdk_bs_blob_shallow_copy(struct spdk_blob_store *bs, struct spdk_io_channel *ch
+ 
+ 	return 0;
+ }
++
++int
++spdk_bs_blob_shallow_copy(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
++			  spdk_blob_id blobid, struct spdk_bs_dev *ext_dev,
++			  spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
++			  spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	return bs_blob_copy(bs, channel, blobid, ext_dev, false, status_cb_fn, status_cb_arg, cb_fn, cb_arg);
++}
++
++int
++spdk_bs_blob_flat_copy(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
++		       spdk_blob_id blobid, struct spdk_bs_dev *ext_dev,
++		       spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
++		       spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	return bs_blob_copy(bs, channel, blobid, ext_dev, true, status_cb_fn, status_cb_arg, cb_fn, cb_arg);
++}
++
+ /* END spdk_bs_blob_shallow_copy */
+ 
+ /* START spdk_bs_blob_set_parent */
+diff --git a/lib/blob/spdk_blob.map b/lib/blob/spdk_blob.map
+index 8cfdfd1..cc9b70d 100644
+--- a/lib/blob/spdk_blob.map
++++ b/lib/blob/spdk_blob.map
+@@ -57,6 +57,7 @@
+ 	spdk_blob_is_busy;
+ 	spdk_bs_blob_decouple_parent;
+ 	spdk_bs_blob_shallow_copy;
++	spdk_bs_blob_flat_copy;
+ 	spdk_bs_blob_set_parent;
+ 	spdk_bs_blob_set_external_parent;
+ 	spdk_blob_open_opts_init;
+diff --git a/lib/lvol/lvol.c b/lib/lvol/lvol.c
+index 513ebc9..8407a96 100644
+--- a/lib/lvol/lvol.c
++++ b/lib/lvol/lvol.c
+@@ -2306,10 +2306,10 @@ lvol_shallow_copy_cb(void *cb_arg, int lvolerrno)
+ 	free(req);
+ }
+ 
+-int
+-spdk_lvol_shallow_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev,
+-		       spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
+-		       spdk_lvol_op_complete cb_fn, void *cb_arg)
++static int
++lvol_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev, bool flat,
++	  spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
++	  spdk_lvol_op_complete cb_fn, void *cb_arg)
+ {
+ 	struct spdk_lvol_copy_req *req;
+ 	spdk_blob_id blob_id;
+@@ -2347,8 +2347,8 @@ spdk_lvol_shallow_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev,
+ 
+ 	blob_id = spdk_blob_get_id(lvol->blob);
+ 
+-	rc = spdk_bs_blob_shallow_copy(lvol->lvol_store->blobstore, req->channel, blob_id, ext_dev,
+-				       status_cb_fn, status_cb_arg, lvol_shallow_copy_cb, req);
++	rc = (flat ? spdk_bs_blob_flat_copy : spdk_bs_blob_shallow_copy)(lvol->lvol_store->blobstore,
++			req->channel, blob_id, ext_dev, status_cb_fn, status_cb_arg, lvol_shallow_copy_cb, req);
+ 
+ 	if (rc < 0) {
+ 		SPDK_ERRLOG("Could not make a shallow copy of lvol %s\n", lvol->unique_id);
+@@ -2359,6 +2359,22 @@ spdk_lvol_shallow_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev,
+ 	return rc;
+ }
+ 
++int
++spdk_lvol_shallow_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev,
++		       spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
++		       spdk_lvol_op_complete cb_fn, void *cb_arg)
++{
++	return lvol_copy(lvol, ext_dev, false, status_cb_fn, status_cb_arg, cb_fn, cb_arg);
++}
++
++int
++spdk_lvol_flat_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev,
++		    spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
++		    spdk_lvol_op_complete cb_fn, void *cb_arg)
++{
++	return lvol_copy(lvol, ext_dev, true, status_cb_fn, status_cb_arg, cb_fn, cb_arg);
++}
++
+ static void
+ lvol_set_parent_cb(void *cb_arg, int lvolerrno)
+ {
+diff --git a/lib/lvol/spdk_lvol.map b/lib/lvol/spdk_lvol.map
+index 2a04ec8..cf14662 100644
+--- a/lib/lvol/spdk_lvol.map
++++ b/lib/lvol/spdk_lvol.map
+@@ -28,6 +28,7 @@
+ 	spdk_lvol_get_by_names;
+ 	spdk_lvol_is_degraded;
+ 	spdk_lvol_shallow_copy;
++	spdk_lvol_flat_copy;
+ 	spdk_lvol_set_parent;
+ 	spdk_lvol_set_external_parent;
+ 
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index 94b84f1..139a7a3 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -2432,7 +2432,7 @@ _vbdev_lvol_shallow_copy_cb(void *cb_arg, int lvolerrno)
+ }
+ 
+ int
+-vbdev_lvol_shallow_copy(struct spdk_lvol *lvol, const char *bdev_name,
++vbdev_lvol_shallow_copy(struct spdk_lvol *lvol, const char *bdev_name, bool flat,
+ 			spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
+ 			spdk_lvol_op_complete cb_fn, void *cb_arg)
+ {
+@@ -2479,8 +2479,8 @@ vbdev_lvol_shallow_copy(struct spdk_lvol *lvol, const char *bdev_name,
+ 	snprintf(req->name, sizeof(req->name), "%s", lvol->name);
+ 	req->ext_dev = ext_dev;
+ 
+-	rc = spdk_lvol_shallow_copy(lvol, ext_dev, status_cb_fn, status_cb_arg, _vbdev_lvol_shallow_copy_cb,
+-				    req);
++	rc = (flat ? spdk_lvol_flat_copy : spdk_lvol_shallow_copy)(lvol, ext_dev, status_cb_fn,
++			status_cb_arg, _vbdev_lvol_shallow_copy_cb, req);
+ 
+ 	if (rc < 0) {
+ 		ext_dev->destroy(ext_dev);
+diff --git a/module/bdev/lvol/vbdev_lvol.h b/module/bdev/lvol/vbdev_lvol.h
+index a1d7cd5..f9ad964 100644
+--- a/module/bdev/lvol/vbdev_lvol.h
++++ b/module/bdev/lvol/vbdev_lvol.h
+@@ -137,6 +137,7 @@ int vbdev_lvol_esnap_dev_create(void *bs_ctx, void *blob_ctx, struct spdk_blob *
+  *
+  * \param lvol Handle to lvol
+  * \param bdev_name Name of the bdev to copy on
++ * \param flat Evariops 0303: copy what the lvol reads from its parents too
+  * \param status_cb_fn Called repeatedly during operation with status updates
+  * \param status_cb_arg Argument passed to function status_cb_fn.
+  * \param cb_fn Completion callback
+@@ -144,7 +145,7 @@ int vbdev_lvol_esnap_dev_create(void *bs_ctx, void *blob_ctx, struct spdk_blob *
+  *
+  * \return 0 if operation starts correctly, negative errno on failure.
+  */
+-int vbdev_lvol_shallow_copy(struct spdk_lvol *lvol, const char *bdev_name,
++int vbdev_lvol_shallow_copy(struct spdk_lvol *lvol, const char *bdev_name, bool flat,
+ 			    spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
+ 			    spdk_lvol_op_complete cb_fn, void *cb_arg);
+ 
+diff --git a/module/bdev/lvol/vbdev_lvol_rpc.c b/module/bdev/lvol/vbdev_lvol_rpc.c
+index 813baf0..adf1171 100644
+--- a/module/bdev/lvol/vbdev_lvol_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_rpc.c
+@@ -22,7 +22,10 @@ struct rpc_shallow_copy_status {
+ 	 */
+ 	int					result;
+ 	uint64_t				copied_clusters;
++	/* Evariops 0303: of a flat copy, the most there may be, until it has ended. */
+ 	uint64_t				total_clusters;
++	/* Evariops 0303: nothing of it holds the lvol or the destination any more */
++	bool					ended;
+ 	LIST_ENTRY(rpc_shallow_copy_status)	link;
+ };
+ 
+@@ -1037,6 +1040,10 @@ rpc_bdev_lvol_shallow_copy_cb(void *cb_arg, int lvolerrno)
+ 	struct rpc_bdev_lvol_shallow_copy_ctx *ctx = cb_arg;
+ 
+ 	ctx->status->result = lvolerrno;
++	ctx->status->ended = true;
++	if (lvolerrno == 0) {
++		ctx->status->total_clusters = ctx->status->copied_clusters;
++	}
+ 
+ 	free(ctx);
+ }
+@@ -1057,8 +1064,8 @@ rpc_bdev_lvol_shallow_copy_event(enum spdk_bdev_event_type type, struct spdk_bde
+ }
+ 
+ static void
+-rpc_bdev_lvol_start_shallow_copy(struct spdk_jsonrpc_request *request,
+-				 const struct spdk_json_val *params)
++rpc_bdev_lvol_start_copy(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params,
++			 bool flat)
+ {
+ 	struct rpc_bdev_lvol_start_shallow_copy_ctx req = {};
+ 	struct rpc_bdev_lvol_shallow_copy_ctx *ctx;
+@@ -1110,7 +1117,8 @@ rpc_bdev_lvol_start_shallow_copy(struct spdk_jsonrpc_request *request,
+ 	}
+ 
+ 	status->operation_id = ++g_shallow_copy_count;
+-	status->total_clusters = spdk_blob_get_num_allocated_clusters(src_lvol->blob);
++	status->total_clusters = flat ? spdk_blob_get_num_clusters(src_lvol->blob) :
++				 spdk_blob_get_num_allocated_clusters(src_lvol->blob);
+ 
+ 	ctx = calloc(1, sizeof(*ctx));
+ 	if (ctx == NULL) {
+@@ -1123,7 +1131,7 @@ rpc_bdev_lvol_start_shallow_copy(struct spdk_jsonrpc_request *request,
+ 	ctx->status = status;
+ 
+ 	LIST_INSERT_HEAD(&g_shallow_copy_status_list, status, link);
+-	rc = vbdev_lvol_shallow_copy(src_lvol, req.dst_bdev_name,
++	rc = vbdev_lvol_shallow_copy(src_lvol, req.dst_bdev_name, flat,
+ 				     rpc_bdev_lvol_shallow_copy_status_cb, status,
+ 				     rpc_bdev_lvol_shallow_copy_cb, ctx);
+ 
+@@ -1150,9 +1158,26 @@ cleanup:
+ 	free_rpc_bdev_lvol_start_shallow_copy(&req);
+ }
+ 
++static void
++rpc_bdev_lvol_start_shallow_copy(struct spdk_jsonrpc_request *request,
++				 const struct spdk_json_val *params)
++{
++	rpc_bdev_lvol_start_copy(request, params, false);
++}
++
+ SPDK_RPC_REGISTER("bdev_lvol_start_shallow_copy", rpc_bdev_lvol_start_shallow_copy,
+ 		  SPDK_RPC_RUNTIME)
+ 
++/* Evariops 0303: takes the parameters of a shallow copy, and is followed like one. */
++static void
++rpc_bdev_lvol_start_flat_copy(struct spdk_jsonrpc_request *request,
++			      const struct spdk_json_val *params)
++{
++	rpc_bdev_lvol_start_copy(request, params, true);
++}
++
++SPDK_RPC_REGISTER("bdev_lvol_start_flat_copy", rpc_bdev_lvol_start_flat_copy, SPDK_RPC_RUNTIME)
++
+ static void
+ rpc_bdev_lvol_check_shallow_copy(struct spdk_jsonrpc_request *request,
+ 				 const struct spdk_json_val *params)
+@@ -1196,9 +1221,11 @@ rpc_bdev_lvol_check_shallow_copy(struct spdk_jsonrpc_request *request,
+ 
+ 	spdk_json_write_named_uint64(w, "copied_clusters", copied_clusters);
+ 	spdk_json_write_named_uint64(w, "total_clusters", total_clusters);
+-	if (copied_clusters < total_clusters && result == 0) {
++	/* Evariops 0303: ended, and not only as many clusters as there are. The last one was seen before
++	 * the destination was let go, and a layer with none was complete before it was looked at. */
++	if (!status->ended) {
+ 		spdk_json_write_named_string(w, "state", "in progress");
+-	} else if (copied_clusters == total_clusters && result == 0) {
++	} else if (result == 0) {
+ 		spdk_json_write_named_string(w, "state", "complete");
+ 		LIST_REMOVE(status, link);
+ 		free(status);
+diff --git a/scripts/genrpc.py b/scripts/genrpc.py
+index a70a823..7c1df97 100755
+--- a/scripts/genrpc.py
++++ b/scripts/genrpc.py
+@@ -118,6 +118,7 @@ def lint_c_code(schema: Dict[str, Any]) -> None:
+         "module/bdev/tier/vbdev_tier_rpc.c",
+     }
+     fork_rpcs = {
++        "bdev_lvol_start_flat_copy",
+         "bdev_raid_claim",
+         "bdev_raid_clear_superblock",
+         "bdev_raid_get_envelopes",
+diff --git a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+index b3f70b2..73f035d 100644
+--- a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+@@ -980,6 +980,18 @@ spdk_lvs_notify_hotplug(const void *esnap_id, uint32_t id_len,
+ 	return g_bdev_is_missing;
+ }
+ 
++static int g_flat_copies;
++
++int
++spdk_lvol_flat_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev,
++		    spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
++		    spdk_lvol_op_complete cb_fn, void *cb_arg)
++{
++	g_flat_copies++;
++	cb_fn(cb_arg, 0);
++	return 0;
++}
++
+ int
+ spdk_lvol_shallow_copy(struct spdk_lvol *lvol, struct spdk_bs_dev *ext_dev,
+ 		       spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
+@@ -2315,20 +2327,30 @@ ut_lvol_shallow_copy(void)
+ 	CU_ASSERT(g_lvolerrno == 0);
+ 
+ 	/* Shallow copy error with NULL lvol */
+-	rc = vbdev_lvol_shallow_copy(NULL, "", NULL, NULL, vbdev_lvol_shallow_copy_complete, NULL);
++	rc = vbdev_lvol_shallow_copy(NULL, "", false, NULL, NULL, vbdev_lvol_shallow_copy_complete, NULL);
+ 	CU_ASSERT(rc == -EINVAL);
+ 
+ 	/* Shallow copy error with NULL bdev name */
+-	rc = vbdev_lvol_shallow_copy(g_lvol, NULL, NULL, NULL, vbdev_lvol_shallow_copy_complete, NULL);
++	rc = vbdev_lvol_shallow_copy(g_lvol, NULL, false, NULL, NULL, vbdev_lvol_shallow_copy_complete, NULL);
+ 	CU_ASSERT(rc == -EINVAL);
+ 
+ 	/* Successful shallow copy */
+ 	g_lvolerrno = -1;
+ 	lvol_already_opened = false;
+-	rc = vbdev_lvol_shallow_copy(g_lvol, DEFAULT_BDEV_NAME, NULL, NULL,
++	rc = vbdev_lvol_shallow_copy(g_lvol, DEFAULT_BDEV_NAME, false, NULL, NULL,
++				     vbdev_lvol_shallow_copy_complete, NULL);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(g_lvolerrno == 0);
++	CU_ASSERT(g_flat_copies == 0);
++
++	/* Evariops 0303: and a flat one */
++	g_lvolerrno = -1;
++	lvol_already_opened = false;
++	rc = vbdev_lvol_shallow_copy(g_lvol, DEFAULT_BDEV_NAME, true, NULL, NULL,
+ 				     vbdev_lvol_shallow_copy_complete, NULL);
+ 	CU_ASSERT(rc == 0);
+ 	CU_ASSERT(g_lvolerrno == 0);
++	CU_ASSERT(g_flat_copies == 1);
+ 
+ 	/* Successful lvol destroy */
+ 	vbdev_lvol_destroy(g_lvol, lvol_store_op_complete, NULL);
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index bf0a93f..b972483 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -13148,6 +13148,114 @@ blob_busy_during_a_copy(void)
+ 	poll_threads();
+ }
+ 
++/* Evariops 0303: fills a cluster of a blob, or says whether one of the external device is full of it. */
++static void
++ut_flat_copy_write(struct spdk_blob *blob, struct spdk_io_channel *ch, uint64_t cluster, uint8_t with)
++{
++	uint8_t buf[DEV_BUFFER_BLOCKLEN];
++	uint64_t per_cluster = bs_io_units_per_cluster(blob), i;
++
++	memset(buf, with, sizeof(buf));
++	for (i = 0; i < per_cluster; i++) {
++		spdk_blob_io_write(blob, ch, buf, cluster * per_cluster + i, 1, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++	}
++}
++
++static bool
++ut_flat_copy_holds(uint64_t cluster, uint64_t cluster_sz, uint8_t what)
++{
++	uint8_t *at = &g_ext_dev_buffer[cluster * cluster_sz];
++
++	return at[0] == what && memcmp(at, at + 1, cluster_sz - 1) == 0;
++}
++
++/* Evariops 0303: each cluster once, from the layer the blob reads it from, and no other touched. */
++static void
++blob_flat_copy(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts blob_opts;
++	struct spdk_blob *blob;
++	spdk_blob_id blobid, snapshots[2];
++	struct spdk_bs_dev *ext_dev;
++	struct spdk_io_channel *ch;
++	uint64_t cluster_sz = spdk_bs_get_cluster_size(bs);
++	int i;
++
++	ch = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(ch != NULL);
++	ut_spdk_blob_opts_init(&blob_opts);
++	blob_opts.thin_provision = true;
++	blob_opts.num_clusters = 3;
++	blob = ut_blob_create_and_open(bs, &blob_opts);
++	SPDK_CU_ASSERT_FATAL(blob != NULL);
++	blobid = spdk_blob_get_id(blob);
++
++	/* The oldest layer holds 0 and 1, the next one 0, the blob nothing. No one holds 2, and all
++	 * from 3 on is after the end of the oldest. */
++	ut_flat_copy_write(blob, ch, 0, 0xa0);
++	ut_flat_copy_write(blob, ch, 1, 0xa1);
++	for (i = 0; i < 2; i++) {
++		spdk_bs_create_snapshot(bs, blobid, NULL, blob_op_with_id_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		snapshots[i] = g_blobid;
++		if (i == 0) {
++			ut_flat_copy_write(blob, ch, 0, 0xb0);
++		}
++	}
++	spdk_blob_resize(blob, 2 * BS_FLAT_COPY_CLUSTERS_LOOKED_AT + 8, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 0);
++	spdk_blob_set_read_only(blob);
++	spdk_blob_sync_md(blob, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++
++	memset(g_ext_dev_buffer, 0xff, sizeof(g_ext_dev_buffer));
++	ext_dev = init_ext_dev(spdk_blob_get_num_clusters(blob) * cluster_sz / DEV_BUFFER_BLOCKLEN,
++			       DEV_BUFFER_BLOCKLEN);
++
++	/* A shallow copy finds nothing to do. */
++	g_copied_clusters_count = 0;
++	CU_ASSERT(spdk_bs_blob_shallow_copy(bs, ch, blobid, ext_dev, blob_shallow_copy_status_cb, NULL,
++					    blob_op_complete, NULL) == 0);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(g_copied_clusters_count == 0);
++	CU_ASSERT(ut_flat_copy_holds(0, cluster_sz, 0xff));
++
++	g_bserrno = -1;
++	CU_ASSERT(spdk_bs_blob_flat_copy(bs, ch, blobid, ext_dev, blob_shallow_copy_status_cb, NULL,
++					 blob_op_complete, NULL) == 0);
++	/* The hole is not looked through in one go. */
++	while (g_copied_clusters_count < 2 && poll_thread_times(0, 1) > 0) {}
++	CU_ASSERT(g_copied_clusters_count == 2);
++	CU_ASSERT(g_bserrno == -1);
++	CU_ASSERT(poll_thread_times(0, 1) > 0);
++	CU_ASSERT(g_bserrno == -1);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(g_copied_clusters_count == 2);
++	CU_ASSERT(ut_flat_copy_holds(0, cluster_sz, 0xb0));
++	CU_ASSERT(ut_flat_copy_holds(1, cluster_sz, 0xa1));
++	CU_ASSERT(ut_flat_copy_holds(2, cluster_sz, 0xff));
++	CU_ASSERT(ut_flat_copy_holds(3, cluster_sz, 0xff));
++
++	ext_dev->destroy(ext_dev);
++	spdk_bs_free_io_channel(ch);
++	poll_threads();
++	ut_blob_close_and_delete(bs, blob);
++	for (i = 1; i >= 0; i--) {
++		spdk_bs_delete_blob(bs, snapshots[i], blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++	}
++}
++
+ static void
+ blob_shallow_copy(void)
+ {
+@@ -14785,6 +14893,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_init_over_an_old_store);
+ 		CU_ADD_TEST(suite, blob_esnap_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_shallow_copy);
++		CU_ADD_TEST(suite_bs, blob_flat_copy);
+ 		CU_ADD_TEST(suite_bs, blob_busy_during_a_copy);
+ 		CU_ADD_TEST(suite_esnap_bs, blob_set_parent);
+ 		CU_ADD_TEST(suite_esnap_bs, blob_set_external_parent);
+diff --git a/test/unit/lib/lvol/lvol.c/lvol_ut.c b/test/unit/lib/lvol/lvol.c/lvol_ut.c
+index 425ca3d..dd1d08b 100644
+--- a/test/unit/lib/lvol/lvol.c/lvol_ut.c
++++ b/test/unit/lib/lvol/lvol.c/lvol_ut.c
+@@ -263,6 +263,19 @@ spdk_bs_blob_shallow_copy(struct spdk_blob_store *bs, struct spdk_io_channel *ch
+ 	return 0;
+ }
+ 
++static int g_flat_copies;
++
++int
++spdk_bs_blob_flat_copy(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
++		       spdk_blob_id blobid, struct spdk_bs_dev *ext_dev,
++		       spdk_blob_shallow_copy_status status_cb_fn, void *status_cb_arg,
++		       spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	g_flat_copies++;
++	cb_fn(cb_arg, 0);
++	return 0;
++}
++
+ bool
+ spdk_blob_is_snapshot(struct spdk_blob *blob)
+ {
+@@ -3446,6 +3459,14 @@ lvol_shallow_copy(void)
+ 	CU_ASSERT(rc == 0);
+ 	CU_ASSERT(g_lvserrno == 0);
+ 
++	/* Evariops 0303: only a flat copy asks for one */
++	CU_ASSERT(g_flat_copies == 0);
++	g_lvserrno = -1;
++	rc = spdk_lvol_flat_copy(g_lvol, &ext_dev, NULL, NULL, op_complete, NULL);
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(g_lvserrno == 0);
++	CU_ASSERT(g_flat_copies == 1);
++
+ 	/* Shallow copy with null lvol */
+ 	rc = spdk_lvol_shallow_copy(NULL, &ext_dev, NULL, NULL, op_complete, NULL);
+ 	CU_ASSERT(rc == -EINVAL);
