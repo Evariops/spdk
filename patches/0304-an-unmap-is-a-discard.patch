@@ -1,0 +1,227 @@
+diff --git a/module/bdev/uring/bdev_uring.c b/module/bdev/uring/bdev_uring.c
+index 60c62c7..a4ca922 100644
+--- a/module/bdev/uring/bdev_uring.c
++++ b/module/bdev/uring/bdev_uring.c
+@@ -93,7 +93,7 @@ struct bdev_uring_task {
+ 	uint64_t			zc_done;
+ 	/* The first error of an operation, one not to be tried again rather than -EAGAIN. */
+ 	int32_t				zc_error;
+-	/* Evariops 0170: the fallocate mode of a write zeroes or an unmap. */
++	/* Evariops 0170: the fallocate mode of a write zeroes or an unmap; 0304: or URING_DISCARD. */
+ 	int32_t				zeroing;
+ };
+ 
+@@ -111,6 +111,9 @@ struct bdev_uring {
+ 	bool			write_zeroes;
+ 	bool			unmap;
+ 	int			zeroing_refused;
++	/* Evariops 0304: it is a drive, and an unmap is a discard of it */
++	bool			block_device;
++	bool			discard;
+ };
+ 
+ static int bdev_uring_init(void);
+@@ -401,6 +404,31 @@ bdev_uring_has_volatile_cache(int fd)
+ #define URING_ZERO_RANGE	(FALLOC_FL_KEEP_SIZE | FALLOC_FL_ZERO_RANGE)
+ #define URING_PUNCH_HOLE	(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE)
+ 
++/* Evariops 0304: no mode of fallocate. The drive forgets the blocks, and says nothing of what they read
++ * as: an unmap promises nothing. It was a Write Zeroes, which a SATA drive does not have: it was sent
++ * nothing. An NVMe drive that does not say that it gives the blocks back may well write the zeroes. */
++#define URING_DISCARD		(-1)
++
++/* Evariops 0304: whether the kernel takes a discard in the ring (6.12). One of no block changes nothing,
++ * and is refused as such. */
++static bool
++bdev_uring_takes_discard(int fd)
++{
++	struct io_uring ring;
++	struct io_uring_cqe *cqe;
++	int rc = 0;
++
++	if (io_uring_queue_init(1, &ring, 0) != 0) {
++		return false;
++	}
++	io_uring_prep_cmd_discard(io_uring_get_sqe(&ring), fd, 0, 0);
++	if (io_uring_submit_and_wait(&ring, 1) == 1 && io_uring_peek_cqe(&ring, &cqe) == 0) {
++		rc = cqe->res;
++	}
++	io_uring_queue_exit(&ring);
++	return rc == -EINVAL;
++}
++
+ static void
+ bdev_uring_detect_zeroing(struct bdev_uring *uring, uint64_t size)
+ {
+@@ -411,11 +439,12 @@ bdev_uring_detect_zeroing(struct bdev_uring *uring, uint64_t size)
+ 	}
+ 	if (bdev_uring_queue_attribute(uring->fd, "write_zeroes_max_bytes", zeroes, sizeof(zeroes))) {
+ 		/* 0: the kernel would write the zeroes itself, as the bdev layer does. */
++		uring->block_device = true;
+ 		uring->write_zeroes = strtoull(zeroes, NULL, 10) > 0;
+-		uring->unmap = uring->write_zeroes &&
+-			       bdev_uring_queue_attribute(uring->fd, "discard_max_bytes", discard,
+-					       sizeof(discard)) &&
+-			       strtoull(discard, NULL, 10) > 0;
++		uring->unmap = bdev_uring_queue_attribute(uring->fd, "discard_max_bytes", discard,
++				sizeof(discard)) && strtoull(discard, NULL, 10) > 0;
++		uring->discard = uring->unmap && bdev_uring_takes_discard(uring->fd);
++		uring->unmap = uring->discard || (uring->unmap && uring->write_zeroes);
+ 	} else {
+ 		/* A hole past the end of a file changes nothing; a block device has nothing there,
+ 		 * and refuses. */
+@@ -434,6 +463,7 @@ bdev_uring_zero_next(struct bdev_uring_io_channel *uring_ch)
+ 	struct spdk_bdev_io *bdev_io;
+ 	struct io_uring_sqe *sqe;
+ 	struct bdev_uring *uring;
++	uint64_t offset, len;
+ 	int mode;
+ 
+ 	while (uring_ch->zeroing < URING_ZEROING_DEPTH) {
+@@ -453,7 +483,13 @@ bdev_uring_zero_next(struct bdev_uring_io_channel *uring_ch)
+ 		bdev_io = spdk_bdev_io_from_ctx(uring_task);
+ 		uring = uring_from_bdev(bdev_io->bdev);
+ 		mode = bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP ? URING_PUNCH_HOLE : URING_ZERO_RANGE;
+-		if (__atomic_load_n(&uring->zeroing_refused, __ATOMIC_RELAXED) == mode) {
++		if (mode == URING_PUNCH_HOLE && __atomic_load_n(&uring->discard, __ATOMIC_RELAXED)) {
++			mode = URING_DISCARD;
++		} else if (mode == URING_PUNCH_HOLE && uring->block_device && !uring->write_zeroes) {
++			/* Evariops 0304: the drive took no discard after all. Nothing was promised. */
++			spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_SUCCESS);
++			continue;
++		} else if (__atomic_load_n(&uring->zeroing_refused, __ATOMIC_RELAXED) == mode) {
+ 			/* Evariops 0256: a drive that makes no hole has the kernel write each zero. It
+ 			 * does for an unmap that was sent before it was known, not for a large range. */
+ 			if (mode == URING_PUNCH_HOLE &&
+@@ -470,9 +506,13 @@ bdev_uring_zero_next(struct bdev_uring_io_channel *uring_ch)
+ 			spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_NOMEM);
+ 			continue;
+ 		}
+-		io_uring_prep_fallocate(sqe, uring->fd, mode,
+-					bdev_io->u.bdev.offset_blocks * bdev_io->bdev->blocklen,
+-					bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen);
++		offset = bdev_io->u.bdev.offset_blocks * bdev_io->bdev->blocklen;
++		len = bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen;
++		if (mode == URING_DISCARD) {
++			io_uring_prep_cmd_discard(sqe, uring->fd, offset, len);
++		} else {
++			io_uring_prep_fallocate(sqe, uring->fd, mode, offset, len);
++		}
+ 		io_uring_sqe_set_data(sqe, uring_task);
+ 		uring_task->len = 0;
+ 		uring_task->zeroing = mode;
+@@ -516,6 +556,26 @@ bdev_uring_zeroing_refused(struct bdev_uring *uring, int mode)
+ 	return SPDK_BDEV_IO_STATUS_FAILED;
+ }
+ 
++/* Evariops 0304: the kernel, or the drive, takes no discard: all that an error can mean for a range of
++ * the bdev, but for one of the media. The unmap is tried again, as a Write Zeroes if the drive has them. */
++static bool
++bdev_uring_discard_refused(struct bdev_uring *uring, int rc)
++{
++	if (rc != -EOPNOTSUPP && rc != -EINVAL && rc != -EREMOTEIO && rc != -EPERM && rc != -EACCES) {
++		return false;
++	}
++	if (__atomic_exchange_n(&uring->discard, false, __ATOMIC_RELAXED)) {
++		URING_WARNLOG(uring, "discards are refused (%s): %s\n", spdk_strerror(-rc),
++			      uring->write_zeroes ? "unmaps are sent as write zeroes" :
++			      "unmaps are dropped, and the drive will wear faster");
++	}
++	if (!uring->write_zeroes) {
++		__atomic_fetch_and(&uring->bdev.io_type_supported, ~(1u << SPDK_BDEV_IO_TYPE_UNMAP),
++				   __ATOMIC_RELAXED);
++	}
++	return true;
++}
++
+ static int
+ bdev_uring_destruct(void *ctx)
+ {
+@@ -583,8 +643,12 @@ bdev_uring_reap(struct bdev_uring_group_channel *group_ch, int max)
+ 		uring_task = (struct bdev_uring_task *)cqe->user_data;
+ 		bdev_io = spdk_bdev_io_from_ctx(uring_task);
+ 		rc = cqe->res;
+-		if (spdk_unlikely(rc == -EOPNOTSUPP && (bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP ||
+-							bdev_io->type == SPDK_BDEV_IO_TYPE_WRITE_ZEROES))) {
++		if (spdk_unlikely(rc < 0 && bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP &&
++				  uring_task->zeroing == URING_DISCARD &&
++				  bdev_uring_discard_refused(uring_from_bdev(bdev_io->bdev), rc))) {
++			status = SPDK_BDEV_IO_STATUS_NOMEM;
++		} else if (spdk_unlikely(rc == -EOPNOTSUPP && (bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP ||
++				bdev_io->type == SPDK_BDEV_IO_TYPE_WRITE_ZEROES))) {
+ 			status = bdev_uring_zeroing_refused(uring_from_bdev(bdev_io->bdev),
+ 							    uring_task->zeroing);
+ 		} else if (spdk_unlikely(rc != (signed)uring_task->len)) {
+@@ -1098,7 +1162,8 @@ bdev_uring_io_type_supported(void *ctx, enum spdk_bdev_io_type io_type)
+ 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:	/* Evariops 0170 */
+ 		return uring->write_zeroes;
+ 	case SPDK_BDEV_IO_TYPE_UNMAP:
+-		return uring->unmap;
++		return uring->unmap && (!uring->block_device || uring->write_zeroes ||
++					__atomic_load_n(&uring->discard, __ATOMIC_RELAXED));
+ 	default:
+ 		return false;
+ 	}
+@@ -1147,6 +1212,11 @@ bdev_uring_dump_info_json(void *ctx, struct spdk_json_write_ctx *w)
+ 	spdk_json_write_named_string(w, "filename", uring->filename);
+ 	/* Evariops 0084 */
+ 	spdk_json_write_named_bool(w, "volatile_write_cache", uring->bdev.write_cache != 0);
++	/* Evariops 0304: what the drive, or the filesystem of the file, gets of an unmap */
++	spdk_json_write_named_string(w, "unmap",
++				     !bdev_uring_io_type_supported(uring, SPDK_BDEV_IO_TYPE_UNMAP) ? "none" :
++				     __atomic_load_n(&uring->discard, __ATOMIC_RELAXED) ? "discard" :
++				     uring->block_device ? "write_zeroes" : "punch_hole");
+ 	spdk_json_write_named_uint64(w, "flushes", __atomic_load_n(&uring->flushes, __ATOMIC_RELAXED));
+ 
+ 	spdk_json_write_object_end(w);
+diff --git a/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c b/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
+index a55ef9e..d5fc194 100644
+--- a/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
++++ b/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
+@@ -50,9 +50,15 @@ static struct {
+ 	/* The bdev's own ring, and that of a ublk queue. */
+ 	struct ut_ring		own;
+ 	struct ut_ring		ublk;
++	/* Evariops 0304: that of one entry, in which a drive is asked for a discard */
++	struct ut_ring		probe;
+ 	struct io_uring		ublk_uring;
+ } g_ut;
+ 
++/* Evariops 0304: what the kernel answers to a discard of no block when a drive is opened */
++static int g_ut_probe = -EOPNOTSUPP;
++static int g_ut_probed;
++
+ /* The bdev I/O, and the driver's context that follows it. */
+ struct ut_io {
+ 	struct spdk_bdev_io		bdev_io;
+@@ -141,7 +147,7 @@ io_uring_queue_init(unsigned entries, struct io_uring *r, unsigned flags)
+ 	if (g_ut.no_ring != 0) {
+ 		return g_ut.no_ring;
+ 	}
+-	ut_ring_init(&g_ut.own, r);
++	ut_ring_init(entries == 1 ? &g_ut.probe : &g_ut.own, r);
+ 	return 0;
+ }
+ 
+@@ -166,6 +172,21 @@ io_uring_submit(struct io_uring *r)
+ 	return n;
+ }
+ 
++int
++io_uring_submit_and_wait(struct io_uring *r, unsigned wait_nr)
++{
++	const struct io_uring_sqe *sqe = &g_ut.probe.sqes[0];
++
++	SPDK_CU_ASSERT_FATAL(r == g_ut.probe.r && wait_nr == 1 && r->sq.sqe_tail == 1);
++	CU_ASSERT(sqe->opcode == IORING_OP_URING_CMD && sqe->cmd_op == BLOCK_URING_CMD_DISCARD);
++	CU_ASSERT(sqe->addr == 0 && sqe->addr3 == 0);
++	g_ut_probed++;
++	g_ut.probe.sq_head++;
++	g_ut.probe.cqes[0].res = g_ut_probe;
++	g_ut.probe.cq_tail++;
++	return 1;
++}
++
+ int
+ __io_uring_get_cqe(struct io_uring *r, struct io_uring_cqe **cqe_ptr, unsigned submit, unsigned wait_nr,
+ 		   sigset_t *sigmask)

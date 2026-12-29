@@ -70,6 +70,13 @@ io_uring_submit(struct io_uring *r)
 }
 
 int
+io_uring_submit_and_wait(struct io_uring *r, unsigned wait_nr)
+{
+	SPDK_CU_ASSERT_FATAL(false);	/* a file is asked for no discard */
+	return -EINVAL;
+}
+
+int
 __io_uring_get_cqe(struct io_uring *r, struct io_uring_cqe **cqe_ptr, unsigned submit, unsigned wait_nr,
 		   sigset_t *sigmask)
 {

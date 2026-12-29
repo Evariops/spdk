@@ -4,8 +4,8 @@
  */
 
 /* What bdev_uring says of its device, a disk or a partition, with and without memory: zoned,
- * cached, in the ublk-zc domain, able to write zeroes. And its flush, its zeroes, and an I/O the
- * bdev layer tries again. */
+ * cached, in the ublk-zc domain, able to write zeroes and to discard. And its flush, its zeroes, its
+ * discards, and an I/O the bdev layer tries again. */
 
 int upstream_main(int argc, char **argv);
 #define main upstream_main
@@ -269,7 +269,8 @@ test_write_cache(void)
 	memset(&g_dev, 0, sizeof(g_dev));
 }
 
-/* Write zeroes and unmap are announced if the device or the file does them. */
+/* Write zeroes and unmap are announced if the device or the file does them. A drive that discards is
+ * asked to, whether or not it writes zeroes: a SATA drive does not. */
 static void
 test_zeroing_announced(void)
 {
@@ -279,23 +280,29 @@ test_zeroing_announced(void)
 		char		*zeroes;
 		char		*discards;
 		bool		punches;
+		/* the kernel's answer to a discard of no block; 0: it is not asked */
+		int		probe;
 		bool		write_zeroes;
-		bool		unmap;
+		const char	*unmap;
 	} cases[] = {
-		{ DISK, "none", "2097152\n", "2199023255040\n", false, true, true },
-		{ PARTITION, "none", "2097152\n", "2199023255040\n", false, true, true },
+		{ DISK, "none", "2097152\n", "2199023255040\n", false, -EINVAL, true, "discard" },
+		{ PARTITION, "none", "2097152\n", "2199023255040\n", false, -EINVAL, true, "discard" },
+		/* a SATA drive: the kernel would write the zeroes */
+		{ DISK, "none", "0\n", "2147450880\n", false, -EINVAL, false, "discard" },
+		/* a kernel older than 6.12 */
+		{ DISK, "none", "2097152\n", "2199023255040\n", false, -EOPNOTSUPP, true, "write_zeroes" },
+		{ DISK, "none", "0\n", "2147450880\n", false, -ENOTTY, false, "none" },
 		/* nothing is given back: a host would trim for nothing */
-		{ DISK, "none", "2097152\n", "0\n", false, true, false },
-		{ DISK, "none", "2097152\n", NULL, false, true, false },
-		/* the kernel would write the zeroes */
-		{ DISK, "none", "0\n", "2199023255040\n", false, false, false },
+		{ DISK, "none", "2097152\n", "0\n", false, 0, true, "none" },
+		{ DISK, "none", "2097152\n", NULL, false, 0, true, "none" },
 		/* it does not say */
-		{ DISK, "none", NULL, NULL, false, false, false },
-		{ DISK, "host-managed", "2097152\n", "2199023255040\n", false, false, false },
+		{ DISK, "none", NULL, NULL, false, 0, false, "none" },
+		{ DISK, "host-managed", "2097152\n", "2199023255040\n", false, 0, false, "none" },
 		/* a file, whose filesystem punches holes or not */
-		{ NULL, "none", NULL, NULL, true, true, true },
-		{ NULL, "none", NULL, NULL, false, false, false },
+		{ NULL, "none", NULL, NULL, true, 0, true, "punch_hole" },
+		{ NULL, "none", NULL, NULL, false, 0, false, "none" },
 	};
+	char unmap[32];
 	struct spdk_bdev *bdev;
 	size_t i;
 
@@ -306,13 +313,18 @@ test_zeroing_announced(void)
 		g_dev.discards = cases[i].discards;
 		g_dev.punches = cases[i].punches;
 		g_dev.punched = 0;
+		g_ut_probe = cases[i].probe;
+		g_ut_probed = 0;
 		bench_up();
 		bdev = create();
 		SPDK_CU_ASSERT_FATAL(bdev != NULL);
 		CU_ASSERT(bdev->fn_table->io_type_supported(bdev->ctxt, SPDK_BDEV_IO_TYPE_WRITE_ZEROES) ==
 			  cases[i].write_zeroes);
 		CU_ASSERT(bdev->fn_table->io_type_supported(bdev->ctxt, SPDK_BDEV_IO_TYPE_UNMAP) ==
-			  cases[i].unmap);
+			  (strcmp(cases[i].unmap, "none") != 0));
+		snprintf(unmap, sizeof(unmap), "\"unmap\":\"%s\"", cases[i].unmap);
+		CU_ASSERT(strstr(described(bdev), unmap) != NULL);
+		CU_ASSERT(g_ut_probed == (cases[i].probe != 0));
 		CU_ASSERT(cases[i].queue == NULL || g_dev.zeroes == NULL || g_dev.punched == 0);
 		CU_ASSERT(bdev->fn_table->destruct(bdev->ctxt) == 0);
 		bench_down();
@@ -389,6 +401,84 @@ test_zeroing(void)
 		CU_ASSERT(g_ut.unregistered == 0);
 		ut_stop();
 	}
+}
+
+/* The last operation of the bdev's ring is a discard of these 3 blocks. */
+static bool
+discarded(void)
+{
+	const struct io_uring_sqe *sqe = &g_ut.own.sqes[(g_ut.own.r->sq.sqe_tail - 1) & (UT_RING - 1)];
+
+	return sqe->opcode == IORING_OP_URING_CMD && sqe->cmd_op == BLOCK_URING_CMD_DISCARD &&
+	       sqe->fd == uring_from_bdev(g_ut.bdev)->fd && sqe->addr == 16 * UT_BLOCK &&
+	       sqe->addr3 == 3 * UT_BLOCK;
+}
+
+/* A drive is sent a discard for an unmap, and zeroes for a write zeroes. If it refuses a discard after
+ * all, the unmap is a write zeroes if it has them; if not, there is no unmap any more, and those that
+ * were sent succeed: nothing was promised of them. An error of the media is one of the unmap alone. */
+static void
+test_discard(void)
+{
+	static const struct {
+		char		*zeroes;
+		int		refusal;
+	} cases[] = {
+		{ "2097152\n", -EOPNOTSUPP }, { "2097152\n", -EREMOTEIO },
+		{ "0\n", -EOPNOTSUPP }, { "0\n", -EREMOTEIO }, { "0\n", -EINVAL },
+	};
+	const struct spdk_bdev_fn_table *fn;
+	struct ut_io *io, *second;
+	bool zeroes;
+	size_t i;
+
+	for (i = 0; i < SPDK_COUNTOF(cases); i++) {
+		zeroes = cases[i].zeroes[0] != '0';
+		g_dev.queue = DISK;
+		g_dev.zoned = "none";
+		g_dev.zeroes = cases[i].zeroes;
+		g_dev.discards = "2147450880\n";
+		g_ut_probe = -EINVAL;
+		ut_start();
+		fn = g_ut.bdev->fn_table;
+		g_ut.bdev->io_type_supported = UINT32_MAX;
+
+		if (zeroes) {
+			io = ut_submit(SPDK_BDEV_IO_TYPE_WRITE_ZEROES, 3, NULL);
+			CU_ASSERT(sent(FALLOC_FL_ZERO_RANGE));
+			ut_own_done(io, 0);
+			ut_check(io, SPDK_BDEV_IO_STATUS_SUCCESS);
+		}
+		io = ut_submit(SPDK_BDEV_IO_TYPE_UNMAP, 3, NULL);
+		CU_ASSERT(discarded());
+		ut_own_done(io, 0);
+		ut_check(io, SPDK_BDEV_IO_STATUS_SUCCESS);
+		io = ut_submit(SPDK_BDEV_IO_TYPE_UNMAP, 3, NULL);
+		ut_own_done(io, -EIO);
+		ut_check(io, SPDK_BDEV_IO_STATUS_FAILED);
+		io = ut_submit(SPDK_BDEV_IO_TYPE_UNMAP, 3, NULL);
+		CU_ASSERT(discarded());
+		second = ut_submit(SPDK_BDEV_IO_TYPE_UNMAP, 3, NULL);
+		ut_own_done(io, cases[i].refusal);
+		CU_ASSERT(io->completions == 1 && io->status == SPDK_BDEV_IO_STATUS_NOMEM);
+		ut_own_done(second, cases[i].refusal);
+		ut_check(second, SPDK_BDEV_IO_STATUS_NOMEM);
+
+		CU_ASSERT(fn->io_type_supported(g_ut.bdev->ctxt, SPDK_BDEV_IO_TYPE_UNMAP) == zeroes);
+		CU_ASSERT(((g_ut.bdev->io_type_supported >> SPDK_BDEV_IO_TYPE_UNMAP) & 1) == zeroes);
+		CU_ASSERT(strstr(described(g_ut.bdev), zeroes ? "\"unmap\":\"write_zeroes\"" :
+				 "\"unmap\":\"none\"") != NULL);
+		io->completions = 0;
+		fn->submit_request(g_ut.ch, &io->bdev_io);
+		if (zeroes) {
+			CU_ASSERT(sent(FALLOC_FL_PUNCH_HOLE));
+			ut_own_done(io, 0);
+		}
+		ut_check(io, SPDK_BDEV_IO_STATUS_SUCCESS);
+		CU_ASSERT(g_ut.own.sq_head == g_ut.own.r->sq.sqe_tail);
+		ut_stop();
+	}
+	memset(&g_dev, 0, sizeof(g_dev));
 }
 
 /* A flush is an fdatasync of the file, and ends with it. */
@@ -496,6 +586,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_write_cache);
 	CU_ADD_TEST(suite, test_zeroing_announced);
 	CU_ADD_TEST(suite, test_zeroing);
+	CU_ADD_TEST(suite, test_discard);
 	CU_ADD_TEST(suite, test_flush);
 	CU_ADD_TEST(suite, test_ublk_domain);
 	CU_ADD_TEST(suite, test_no_site_missed);

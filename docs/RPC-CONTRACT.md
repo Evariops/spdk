@@ -260,19 +260,32 @@ On the ejection path the raid opens an automatic epoch — id `auto-<ticks>`, no
 - **Zero copy is off** for a disk started over a raid with a degraded or empty slot, until it is started again: the raid only declares the memory domains that all of its members serve.
 - **The takeover proof** (`spdk-takeover-proof`, version 3) proves more, so it fails more: crossed disks, a target that does not stop cleanly, `takeover` with no `create` before it, and **a `return` to an image that cannot flush. That is every image before 0085**: such a rollback fails each fsync of the disks started by this one. A rollout gated on the proof stops there. It no longer deletes a foreign disk found under its ids: `clean` fails. `--core` is by default the last CPU allowed.
 
-## Disks served by `bdev_uring` (patch 0170)
+## Disks served by `bdev_uring` (patches 0170 and 0304)
 
-It writes zeroes and unmaps without sending data, by `fallocate`. Both are announced for a file whose filesystem punches holes. For a block device, write-zeroes needs `queue/write_zeroes_max_bytes` above 0, and unmap that and `queue/discard_max_bytes`; for a zoned device, neither. A range reads as zeroes after either, and stays so after a power cut once flushed.
+It writes zeroes and unmaps without sending data. `bdev_get_bdevs` says, in `driver_specific.uring.unmap`, what a disk gets of an unmap:
 
-**The volumes above announce them too, and hosts will send trims.** On a drive, both are Write Zeroes commands of the kernel: some drives only note them, others write the whole range. Measure it on the target's drives before the rollout (`blkdiscard -z` on a spare one).
+| `unmap` | When | What the disk gets |
+|:--------|:-----|:-------------------|
+| `discard` | a block device whose `queue/discard_max_bytes` is above 0, and a kernel 6.12 or later | a discard: TRIM on SATA, Deallocate on NVMe. The drive gets the blocks back |
+| `write_zeroes` | the same on an older kernel, if `queue/write_zeroes_max_bytes` is above 0 too | a Write Zeroes. **The drive may well write all of it**, and gets nothing back unless it says so (`dlfeat`) |
+| `punch_hole` | a file, whose filesystem punches holes | a hole |
+| `none` | anything else, a zoned device, or a drive that refused | nothing, and the bdev announces no unmap |
 
-**What a large one costs (0254, 0257).** The kernel clears one range of a disk at a time and holds back the first writes to a cluster meanwhile, on every volume of that disk. A range goes in pieces of 8 MiB, two at a time for each reactor: such a write waits for two pieces per reactor at worst, 16 ms on a drive that clears 1 GiB/s. Writes to clusters that a volume already has do not wait, nor do reads.
+**A disk in production should say `discard`.** With anything else, its drive takes every block that was ever written for data still in use: it copies them as it cleans its cells, and wears for nothing. Before 0304 every drive was in that case: a SATA one, which has no Write Zeroes, was sent nothing at all, and an NVMe one a Write Zeroes. `/proc/diskstats` tells: its 12th and 14th fields (discards, and the sectors they had) stay at 0.
+
+**What an unmapped range of a drive reads as is not said**: zeroes, or what was there. No layer of this fork counts on it: a cluster is zeroed by the first write a volume makes to it, and a thin volume reads as zeroes what it does not have. A raid that lies straight on such disks would have legs that differ there. Write-zeroes, announced for a drive if `queue/write_zeroes_max_bytes` is above 0, does read as zeroes, and stays so after a power cut once flushed.
+
+**The volumes above announce them too, and hosts will send trims.**
+
+**What a large one costs (0254, 0257).** The kernel clears one range of a disk at a time and holds back the first writes to a cluster meanwhile, on every volume of that disk. A discard holds nothing back in the kernel, only in the drive. A range goes in pieces of 8 MiB, two at a time for each reactor: such a write waits for two pieces per reactor at worst, 16 ms on a drive that clears 1 GiB/s. Writes to clusters that a volume already has do not wait, nor do reads.
 
 - **Deleting a volume** clears each run of clusters it holds, 64 runs at a time, and answers once they are cleared: its size divided by the speed of the drive.
 - **A trim of a host** is one clear of the range, answered once it is done.
 - **Creating an lvstore** clears its data area, unless `clear_method` is `none`: 2 s for 4 TB, more than the drive's own time. Pass `none` for a drive that writes the zeroes. The clusters of a thin volume are zeroed by their first write, either way.
 
-**A drive that refuses an unmap is asked no more (0256).** It stops announcing UNMAP, and a large one that was already on its way fails rather than have the kernel write each zero. A deletion succeeds all the same, and its clusters are free. A raid that lies straight on such a disk, with no lvol between, loses that leg at the first large trim, once.
+**A drive that refuses a discard (0304)** is sent Write Zeroes from then on if it has them. If not, it stops announcing UNMAP, and those already on their way succeed without a word to the drive. The log says it once, in a warning.
+
+**A drive that refuses an unmap by Write Zeroes is asked no more (0256).** It stops announcing UNMAP, and a large one that was already on its way fails rather than have the kernel write each zero. A deletion succeeds all the same, and its clusters are free. A raid that lies straight on such a disk, with no lvol between, loses that leg at the first large trim, once.
 
 **`bdev_aio_create {fallocate: true}`** clears a range synchronously: its reactor does nothing else meanwhile, for 8 MiB at a time (0258). Prefer `bdev_uring` under volumes that are deleted.
 

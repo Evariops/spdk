@@ -385,6 +385,32 @@ else
 	skip "0082 the kernel registering request pages"
 fi
 
+echo "=== 0304: an unmap is a discard of the drive"
+# A loop device is a drive to the kernel, which counts what it is asked to discard.
+truncate -s 256M "$WORK/drive.img"
+if LOOP=$(losetup --find --show "$WORK/drive.img" 2> /dev/null); then
+	trap 'losetup -d "$LOOP" 2>/dev/null; [ -n "$PID" ] && kill -KILL "$PID" 2>/dev/null' EXIT
+	discarded() { awk '{print int($14 / 2048)}' "/sys/block/${LOOP##*/}/stat"; }
+	start ""
+	R bdev_uring_create "{\"filename\":\"$LOOP\",\"name\":\"drive\",\"block_size\":4096}" > /dev/null || fail "0304 bdev_uring_create"
+	how=$(R bdev_get_bdevs '{"name":"drive"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["driver_specific"]["uring"]["unmap"])')
+	if [ "$how" = write_zeroes ] && [ "$(uname -r | awk -F. '{print $1 * 100 + $2}')" -lt 612 ]; then
+		echo "SKIP 0304: no asynchronous discard before Linux 6.12"
+	else
+		[ "$how" = discard ] && pass "0304 the drive is said to be sent discards" || fail "0304 the drive gets [$how]"
+		R bdev_lvol_create_lvstore '{"bdev_name":"drive","lvs_name":"lvsd","clear_method":"none"}' > /dev/null || fail "0304 lvstore"
+		R bdev_lvol_create '{"lvol_name":"lv","size_in_mib":64,"lvs_name":"lvsd"}' > /dev/null || fail "0304 lvol"
+		before=$(discarded)
+		R bdev_lvol_delete '{"name":"lvsd/lv"}' > /dev/null || fail "0304 delete"
+		got=$(( $(discarded) - before ))
+		[ "$got" -ge 64 ] && pass "0304 deleting 64 MiB discards $got MiB of the drive" || fail "0304 deleting 64 MiB discards $got MiB"
+	fi
+	stop_term
+	losetup -d "$LOOP"
+else
+	echo "SKIP 0304: no loop device here"
+fi
+
 echo "=== spdk-takeover-proof: this image against itself"
 PROOF=$(dirname "$TGT")/spdk-takeover-proof
 if [ -x "$PROOF" ]; then
