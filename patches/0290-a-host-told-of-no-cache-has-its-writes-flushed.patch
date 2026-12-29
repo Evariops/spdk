@@ -1,0 +1,407 @@
+diff --git a/lib/nvmf/ctrlr_bdev.c b/lib/nvmf/ctrlr_bdev.c
+index b14c5db..bcc2b1a 100644
+--- a/lib/nvmf/ctrlr_bdev.c
++++ b/lib/nvmf/ctrlr_bdev.c
+@@ -452,10 +452,24 @@ nvmf_bdev_ctrlr_fua_flush(void *arg)
+ 	}
+ }
+ 
++/* Evariops 0290: asked as the write ends: the bdev may have gained its cache since it was sent. */
++static bool
++nvmf_bdev_ctrlr_write_needs_flush(struct spdk_nvmf_request *req)
++{
++	struct spdk_bdev *bdev;
++	struct spdk_bdev_desc *desc;
++	struct spdk_io_channel *ch;
++
++	/* without its namespace, nvmf_bdev_ctrlr_fua_flush() fails it */
++	return spdk_nvmf_request_get_bdev(req->cmd->nvme_cmd.nsid, req, &bdev, &desc, &ch) != 0 ||
++	       (spdk_bdev_has_write_cache(bdev) &&
++		spdk_bdev_io_type_supported(bdev, SPDK_BDEV_IO_TYPE_FLUSH));
++}
++
+ static void
+ nvmf_bdev_ctrlr_complete_fua_cmd(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ {
+-	if (!success) {
++	if (!success || !nvmf_bdev_ctrlr_write_needs_flush(cb_arg)) {
+ 		nvmf_bdev_ctrlr_complete_cmd(bdev_io, success, cb_arg);
+ 		return;
+ 	}
+@@ -464,24 +478,20 @@ nvmf_bdev_ctrlr_complete_fua_cmd(struct spdk_bdev_io *bdev_io, bool success, voi
+ }
+ 
+ /* Evariops 0168: a write with Force Unit Access is complete once its data are durable. No bdev
+- * takes the bit, not even bdev_nvme: over a volatile cache, a flush follows the write. */
++ * takes the bit, not even bdev_nvme: over a volatile cache, a flush follows the write.
++ * Evariops 0290: so is any write of a host that was told, as it connected, that there is no such
++ * cache: it sends no flush, whatever the bdev gained since. */
+ static inline bool
+-nvmf_bdev_ctrlr_is_fua(const struct spdk_nvme_cmd *cmd)
++nvmf_bdev_ctrlr_is_fua(const struct spdk_nvmf_request *req)
+ {
+-	return (from_le32(&cmd->cdw12) & SPDK_NVME_IO_FLAGS_FORCE_UNIT_ACCESS) != 0;
+-}
+-
+-static inline bool
+-nvmf_bdev_ctrlr_fua_needs_flush(struct spdk_bdev *bdev, const struct spdk_nvme_cmd *cmd)
+-{
+-	return spdk_unlikely(nvmf_bdev_ctrlr_is_fua(cmd)) && spdk_bdev_has_write_cache(bdev) &&
+-	       spdk_bdev_io_type_supported(bdev, SPDK_BDEV_IO_TYPE_FLUSH);
++	return (from_le32(&req->cmd->nvme_cmd.cdw12) & SPDK_NVME_IO_FLAGS_FORCE_UNIT_ACCESS) != 0 ||
++	       !req->qpair->ctrlr->feat.volatile_write_cache.bits.wce;
+ }
+ 
+ static inline spdk_bdev_io_completion_cb
+-nvmf_bdev_ctrlr_write_cb(struct spdk_bdev *bdev, const struct spdk_nvme_cmd *cmd)
++nvmf_bdev_ctrlr_write_cb(const struct spdk_nvmf_request *req)
+ {
+-	return nvmf_bdev_ctrlr_fua_needs_flush(bdev, cmd) ? nvmf_bdev_ctrlr_complete_fua_cmd :
++	return nvmf_bdev_ctrlr_is_fua(req) ? nvmf_bdev_ctrlr_complete_fua_cmd :
+ 	       nvmf_bdev_ctrlr_complete_cmd;
+ }
+ 
+@@ -585,7 +595,7 @@ nvmf_bdev_ctrlr_write_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 	assert(!spdk_nvmf_request_using_zcopy(req));
+ 
+ 	rc = spdk_bdev_writev_blocks_ext(desc, ch, req->iov, req->iovcnt, start_lba, num_blocks,
+-					 nvmf_bdev_ctrlr_write_cb(bdev, cmd), req, &opts);
++					 nvmf_bdev_ctrlr_write_cb(req), req, &opts);
+ 	if (spdk_unlikely(rc)) {
+ 		if (rc == -ENOMEM) {
+ 			nvmf_bdev_ctrl_queue_io(req, bdev, ch, nvmf_ctrlr_process_io_cmd_resubmit, req);
+@@ -690,7 +700,7 @@ nvmf_bdev_ctrlr_compare_and_write_cmd(struct spdk_bdev *bdev, struct spdk_bdev_d
+ 
+ 	rc = spdk_bdev_comparev_and_writev_blocks(desc, ch, cmp_req->iov, cmp_req->iovcnt, write_req->iov,
+ 			write_req->iovcnt, write_start_lba, write_num_blocks,
+-			nvmf_bdev_ctrlr_write_cb(bdev, write_cmd), write_req);
++			nvmf_bdev_ctrlr_write_cb(write_req), write_req);
+ 	if (spdk_unlikely(rc)) {
+ 		if (rc == -ENOMEM) {
+ 			nvmf_bdev_ctrl_queue_io(cmp_req, bdev, ch, nvmf_ctrlr_process_io_cmd_resubmit, cmp_req);
+@@ -749,7 +759,7 @@ nvmf_bdev_ctrlr_write_zeroes_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *
+ 	}
+ 
+ 	rc = spdk_bdev_write_zeroes_blocks(desc, ch, start_lba, num_blocks,
+-					   nvmf_bdev_ctrlr_write_cb(bdev, cmd), req);
++					   nvmf_bdev_ctrlr_write_cb(req), req);
+ 	if (spdk_unlikely(rc)) {
+ 		if (rc == -ENOMEM) {
+ 			nvmf_bdev_ctrl_queue_io(req, bdev, ch, nvmf_ctrlr_process_io_cmd_resubmit, req);
+@@ -1014,7 +1024,7 @@ nvmf_bdev_ctrlr_copy_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 	spdk_iov_xfer_to_buf(&ix, &range, sizeof(range));
+ 
+ 	rc = spdk_bdev_copy_blocks(desc, ch, sdlba, range.slba, range.nlb + 1,
+-				   nvmf_bdev_ctrlr_write_cb(bdev, cmd), req);
++				   nvmf_bdev_ctrlr_write_cb(req), req);
+ 	if (spdk_unlikely(rc)) {
+ 		if (rc == -ENOMEM) {
+ 			nvmf_bdev_ctrl_queue_io(req, bdev, ch, nvmf_ctrlr_process_io_cmd_resubmit, req);
+@@ -1248,7 +1258,7 @@ nvmf_bdev_ctrlr_zcopy_commit_fua_complete(struct spdk_bdev_io *bdev_io, bool suc
+ {
+ 	struct spdk_nvmf_request	*req = cb_arg;
+ 
+-	if (!success) {
++	if (!success || !nvmf_bdev_ctrlr_write_needs_flush(req)) {
+ 		nvmf_bdev_ctrlr_zcopy_end_complete(bdev_io, success, req);
+ 		return;
+ 	}
+@@ -1260,15 +1270,9 @@ void
+ nvmf_bdev_ctrlr_zcopy_end(struct spdk_nvmf_request *req, bool commit)
+ {
+ 	int rc __attribute__((unused));
+-	const struct spdk_nvme_cmd *cmd = &req->cmd->nvme_cmd;
+ 	spdk_bdev_io_completion_cb cb = nvmf_bdev_ctrlr_zcopy_end_complete;
+-	struct spdk_bdev *bdev;
+-	struct spdk_bdev_desc *desc;
+-	struct spdk_io_channel *ch;
+ 
+-	if (commit && spdk_unlikely(nvmf_bdev_ctrlr_is_fua(cmd)) &&
+-	    spdk_nvmf_request_get_bdev(cmd->nsid, req, &bdev, &desc, &ch) == 0 &&
+-	    nvmf_bdev_ctrlr_fua_needs_flush(bdev, cmd)) {
++	if (commit && nvmf_bdev_ctrlr_is_fua(req)) {
+ 		cb = nvmf_bdev_ctrlr_zcopy_commit_fua_complete;
+ 	}
+ 
+diff --git a/lib/nvmf/subsystem.c b/lib/nvmf/subsystem.c
+index 7aa61eb..418e49a 100644
+--- a/lib/nvmf/subsystem.c
++++ b/lib/nvmf/subsystem.c
+@@ -2550,6 +2550,21 @@ nvmf_ns_resize(void *event_ctx)
+ 	}
+ }
+ 
++/* Evariops 0290: see nvmf_bdev_ctrlr_is_fua() */
++static void
++nvmf_ns_gained_write_cache(struct spdk_nvmf_ns *ns)
++{
++	struct spdk_nvmf_subsystem *subsystem = ns->subsystem;
++
++	if (subsystem->vwc_present || TAILQ_EMPTY(&subsystem->ctrlrs)) {
++		return;
++	}
++	SPDK_WARNLOG("%s: bdev %s of namespace %u has a volatile write cache from now on, of which "
++		     "the connected hosts were not told: a flush follows each of their writes until "
++		     "they have all left and connected again (Evariops 0290)\n", subsystem->subnqn,
++		     spdk_bdev_get_name(ns->bdev), ns->nsid);
++}
++
+ static void
+ nvmf_ns_event(enum spdk_bdev_event_type type,
+ 	      struct spdk_bdev *bdev,
+@@ -2568,6 +2583,9 @@ nvmf_ns_event(enum spdk_bdev_event_type type,
+ 	case SPDK_BDEV_EVENT_RESIZE:
+ 		nvmf_ns_resize(event_ctx);
+ 		break;
++	case SPDK_BDEV_EVENT_WRITE_CACHE:
++		nvmf_ns_gained_write_cache(event_ctx);
++		break;
+ 	default:
+ 		SPDK_NOTICELOG("Unsupported bdev event: type %d\n", type);
+ 		break;
+@@ -3219,6 +3237,13 @@ nvmf_subsystem_add_ctrlr(struct spdk_nvmf_subsystem *subsystem, struct spdk_nvmf
+ 		return -EEXIST;
+ 	}
+ 
++	/* Evariops 0290: the first host is told of the cache that there is now. One that comes
++	 * beside others is told as they were: a host with two paths drops a flush on the one
++	 * without. */
++	if (TAILQ_EMPTY(&subsystem->ctrlrs)) {
++		nvmf_subsystem_refresh_vwc_present(subsystem);
++	}
++
+ 	pthread_mutex_lock(&subsystem->mutex);
+ 	TAILQ_INSERT_TAIL(&subsystem->ctrlrs, ctrlr, link);
+ 	pthread_mutex_unlock(&subsystem->mutex);
+diff --git a/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c b/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
+index b4949f0..3f54d58 100644
+--- a/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
++++ b/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
+@@ -1019,7 +1019,9 @@ test_nvmf_bdev_ctrlr_read_write_cmd(void)
+ {
+ 	struct spdk_bdev bdev = {};
+ 	struct spdk_bdev_desc desc = { .bdev = &bdev, };
+-	struct spdk_nvmf_request req = {};
++	struct spdk_nvmf_ctrlr ctrlr = {};
++	struct spdk_nvmf_qpair qpair = { .ctrlr = &ctrlr };
++	struct spdk_nvmf_request req = { .qpair = &qpair };
+ 	union nvmf_c2h_msg rsp = {};
+ 	union nvmf_h2c_msg cmd = {};
+ 	int rc;
+@@ -1348,7 +1350,9 @@ ut_end_io(bool success)
+ }
+ 
+ /* A write of any kind with Force Unit Access is answered once a flush that follows it has ended,
+- * if there is a volatile cache to flush. Without the bit nothing changes. */
++ * if there is a volatile cache to flush. Without the bit nothing changes.
++ * Evariops 0290: nor does it need the bit when the host was told that there is no such cache; with
++ * both, one flush. The cache may come while the write is on its way. */
+ static void
+ test_nvmf_bdev_ctrlr_fua(void)
+ {
+@@ -1364,17 +1368,19 @@ test_nvmf_bdev_ctrlr_fua(void)
+ 	struct spdk_nvmf_request req, cmp_req;
+ 	struct spdk_nvme_scc_source_range range = {};
+ 	enum { WRITE, ZEROES, COPY, FUSED, ZCOPY, ZCOPY_RELEASE, KINDS } kind;
+-	enum { NO_FUA, NO_CACHE, NO_FLUSH, WRITE_FAILS, FLUSHED, FLUSH_FAILS, FLUSH_WAITS,
+-	       FLUSH_REFUSED, NS_GONE, QPAIR_GONE, CASES
++	enum { NO_FUA, NO_CACHE, NO_FLUSH, WRITE_FAILS, FLUSHED, CACHE_COMES, FLUSH_FAILS,
++	       FLUSH_WAITS, FLUSH_REFUSED, NS_GONE, QPAIR_GONE, CASES
+ 	     } c;
++	enum { FUA, NOT_TOLD, BOTH, WHYS } why;
+ 	bool flush;
+ 	uint32_t reqs;
+ 	int rc, i;
+ 
+ 	MOCK_CLEAR(spdk_bdev_write_zeroes_blocks);
+ 	MOCK_CLEAR(spdk_bdev_copy_blocks);
+-	for (i = 0; i < KINDS * CASES; i++) {
+-		kind = i / CASES;
++	for (i = 0; i < WHYS * KINDS * CASES; i++) {
++		why = i / (KINDS * CASES);
++		kind = i / CASES % KINDS;
+ 		c = i % CASES;
+ 		memset(&cmd, 0, sizeof(cmd));
+ 		memset(&cmp_cmd, 0, sizeof(cmp_cmd));
+@@ -1393,10 +1399,11 @@ test_nvmf_bdev_ctrlr_fua(void)
+ 		cmp_req.rsp = &cmp_rsp;
+ 		req.length = cmp_req.length = bdev.blocklen;
+ 		cmd.nvme_cmd.nsid = 1;
+-		if (c != NO_FUA) {
++		ctrlr.feat.volatile_write_cache.bits.wce = c == NO_FUA || why == FUA;
++		if (c != NO_FUA && why != NOT_TOLD) {
+ 			cmd.nvme_cmd.cdw12 = SPDK_NVME_IO_FLAGS_FORCE_UNIT_ACCESS;
+ 		}
+-		MOCK_SET(spdk_bdev_has_write_cache, c != NO_CACHE);
++		MOCK_SET(spdk_bdev_has_write_cache, c != NO_CACHE && c != CACHE_COMES);
+ 		MOCK_SET(spdk_bdev_io_type_supported, c != NO_FLUSH);
+ 
+ 		rc = SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
+@@ -1429,6 +1436,7 @@ test_nvmf_bdev_ctrlr_fua(void)
+ 		if (c != FLUSH_WAITS && c != FLUSH_REFUSED) {
+ 			MOCK_CLEAR(spdk_bdev_flush_blocks);
+ 		}
++		MOCK_SET(spdk_bdev_has_write_cache, c != NO_CACHE);
+ 		if (c == NS_GONE) {
+ 			g_ns_bdev = NULL;
+ 		} else if (c == QPAIR_GONE) {
+@@ -1457,7 +1465,7 @@ test_nvmf_bdev_ctrlr_fua(void)
+ 		CU_ASSERT(req.first_fused == false && req.first_fused_req == NULL);
+ 		if (c == QPAIR_GONE && flush) {
+ 			CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_ABORTED_SQ_DELETION);
+-		} else if (c == WRITE_FAILS || (flush && c != FLUSHED && c != FLUSH_WAITS)) {
++		} else if (c == WRITE_FAILS || (flush && c > CACHE_COMES && c != FLUSH_WAITS)) {
+ 			CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_INTERNAL_DEVICE_ERROR);
+ 		} else {
+ 			CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_SUCCESS);
+@@ -1468,6 +1476,50 @@ test_nvmf_bdev_ctrlr_fua(void)
+ 	MOCK_CLEAR(spdk_bdev_io_type_supported);
+ }
+ 
++/* Evariops 0290: two hosts write to a bdev, one from before it had a cache, one from after. */
++static void
++test_nvmf_bdev_ctrlr_write_cache_gained(void)
++{
++	struct spdk_bdev bdev = { .blockcnt = 100, .blocklen = 512 };
++	struct spdk_bdev_desc desc = { .bdev = &bdev };
++	struct spdk_io_channel ch = {};
++	struct spdk_nvmf_subsystem subsystem = {};
++	struct spdk_nvmf_ctrlr ctrlr[2] = {{ .subsys = &subsystem }, { .subsys = &subsystem }};
++	struct spdk_nvmf_poll_group group = {};
++	struct spdk_nvmf_qpair qpair[2] = {
++		{ .ctrlr = &ctrlr[0], .group = &group, .state = SPDK_NVMF_QPAIR_ENABLED },
++		{ .ctrlr = &ctrlr[1], .group = &group, .state = SPDK_NVMF_QPAIR_ENABLED },
++	};
++	union nvmf_h2c_msg cmd = {};
++	union nvmf_c2h_msg rsp = {};
++	struct spdk_nvmf_request req = { .cmd = &cmd, .rsp = &rsp, .length = 512 };
++	uint32_t flushes[2] = {}, i;
++
++	cmd.nvme_cmd.nsid = 1;
++	ctrlr[1].feat.volatile_write_cache.bits.wce = 1;
++	g_ns_bdev = &bdev;
++	MOCK_SET(spdk_bdev_has_write_cache, true);
++	MOCK_SET(spdk_bdev_io_type_supported, true);
++	for (i = 0; i < 20; i++) {
++		memset(&g_io, 0, sizeof(g_io));
++		g_nvmf_request_complete_count = 0;
++		req.qpair = &qpair[i % 2];
++		CU_ASSERT(nvmf_bdev_ctrlr_write_cmd(&bdev, &desc, &ch, &req) ==
++			  SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS);
++		ut_end_io(true);
++		if (g_io.type == SPDK_BDEV_IO_TYPE_FLUSH) {
++			CU_ASSERT(g_nvmf_request_complete_count == 0);
++			flushes[i % 2]++;
++			ut_end_io(true);
++		}
++		CU_ASSERT(g_nvmf_request_complete_count == 1);
++		CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_SUCCESS);
++	}
++	CU_ASSERT(flushes[0] == 10 && flushes[1] == 0);
++	MOCK_CLEAR(spdk_bdev_has_write_cache);
++	MOCK_CLEAR(spdk_bdev_io_type_supported);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -1492,6 +1544,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_unmap_resubmit);
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_unmap_resubmit_complete);
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_fua);
++	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_write_cache_gained);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();
+diff --git a/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c b/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
+index c524c50..7408317 100644
+--- a/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
++++ b/test/unit/lib/nvmf/subsystem.c/subsystem_ut.c
+@@ -589,6 +589,79 @@ test_spdk_nvmf_subsystem_vwc_present_with_ctrlrs(void)
+ 	spdk_bit_array_free(&tgt.subsystem_ids);
+ }
+ 
++static uint32_t g_ut_warnings;
++
++static void
++ut_count_warnings(int level, const char *file, const int line, const char *func, const char *format,
++		  va_list args)
++{
++	g_ut_warnings += level == SPDK_LOG_WARN && strstr(format, "Evariops 0290") != NULL;
++}
++
++/* Evariops 0290: a bdev gains a volatile write cache. A warning says that the hosts connected
++ * before were not told, nor is one that comes beside them. Once they left, the next one is. */
++static void
++test_nvmf_ns_gained_write_cache(void)
++{
++	struct spdk_nvmf_tgt tgt = {};
++	struct spdk_nvmf_subsystem *subsystem;
++	struct spdk_nvmf_ctrlr ctrlr[3] = {};
++	struct spdk_nvmf_ns_opts ns_opts;
++	struct spdk_bdev *bdev;
++	int i;
++
++	ut_target_create(&tgt);
++	subsystem = ut_subsystem_create(&tgt, "nqn.2016-06.io.spdk:gained", SPDK_NVMF_SUBTYPE_NVME,
++					NULL);
++	SPDK_CU_ASSERT_FATAL(subsystem != NULL);
++	spdk_nvmf_ns_opts_get_defaults(&ns_opts, sizeof(ns_opts));
++	ns_opts.nsid = 1;
++	CU_ASSERT(spdk_nvmf_subsystem_add_ns_ext(subsystem, "bdev2", &ns_opts, sizeof(ns_opts),
++			NULL) == 1);
++	bdev = subsystem->ns[0]->bdev;
++	CU_ASSERT(!subsystem->vwc_present && !bdev->write_cache);
++	for (i = 0; i < 3; i++) {
++		ctrlr[i].subsys = subsystem;
++		ctrlr[i].dynamic_ctrlr = true;
++	}
++	g_ut_warnings = 0;
++	spdk_log_open(ut_count_warnings);
++
++	/* nobody is connected */
++	bdev->write_cache = 1;
++	nvmf_ns_event(SPDK_BDEV_EVENT_WRITE_CACHE, bdev, subsystem->ns[0]);
++	CU_ASSERT(g_ut_warnings == 0);
++	CU_ASSERT(nvmf_subsystem_add_ctrlr(subsystem, &ctrlr[2]) == 0);
++	CU_ASSERT(subsystem->vwc_present);
++	/* those who are know */
++	nvmf_ns_event(SPDK_BDEV_EVENT_WRITE_CACHE, bdev, subsystem->ns[0]);
++	CU_ASSERT(g_ut_warnings == 0);
++	bdev->write_cache = 0;
++	nvmf_subsystem_remove_ctrlr(subsystem, &ctrlr[2]);
++
++	CU_ASSERT(nvmf_subsystem_add_ctrlr(subsystem, &ctrlr[0]) == 0);
++	CU_ASSERT(!subsystem->vwc_present);
++	bdev->write_cache = 1;
++	nvmf_ns_event(SPDK_BDEV_EVENT_WRITE_CACHE, bdev, subsystem->ns[0]);
++	CU_ASSERT(g_ut_warnings == 1);
++	CU_ASSERT(nvmf_subsystem_add_ctrlr(subsystem, &ctrlr[1]) == 0);
++	CU_ASSERT(!subsystem->vwc_present);
++	nvmf_subsystem_remove_ctrlr(subsystem, &ctrlr[0]);
++	CU_ASSERT(!subsystem->vwc_present);
++	nvmf_subsystem_remove_ctrlr(subsystem, &ctrlr[1]);
++	ctrlr[0].subsys = subsystem;
++	CU_ASSERT(nvmf_subsystem_add_ctrlr(subsystem, &ctrlr[0]) == 0);
++	CU_ASSERT(subsystem->vwc_present);
++	CU_ASSERT(g_ut_warnings == 1);
++
++	spdk_log_open(NULL);
++	bdev->write_cache = 0;
++	nvmf_subsystem_remove_ctrlr(subsystem, &ctrlr[0]);
++	CU_ASSERT(spdk_nvmf_subsystem_remove_ns(subsystem, 1) == 0);
++	CU_ASSERT(spdk_nvmf_subsystem_destroy(subsystem, NULL, NULL) == 0);
++	spdk_bit_array_free(&tgt.subsystem_ids);
++}
++
+ /* Evariops 0147: the poll groups look subsystems up in the tree that these two change. */
+ static void *
+ ut_create_then_destroy(void *ctx)
+@@ -4770,6 +4843,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_spdk_nvmf_subsystem_add_fdp_ns);
+ 	CU_ADD_TEST(suite, test_spdk_nvmf_subsystem_vwc_present_no_ctrlrs);
+ 	CU_ADD_TEST(suite, test_spdk_nvmf_subsystem_vwc_present_with_ctrlrs);
++	CU_ADD_TEST(suite, test_nvmf_ns_gained_write_cache);
+ 	CU_ADD_TEST(suite, test_spdk_nvmf_subsystem_opts);
+ 	CU_ADD_TEST(suite, test_spdk_nvmf_subsystem_admin_label);
+ 	CU_ADD_TEST(suite, test_spdk_nvmf_ns_visible);

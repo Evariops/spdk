@@ -1,0 +1,626 @@
+diff --git a/include/spdk/bdev_module.h b/include/spdk/bdev_module.h
+index fdfa2e1..9b0f689 100644
+--- a/include/spdk/bdev_module.h
++++ b/include/spdk/bdev_module.h
+@@ -1514,6 +1514,14 @@ bool spdk_bdev_io_hide_metadata(struct spdk_bdev_io *bdev_io);
+  */
+ int spdk_bdev_notify_blockcnt_change(struct spdk_bdev *bdev, uint64_t size);
+ 
++/* Evariops 0292: what a bdev did for an UNMAP that it completes with success, the cdw0 that it
++ * gives to spdk_bdev_io_complete_nvme_status(), for a raid whose members are to stay alike. 0: the
++ * disk decides what is read there. A number n: the whole groups of n blocks in the range read as
++ * zeroes, the rest of it as before. KEPT: all of it reads as before. UNKNOWN is like nothing else,
++ * not even like another UNKNOWN. */
++#define SPDK_BDEV_UNMAP_KEPT	UINT32_MAX
++#define SPDK_BDEV_UNMAP_UNKNOWN	(UINT32_MAX - 1)
++
+ /**
+  * Evariops 0229: the bdev has a volatile write cache, which it did not have as it was registered.
+  *
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index e8f1656..43db048 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -4448,16 +4448,16 @@ blob_request_submit_op_single(struct spdk_io_channel *_ch, struct spdk_blob *blo
+ 	case SPDK_BLOB_UNMAP: {
+ 		struct spdk_blob_free_cluster_ctx *ctx = NULL;
+ 		spdk_bs_batch_t *batch;
++		bool whole = spdk_blob_is_thin_provisioned(blob) && is_allocated &&
++			     blob_backed_with_zeroes_dev(blob) &&
++			     bs_io_units_per_cluster(blob) == length;
+ 
+ 		/* if aligned with cluster release cluster,
+ 		 * but if blob locked_operation_in_progress has been set
+ 		 * because of some specical cases, such as doing inflate,
+ 		 * we should skip the operation of release cluster.
+ 		 */
+-		if (spdk_blob_is_thin_provisioned(blob) && is_allocated &&
+-		    (!blob->locked_operation_in_progress) &&
+-		    blob_backed_with_zeroes_dev(blob) &&
+-		    bs_io_units_per_cluster(blob) == length) {
++		if (whole && !blob->locked_operation_in_progress) {
+ 			struct spdk_bs_channel *bs_channel = spdk_io_channel_get_ctx(_ch);
+ 			uint64_t cluster_start_page;
+ 			uint32_t cluster_number;
+@@ -4518,7 +4518,12 @@ blob_request_submit_op_single(struct spdk_io_channel *_ch, struct spdk_blob *blo
+ 			return;
+ 		}
+ 
+-		if (is_allocated) {
++		if (whole && ctx == NULL) {
++			/* Evariops 0292: it reads as zeroes, as it would once released, whatever
++			 * the disk makes of a trim: the volume of another node may have released
++			 * it. */
++			bs_batch_write_zeroes_dev(batch, lba, lba_count);
++		} else if (is_allocated) {
+ 			bs_batch_unmap_dev(batch, lba, lba_count);
+ 		}
+ 
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index 829ed7b..94b84f1 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -17,6 +17,8 @@
+ 
+ struct vbdev_lvol_io {
+ 	struct spdk_blob_ext_io_opts ext_io_opts;
++	/* Evariops 0292 */
++	uint32_t trimmed;
+ };
+ 
+ static TAILQ_HEAD(, lvol_store_bdev) g_spdk_lvol_pairs = TAILQ_HEAD_INITIALIZER(
+@@ -1138,16 +1140,65 @@ lvol_op_comp(void *cb_arg, int bserrno)
+ 	spdk_bdev_io_complete(bdev_io, status);
+ }
+ 
++/* Evariops 0292: a thin volume releases the whole clusters of an UNMAP, which read as zeroes from
++ * then on, unless they would read as its snapshot does. The rest is left as it is: what a disk
++ * makes of a trim is its own affair, and the volumes under a raid are to stay alike. The disk of a
++ * thick volume gets the trim, if it takes any. */
++static uint32_t
++lvol_unmap_does(struct spdk_lvol *lvol, struct spdk_bdev_io *bdev_io, uint64_t *start,
++		uint64_t *end)
++{
++	struct lvol_bdev *lvol_bdev = SPDK_CONTAINEROF(bdev_io->bdev, struct lvol_bdev, bdev);
++	uint32_t cluster = bdev_io->bdev->optimal_io_boundary;
++
++	*start = bdev_io->u.bdev.offset_blocks;
++	*end = *start + bdev_io->u.bdev.num_blocks;
++	if (!spdk_blob_is_thin_provisioned(lvol->blob)) {
++		return spdk_bdev_io_type_supported(lvol_bdev->lvs_bdev->bdev,
++						   SPDK_BDEV_IO_TYPE_UNMAP) ? 0 :
++		       SPDK_BDEV_UNMAP_KEPT;
++	}
++	*start = spdk_divide_round_up(*start, cluster) * cluster;
++	*end = *end / cluster * cluster;
++	if (*start >= *end || spdk_blob_is_clone(lvol->blob) ||
++	    spdk_blob_is_esnap_clone(lvol->blob)) {
++		return SPDK_BDEV_UNMAP_KEPT;
++	}
++	return cluster;
++}
++
+ static void
+-lvol_unmap(struct spdk_lvol *lvol, struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
++lvol_unmap_done(void *cb_arg, int bserrno)
+ {
+-	uint64_t start_page, num_pages;
+-	struct spdk_blob *blob = lvol->blob;
++	struct spdk_bdev_io *bdev_io = cb_arg;
++	struct vbdev_lvol_io *lvol_io = (struct vbdev_lvol_io *)bdev_io->driver_ctx;
++	uint32_t trimmed = lvol_io->trimmed;
++	uint64_t start, end;
+ 
+-	start_page = bdev_io->u.bdev.offset_blocks;
+-	num_pages = bdev_io->u.bdev.num_blocks;
++	if (bserrno != 0) {
++		lvol_op_comp(cb_arg, bserrno);
++		return;
++	}
++	/* a snapshot was made meanwhile, or the last one deleted */
++	if (trimmed != lvol_unmap_does(bdev_io->bdev->ctxt, bdev_io, &start, &end)) {
++		trimmed = SPDK_BDEV_UNMAP_UNKNOWN;
++	}
++	spdk_bdev_io_complete_nvme_status(bdev_io, trimmed, SPDK_NVME_SCT_GENERIC,
++					  SPDK_NVME_SC_SUCCESS);
++}
++
++static void
++lvol_unmap(struct spdk_lvol *lvol, struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
++{
++	struct vbdev_lvol_io *lvol_io = (struct vbdev_lvol_io *)bdev_io->driver_ctx;
++	uint64_t start, end;
+ 
+-	spdk_blob_io_unmap(blob, ch, start_page, num_pages, lvol_op_comp, bdev_io);
++	lvol_io->trimmed = lvol_unmap_does(lvol, bdev_io, &start, &end);
++	if (lvol_io->trimmed == SPDK_BDEV_UNMAP_KEPT) {
++		lvol_unmap_done(bdev_io, 0);
++		return;
++	}
++	spdk_blob_io_unmap(lvol->blob, ch, start, end - start, lvol_unmap_done, bdev_io);
+ }
+ 
+ static void
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 7a0d60d..5732abc 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -853,6 +853,29 @@ raid_bdev_verify_dix_reftag(struct iovec *iovs, int iovcnt, void *md_buf,
+ 
+ static void raid_bdev_hold_write(void *ctx);
+ 
++#define RAID_TRIMS_DIFFER_SEC	3600
++
++/* Evariops 0292: one member released what another one kept: that one has a snapshot which the first
++ * one lacks, or is of an older image. Both may be read: they are made alike, and as this would come
++ * back with every trim, there is none for a while. */
++static void
++raid_bdev_trims_differ(struct raid_bdev *raid_bdev, bool resync)
++{
++	uint64_t now = spdk_get_ticks();
++	uint64_t until = now + RAID_TRIMS_DIFFER_SEC * spdk_get_ticks_hz();
++
++	if (__atomic_exchange_n(&raid_bdev->no_unmap_until, until, __ATOMIC_RELAXED) <= now) {
++		SPDK_WARNLOG("raid bdev '%s': its members did not do the same for a trim: one has "
++			     "a snapshot that another lacks, another cluster size or an older "
++			     "image. %s, and they get no trim for %d minutes (Evariops 0292)\n",
++			     raid_bdev->bdev.name, resync ? "They are made alike" : "Verify them",
++			     RAID_TRIMS_DIFFER_SEC / 60);
++	}
++	if (!resync) {
++		raid_bdev_doubt_content(raid_bdev);
++	}
++}
++
+ void
+ raid_bdev_io_complete(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status status)
+ {
+@@ -915,10 +938,15 @@ raid_bdev_io_complete(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status sta
+ 		}
+ 	}
+ 
++	if (spdk_unlikely(raid_io->trims_differ)) {
++		raid_bdev_trims_differ(raid_io->raid_bdev, raid_io->wib_writes != NULL);
++	}
+ 	/* Evariops 0166 */
+ 	if (raid_io->wib_writes != NULL) {
+-		if (spdk_unlikely(status == SPDK_BDEV_IO_STATUS_FAILED)) {
+-			raid_bdev_wib_write_failed(raid_io);
++		if (spdk_unlikely(raid_io->trims_differ ||
++				  (status == SPDK_BDEV_IO_STATUS_FAILED &&
++				   raid_io->raid_bdev->level == SPDK_BDEV_RAID_LEVEL_RAID5F))) {
++			raid_bdev_wib_write_differs(raid_io);
+ 		}
+ 		(*raid_io->wib_writes)--;
+ 		raid_io->wib_writes = NULL;
+@@ -1287,6 +1315,7 @@ raid_bdev_io_init(struct raid_bdev_io *raid_io, struct raid_bdev_io_channel *rai
+ 	raid_io->base_bdev_io_submitted = 0;
+ 	raid_io->completion_cb = NULL;
+ 	raid_io->enospc = false;	/* Evariops 0009 */
++	raid_io->trims_differ = false;
+ 	raid_io->wib_writes = NULL;
+ 	raid_io->split.offset = RAID_OFFSET_BLOCKS_INVALID;
+ 
+@@ -1337,7 +1366,9 @@ raid_bdev_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
+ 	case SPDK_BDEV_IO_TYPE_UNMAP:
+ 		/* Evariops 0188: it is a hint. A member that fails it would leave the raid, and one
+ 		 * that ignores it would no longer be like the others. */
+-		if (__atomic_load_n(&raid_io->raid_bdev->no_unmap, __ATOMIC_RELAXED)) {
++		if (__atomic_load_n(&raid_io->raid_bdev->no_unmap, __ATOMIC_RELAXED) ||
++		    spdk_get_ticks() < __atomic_load_n(&raid_io->raid_bdev->no_unmap_until,
++						       __ATOMIC_RELAXED)) {
+ 			raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_SUCCESS);
+ 			break;
+ 		}
+@@ -6719,6 +6750,7 @@ raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info, bool existi
+ 	struct spdk_bdev_desc *desc;
+ 	struct spdk_bdev *bdev;
+ 	const struct spdk_uuid *bdev_uuid;
++	uint32_t max_unmap;
+ 	int rc;
+ 
+ 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
+@@ -6888,6 +6920,18 @@ raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info, bool existi
+ 
+ 	raid_bdev_update_no_unmap(raid_bdev);
+ 
++	/* Evariops 0292: a member that cuts a trim in parts answers for none of them. The raid cuts it
++	 * for all the members, where the shortest one would. */
++	if (raid_bdev->level == SPDK_BDEV_RAID_LEVEL_RAID1 && bdev->max_unmap != 0 &&
++	    bdev->max_unmap_segments != 0) {
++		max_unmap = spdk_min((uint64_t)bdev->max_unmap * bdev->max_unmap_segments,
++				     UINT32_MAX);
++		if (raid_bdev->bdev.max_unmap == 0 || max_unmap < raid_bdev->bdev.max_unmap) {
++			raid_bdev->bdev.max_unmap_segments = 1;
++			__atomic_store_n(&raid_bdev->bdev.max_unmap, max_unmap, __ATOMIC_RELEASE);
++		}
++	}
++
+ 	assert(base_info->configure_cb == NULL);
+ 	base_info->configure_cb = cb_fn;
+ 	base_info->configure_cb_ctx = cb_ctx;
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 48a661e..1414b66 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -222,6 +222,12 @@ struct raid_bdev_io {
+ 	/* Evariops 0110: a member took the write when it was submitted */
+ 	bool				taken;
+ 
++	/* Evariops 0292: what the first member to answer did for an UNMAP (SPDK_BDEV_UNMAP_*), and
++	 * whether another one did not do the same */
++	uint32_t			trimmed;
++	bool				any_trimmed;
++	bool				trims_differ;
++
+ 	/* Evariops 0166: the count of the writes under way that this one is in, NULL for none */
+ 	uint32_t			*wib_writes;
+ 
+@@ -448,6 +454,9 @@ struct raid_bdev {
+ 	/* Evariops 0188: a member takes no UNMAP. The hosts asked before it came. */
+ 	bool				no_unmap;
+ 
++	/* Evariops 0292: the members get no UNMAP before that time, in ticks */
++	uint64_t			no_unmap_until;
++
+ 	/* Evariops 0100: the rebuild_ranges and the correction of a read under way. Atomic:
+ 	 * a read starts its correction on any thread. */
+ 	uint32_t			num_repairs;
+@@ -1046,7 +1055,7 @@ void raid_bdev_wib_open_channel(struct raid_bdev *raid_bdev, struct raid_wib_cha
+ /* Whether the write waits for the map; it is submitted once that is on the members. */
+ bool raid_bdev_wib_hold_write(struct raid_wib_channel *ch, struct raid_bdev_io *raid_io);
+ /* Evariops 0225: a write of the host ends so, and a member is no more of the raid */
+-void raid_bdev_wib_write_failed(struct raid_bdev_io *raid_io);
++void raid_bdev_wib_write_differs(struct raid_bdev_io *raid_io);
+ void raid_bdev_wib_member_left(struct raid_bdev *raid_bdev);
+ /* Evariops 0226: before the epoch of a member that leaves */
+ void raid_bdev_wib_mark_delta(struct raid_bdev *raid_bdev);
+diff --git a/module/bdev/raid/bdev_raid_wib.c b/module/bdev/raid/bdev_raid_wib.c
+index 2d9a7a3..f8ad36d 100644
+--- a/module/bdev/raid/bdev_raid_wib.c
++++ b/module/bdev/raid/bdev_raid_wib.c
+@@ -210,15 +210,12 @@ raid_bdev_wib_hold_write(struct raid_wib_channel *ch, struct raid_bdev_io *raid_
+ /* Evariops 0225: before the write is counted as over. A region that is not on the maps is one that the
+  * members refused, and the write was never sent. */
+ void
+-raid_bdev_wib_write_failed(struct raid_bdev_io *raid_io)
++raid_bdev_wib_write_differs(struct raid_bdev_io *raid_io)
+ {
+ 	struct raid_bdev_wib *wib = raid_io->raid_bdev->wib;
+ 	uint64_t region = raid_wib_region(wib, raid_io->offset_blocks);
+ 	uint64_t last = raid_wib_region(wib, raid_io->offset_blocks + raid_io->num_blocks - 1);
+ 
+-	if (raid_io->raid_bdev->level != SPDK_BDEV_RAID_LEVEL_RAID5F) {
+-		return;
+-	}
+ 	for (; region <= last; region++) {
+ 		if (raid_wib_test(wib->on_disk, region)) {
+ 			raid_wib_set(wib->failed, region);
+@@ -513,7 +510,8 @@ raid_wib_flush_content(struct raid_bdev_wib *wib)
+ }
+ 
+ /* Evariops 0225: some members have such a write and others do not, the parity among them. No member
+- * leaves for it, and its stripes would be made up from that parity once another one does. */
++ * leaves for it, and its stripes would be made up from that parity once another one does.
++ * Evariops 0292: or the members of a raid1 do not hold the same after a trim. */
+ static void
+ raid_wib_suspect_failed(struct raid_bdev_wib *wib)
+ {
+diff --git a/module/bdev/raid/raid1.c b/module/bdev/raid/raid1.c
+index f27d54d..ecc6bb0 100644
+--- a/module/bdev/raid/raid1.c
++++ b/module/bdev/raid/raid1.c
+@@ -50,10 +50,29 @@ raid1_init_ext_io_opts(struct spdk_bdev_ext_io_opts *opts, struct raid_bdev_io *
+ 	opts->metadata = raid_io->md_buf;
+ }
+ 
++/* Evariops 0292 */
++static void
++raid1_member_trimmed(struct raid_bdev_io *raid_io, struct spdk_bdev_io *bdev_io)
++{
++	uint32_t trimmed;
++	int sct, sc;
++
++	spdk_bdev_io_get_nvme_status(bdev_io, &trimmed, &sct, &sc);
++	if (raid_io->any_trimmed &&
++	    (trimmed != raid_io->trimmed || trimmed == SPDK_BDEV_UNMAP_UNKNOWN)) {
++		raid_io->trims_differ = true;
++	}
++	raid_io->any_trimmed = true;
++	raid_io->trimmed = trimmed;
++}
++
+ static void
+ raid1_member_write_completed(struct raid_bdev_io *raid_io, struct spdk_bdev_io *bdev_io,
+ 			     bool success, bool readable)
+ {
++	if (spdk_unlikely(raid_io->type == SPDK_BDEV_IO_TYPE_UNMAP) && success) {
++		raid1_member_trimmed(raid_io, bdev_io);
++	}
+ 	if (!success) {
+ 		uint32_t cdw0;
+ 		int sct, sc;
+@@ -412,6 +431,7 @@ raid1_submit_null_payload_request(struct raid_bdev_io *raid_io)
+ 		raid_io->base_bdev_io_remaining = raid_bdev->num_base_bdevs;
+ 		raid_bdev_io_set_default_status(raid_io, SPDK_BDEV_IO_STATUS_FAILED);
+ 		raid_io->taken = false;
++		raid_io->any_trimmed = false;
+ 	}
+ 
+ 	raid1_init_ext_io_opts(&io_opts, raid_io);
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 0873b2c..4e9d22f 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -3705,6 +3705,47 @@ test_raid_view_create_refuses_what_it_cannot_arbitrate(void)
+ 	}
+ }
+ 
++/* Evariops 0292: a trim is cut above the members, where the one that takes the least at a time would
++ * cut it. A member that takes any length says 0. */
++static void
++test_raid1_cuts_trims_for_its_members(void)
++{
++	static const struct {
++		uint32_t max[3], segments[3], cut;
++	} t[] = {
++		{ { 0, 0, 0 }, { 0, 0, 0 }, 0 },
++		{ { 0, 1000, 0 }, { 0, 1, 0 }, 1000 },
++		{ { 300, 1000, 0 }, { 4, 1, 7 }, 1000 },
++		{ { 0, 1000, 300 }, { 0, 1, 2 }, 600 },
++		{ { UINT32_MAX, 0, 0 }, { 256, 0, 0 }, UINT32_MAX },
++	};
++	struct rpc_bdev_raid_create_ctx req;
++	struct raid_bdev *raid_bdev;
++	struct spdk_bdev *bdev;
++	uint32_t i, j;
++
++	for (i = 0; i < SPDK_COUNTOF(t); i++) {
++		ut_view_setup();
++		create_raid_bdev_create_req(&req, "raid1", 0, true, 0, false);
++		req.raid_level = RPC_BDEV_RAID_LEVEL_RAID1;
++		req.strip_size_kb = 0;
++		for (j = 0; j < 3; j++) {
++			bdev = spdk_bdev_get_by_name(req.base_bdevs.items[j]);
++			SPDK_CU_ASSERT_FATAL(bdev != NULL);
++			bdev->max_unmap = t[i].max[j];
++			bdev->max_unmap_segments = t[i].segments[j];
++		}
++		rpc_bdev_raid_create(NULL, NULL);
++		poll_app_thread();
++		free_test_req(&req);
++		CU_ASSERT(g_rpc_err == 0);
++		raid_bdev = ut_view_raid_online(3);
++		CU_ASSERT(raid_bdev->bdev.max_unmap == t[i].cut);
++		CU_ASSERT(raid_bdev->bdev.max_unmap_segments == (t[i].cut != 0));
++		ut_view_teardown();
++	}
++}
++
+ /* Evariops 0053: declared_slots makes a raid wider than its legs, the slots
+  * past them empty and sized like its members, for members added later; a
+  * level that operates only whole refuses them, and takes no leg. */
+@@ -6955,6 +6996,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_view_create_whose_superblock_write_fails_clears_nothing);
+ 	CU_ADD_TEST(suite, test_raid_view_create_refuses_what_it_cannot_arbitrate);
+ 	CU_ADD_TEST(suite, test_raid_create_with_declared_slots_leaves_the_slots_past_its_legs_empty);
++	CU_ADD_TEST(suite, test_raid1_cuts_trims_for_its_members);
+ 	CU_ADD_TEST(suite, test_raid_add_into_a_raid_of_a_lineage_checks_the_stamp);
+ 	CU_ADD_TEST(suite, test_raid_reassembled_from_a_stamped_superblock_keeps_its_view);
+ 	CU_ADD_TEST(suite, test_raid_discovery_leaves_a_stamped_member_to_a_create_in_view);
+diff --git a/test/unit/lib/bdev/raid/wib_stubs.h b/test/unit/lib/bdev/raid/wib_stubs.h
+index 2be76f5..c37acde 100644
+--- a/test/unit/lib/bdev/raid/wib_stubs.h
++++ b/test/unit/lib/bdev/raid/wib_stubs.h
+@@ -27,7 +27,7 @@ DEFINE_STUB_V(raid_bdev_wib_resync_skipped, (struct raid_bdev *raid_bdev, uint64
+ DEFINE_STUB_V(raid_bdev_wib_resync_ended, (struct raid_bdev *raid_bdev, uint32_t membership_version,
+ 		bool all, int rc));
+ DEFINE_STUB_V(raid_bdev_wib_doubt, (struct raid_bdev *raid_bdev));
+-DEFINE_STUB_V(raid_bdev_wib_write_failed, (struct raid_bdev_io *raid_io));
++DEFINE_STUB_V(raid_bdev_wib_write_differs, (struct raid_bdev_io *raid_io));
+ DEFINE_STUB_V(raid_bdev_wib_member_left, (struct raid_bdev *raid_bdev));
+ DEFINE_STUB_V(raid_bdev_wib_mark_delta, (struct raid_bdev *raid_bdev));
+ DEFINE_STUB_V(raid_bdev_wib_verified, (struct raid_bdev *raid_bdev, bool all));
+diff --git a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+index 6ab4749..b3f70b2 100644
+--- a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+@@ -59,8 +59,18 @@ bool g_bdev_is_missing = false;
+ DEFINE_STUB_V(spdk_bdev_module_fini_start_done, (void));
+ DEFINE_STUB_V(spdk_bdev_update_bs_blockcnt, (struct spdk_bs_dev *bs_dev));
+ /* Evariops 0009: an ENOSPC completes the I/O with an NVMe status. */
+-DEFINE_STUB_V(spdk_bdev_io_complete_nvme_status, (struct spdk_bdev_io *bdev_io, uint32_t cdw0,
+-	      int sct, int sc));
++static uint32_t g_ut_cdw0;
++
++void
++spdk_bdev_io_complete_nvme_status(struct spdk_bdev_io *bdev_io, uint32_t cdw0, int sct, int sc)
++{
++	g_ut_cdw0 = cdw0;
++	bdev_io->internal.status = sct == SPDK_NVME_SCT_GENERIC && sc == SPDK_NVME_SC_SUCCESS ?
++				   SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_NVME_ERROR;
++}
++
++DEFINE_STUB(spdk_bdev_io_type_supported, bool, (struct spdk_bdev *bdev,
++		enum spdk_bdev_io_type io_type), true);
+ DEFINE_STUB_V(spdk_lvs_grow_live, (struct spdk_lvol_store *lvs,
+ 				   spdk_lvs_op_complete cb_fn, void *cb_arg));
+ DEFINE_STUB(spdk_bdev_get_memory_domains, int, (struct spdk_bdev *bdev,
+@@ -360,16 +370,18 @@ spdk_blob_is_snapshot(struct spdk_blob *blob)
+ 	return false;
+ }
+ 
++static bool g_blob_is_clone, g_blob_is_thin;
++
+ bool
+ spdk_blob_is_clone(struct spdk_blob *blob)
+ {
+-	return false;
++	return g_blob_is_clone;
+ }
+ 
+ bool
+ spdk_blob_is_thin_provisioned(struct spdk_blob *blob)
+ {
+-	return false;
++	return g_blob_is_thin;
+ }
+ 
+ static bool g_blob_locked;
+@@ -761,15 +773,23 @@ spdk_blob_io_write(struct spdk_blob *blob, struct spdk_io_channel *channel,
+ 	cb_fn(cb_arg, 0);
+ }
+ 
++static struct {
++	uint64_t	offset;
++	uint64_t	length;
++	bool		snapshot_comes;
++	int		rc;
++} g_unmapped;
++
+ void
+ spdk_blob_io_unmap(struct spdk_blob *blob, struct spdk_io_channel *channel,
+ 		   uint64_t offset, uint64_t length, spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+ 	CU_ASSERT(blob == NULL);
+ 	CU_ASSERT(channel == g_ch);
+-	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
+-	CU_ASSERT(length == g_io->u.bdev.num_blocks);
+-	cb_fn(cb_arg, 0);
++	g_unmapped.offset = offset;
++	g_unmapped.length = length;
++	g_blob_is_clone |= g_unmapped.snapshot_comes;
++	cb_fn(cb_arg, g_unmapped.rc);
+ }
+ 
+ /* Evariops 0085 */
+@@ -1985,6 +2005,61 @@ ut_lvol_read_write(void)
+ 	free(g_lvol);
+ }
+ 
++/* Evariops 0292: a thin volume trims whole clusters, unless it has a snapshot, and says so. */
++static void
++ut_lvol_unmap(void)
++{
++	static const struct {
++		uint64_t	offset, num;
++		bool		thin, clone, disk_trims, snapshot_comes;
++		uint64_t	sent_offset, sent;
++		uint32_t	does;
++	} t[] = {
++		{ 20, 20, true, false, true, false, 24, 16, 8 },
++		{ 16, 8, true, false, false, false, 16, 8, 8 },
++		{ 17, 14, true, false, true, false, 0, 0, SPDK_BDEV_UNMAP_KEPT },
++		{ 16, 16, true, true, true, false, 0, 0, SPDK_BDEV_UNMAP_KEPT },
++		{ 16, 16, true, false, true, true, 16, 16, SPDK_BDEV_UNMAP_UNKNOWN },
++		{ 17, 3, false, false, true, false, 17, 3, 0 },
++	};
++	struct lvol_store_bdev lvs_bdev = { .bdev = &g_bdev };
++	struct lvol_bdev lvol_bdev = { .lvs_bdev = &lvs_bdev };
++	struct spdk_lvol lvol = {};
++	uint32_t i;
++
++	g_io = calloc(1, sizeof(struct spdk_bdev_io) + vbdev_lvs_get_ctx_size());
++	SPDK_CU_ASSERT_FATAL(g_io != NULL);
++	lvol_bdev.bdev.ctxt = &lvol;
++	lvol_bdev.bdev.optimal_io_boundary = 8;
++	g_io->bdev = &lvol_bdev.bdev;
++	g_io->type = SPDK_BDEV_IO_TYPE_UNMAP;
++	for (i = 0; i < SPDK_COUNTOF(t); i++) {
++		memset(&g_unmapped, 0, sizeof(g_unmapped));
++		g_unmapped.snapshot_comes = t[i].snapshot_comes;
++		g_blob_is_thin = t[i].thin;
++		g_blob_is_clone = t[i].clone;
++		MOCK_SET(spdk_bdev_io_type_supported, t[i].disk_trims);
++		g_io->u.bdev.offset_blocks = t[i].offset;
++		g_io->u.bdev.num_blocks = t[i].num;
++		g_io->internal.status = SPDK_BDEV_IO_STATUS_PENDING;
++		vbdev_lvol_submit_request(g_ch, g_io);
++		CU_ASSERT(g_io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
++		CU_ASSERT(g_unmapped.offset == t[i].sent_offset && g_unmapped.length == t[i].sent);
++		CU_ASSERT(g_ut_cdw0 == t[i].does);
++	}
++	/* a thick volume whose disk takes none */
++	MOCK_SET(spdk_bdev_io_type_supported, false);
++	vbdev_lvol_submit_request(g_ch, g_io);
++	CU_ASSERT(g_ut_cdw0 == SPDK_BDEV_UNMAP_KEPT);
++	MOCK_SET(spdk_bdev_io_type_supported, true);
++
++	g_unmapped.rc = -EIO;
++	vbdev_lvol_submit_request(g_ch, g_io);
++	CU_ASSERT(g_io->internal.status == SPDK_BDEV_IO_STATUS_FAILED);
++	g_blob_is_clone = g_blob_is_thin = false;
++	free(g_io);
++}
++
+ static void
+ ut_vbdev_lvol_submit_request(void)
+ {
+@@ -2350,6 +2425,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, ut_vbdev_lvol_get_io_channel);
+ 	CU_ADD_TEST(suite, ut_vbdev_lvol_io_type_supported);
+ 	CU_ADD_TEST(suite, ut_lvol_read_write);
++	CU_ADD_TEST(suite, ut_lvol_unmap);
+ 	CU_ADD_TEST(suite, ut_lvol_flush);
+ 	CU_ADD_TEST(suite, ut_vbdev_lvol_submit_request);
+ 	CU_ADD_TEST(suite, ut_lvol_examine_config);
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index ff1ffd8..710a1bd 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -5430,6 +5430,13 @@ blob_thin_prov_write_zeroes_on_unallocated_cluster_allocates_nothing(void)
+ 	g_blobid = 0;
+ }
+ 
++static void
++ut_unmap_nothing(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, uint64_t lba,
++		 uint64_t lba_count, struct spdk_bs_dev_cb_args *cb_args)
++{
++	cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, 0);
++}
++
+ static void
+ blob_thin_prov_unmap_cluster(void)
+ {
+@@ -5439,7 +5446,7 @@ blob_thin_prov_unmap_cluster(void)
+ 	struct spdk_bs_dev *dev;
+ 	struct spdk_bs_opts bs_opts;
+ 	struct spdk_blob_opts opts;
+-	uint64_t free_clusters;
++	uint64_t free_clusters, free_before;
+ 	uint64_t io_unit_size;
+ 	uint8_t payload_write[BLOCKLEN];
+ 	uint8_t payload_read[BLOCKLEN];
+@@ -5558,6 +5565,32 @@ blob_thin_prov_unmap_cluster(void)
+ 	CU_ASSERT(g_bserrno == 0);
+ 	CU_ASSERT(memcmp(payload_write, payload_read, BLOCKLEN) == 0);
+ 
++	/* Evariops 0292: an operation on the blob keeps a cluster from being released: it reads as
++	 * zeroes all the same, over a device that makes nothing of a trim. */
++	memset(payload_write, 5, sizeof(payload_write));
++	spdk_blob_io_write(blob, ch, payload_write, io_units_per_cluster, 1, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	free_before = spdk_bs_free_cluster_count(bs);
++	dev->unmap = ut_unmap_nothing;
++	CU_ASSERT(spdk_blob_relocate_begin(blob) == 0);
++	g_bserrno = -1;
++	spdk_blob_io_unmap(blob, ch, io_units_per_cluster, io_units_per_cluster, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(free_before == spdk_bs_free_cluster_count(bs));
++	memset(payload_write, 0, sizeof(payload_write));
++	spdk_blob_io_read(blob, ch, payload_read, io_units_per_cluster, 1, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(memcmp(payload_write, payload_read, BLOCKLEN) == 0);
++	spdk_blob_relocate_end(blob);
++	dev->unmap = dev_unmap;
++	spdk_blob_io_unmap(blob, ch, io_units_per_cluster, io_units_per_cluster, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(free_before + 1 == spdk_bs_free_cluster_count(bs));
++
+ 	/* Send a simultaneous unmap with a write to an unallocated area -
+ 	 * check that writes don't claim the currently unmapped cluster */
+ 	g_bserrno = -1;
