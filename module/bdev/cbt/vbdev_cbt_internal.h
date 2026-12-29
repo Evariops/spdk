@@ -17,6 +17,13 @@ struct cbt_io_channel {
 	uint64_t               *marks;
 };
 
+struct cbt_departure {
+	char                         member_id[SPDK_UUID_STRING_LEN];
+	/* The last freeze before it left; 0 when what it misses is not known. */
+	uint64_t                     seq;
+	TAILQ_ENTRY(cbt_departure)   link;
+};
+
 struct vbdev_cbt {
 	struct spdk_bdev            *base_bdev;
 	struct spdk_bdev_desc       *base_desc;
@@ -43,6 +50,14 @@ struct vbdev_cbt {
 	/* Ticks of the last rotation; rotations are at least
 	 * CBT_ROTATE_MIN_INTERVAL_US apart. */
 	uint64_t                     rotated_at;
+
+	/* ── How far back the marks go, in the order of the process's freezes ── */
+	/* Every write since then is in the live bitmap, the previous window or the frozen
+	 * delta of an epoch; for live_since, without the previous window. */
+	uint64_t                     complete_since;
+	uint64_t                     live_since;
+	/* The members the raid saw leave. */
+	TAILQ_HEAD(, cbt_departure)  departures;
 
 	/* ── Growth (cbt_grow) ── */
 	/* The bitmaps of the size the base has now, until every channel marks them. */

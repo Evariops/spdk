@@ -9,6 +9,7 @@ Then holds the tests to the contract: a method that the fork registers and that 
 taken through ContractTest.contract() is a failure, and so is one that was never done."""
 
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -47,7 +48,15 @@ def registered(tree, commit=None):
     return set(re.findall(r'"(\w+)"', out.stdout))
 
 
-def run(test, env):
+def run(test, env, slots):
+    slot = slots.get()
+    try:
+        return run_on(test, {**env, "STACK_SLOT": str(slot)})
+    finally:
+        slots.put(slot)
+
+
+def run_on(test, env):
     began = time.monotonic()
     try:
         p = subprocess.run([sys.executable, "-W", "ignore", "-m", "unittest", test], cwd=HERE,
@@ -77,8 +86,11 @@ def main():
         # each reactor of a target keeps a core busy
         reactors = int(os.environ.get("STACK_CORES", "0x1"), 16).bit_count()
         jobs = int(os.environ.get("STACK_JOBS", max(1, os.cpu_count() // reactors)))
+        slots = queue.SimpleQueue()
+        for slot in range(jobs):
+            slots.put(slot)
         with ThreadPoolExecutor(jobs) as pool:
-            results = list(pool.map(lambda t: run(t, env), tests()))
+            results = list(pool.map(lambda t: run(t, env, slots), tests()))
         with open(env["STACK_CONTRACT"], encoding="utf-8") as f:
             held = set(f.read().split())
         with open(env["STACK_CALLS"], encoding="utf-8") as f:

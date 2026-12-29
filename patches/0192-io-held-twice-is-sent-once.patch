@@ -1,0 +1,28 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 8f8a4dd..883ade5 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -1030,6 +1030,7 @@ blob_execute_queued_io(struct spdk_io_channel_iter *i)
+ 	struct spdk_bs_request_set	*set;
+ 	struct spdk_bs_user_op_args	*args;
+ 	spdk_bs_user_op_t *op, *tmp;
++	TAILQ_HEAD(, spdk_bs_request_set) ops = TAILQ_HEAD_INITIALIZER(ops);
+ 
+ 	TAILQ_FOREACH_SAFE(op, &ch->queued_io, link, tmp) {
+ 		set = (struct spdk_bs_request_set *)op;
+@@ -1037,9 +1038,14 @@ blob_execute_queued_io(struct spdk_io_channel_iter *i)
+ 
+ 		if (args->blob == ctx->blob) {
+ 			TAILQ_REMOVE(&ch->queued_io, op, link);
+-			bs_user_op_execute(op);
++			TAILQ_INSERT_TAIL(&ops, op, link);
+ 		}
+ 	}
++	/* Evariops 0192: once each: a blob held twice, or again meanwhile, queues them again. */
++	while ((op = TAILQ_FIRST(&ops)) != NULL) {
++		TAILQ_REMOVE(&ops, op, link);
++		bs_user_op_execute(op);
++	}
+ 
+ 	spdk_for_each_channel_continue(i, 0);
+ }

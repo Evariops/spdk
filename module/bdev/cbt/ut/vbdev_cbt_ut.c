@@ -163,6 +163,32 @@ freeze_delta(uint64_t first_chunk, uint64_t num_chunks)
 }
 
 static void
+forgotten(void *ctx, int rc)
+{
+	*(int *)ctx = rc;
+}
+
+static int
+reset(void)
+{
+	int rc = -EINPROGRESS;
+
+	bdev_cbt_reset("cbt0", forgotten, &rc);
+	poll_threads();
+	return rc;
+}
+
+static int
+rotate_now(void)
+{
+	int rc = -EINPROGRESS;
+
+	bdev_cbt_rotate("cbt0", forgotten, &rc);
+	poll_threads();
+	return rc;
+}
+
+static void
 close_epoch(const char *epoch_id)
 {
 	CU_ASSERT(bdev_cbt_epoch_close("cbt0", epoch_id, CBT_EPOCH_CLOSE_PRESERVE, NULL) == 0);
@@ -226,7 +252,7 @@ test_marks_a_long_range(void)
 		CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "e1") == 0);
 		check_ranges("e1", RANGES({want[i][0], want[i][1]}));
 		close_epoch("e1");
-		CU_ASSERT(bdev_cbt_reset("cbt0") == 0);
+		CU_ASSERT(reset() == 0);
 	}
 	cbt_teardown();
 }
@@ -263,7 +289,7 @@ test_marks_match_reference(void)
 	for (round = 0; round < 400; round++) {
 		if (round % 8 == 0) {
 			memset(ref, 0, sizeof(ref));
-			CU_ASSERT(bdev_cbt_reset("cbt0") == 0);
+			CU_ASSERT(reset() == 0);
 		}
 		lba = rand_r(&seed) % NUM_BLOCKS;
 		len = 1 + rand_r(&seed) % spdk_min(200, NUM_BLOCKS - lba);
@@ -400,7 +426,7 @@ test_growth(void)
 	cbt_setup();
 	CU_ASSERT(ut_host_write(&g_host, 1 * CHUNK, 1, 'n') == 0);
 	spdk_delay_us(CBT_ROTATE_MIN_INTERVAL_US);
-	CU_ASSERT(bdev_cbt_rotate("cbt0") == 0);
+	CU_ASSERT(rotate_now() == 0);
 	CU_ASSERT(ut_host_write(&g_host, 5 * CHUNK, 1, 'n') == 0);
 	CU_ASSERT(ut_host_write(&g_host, NUM_BLOCKS - 1, 1, 'n') == 0);
 
@@ -462,7 +488,7 @@ test_growth_during_writes(void)
 	ut_host_write_start(&other, 7 * CHUNK, 1, 'n');
 	set_thread(0);
 	CU_ASSERT(cbt_blocks() == NUM_BLOCKS);
-	CU_ASSERT(bdev_cbt_rotate("cbt0") == -EBUSY);
+	CU_ASSERT(rotate_now() == -EBUSY);
 	poll_threads();
 	CU_ASSERT(cbt_blocks() == GROWN_BLOCKS);
 	ut_disk_release(g_base, 0);
@@ -598,7 +624,9 @@ test_epoch_covers_member(void)
 	uint64_t attached;
 
 	cbt_setup();
+	/* left while the round of another is live */
 	CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e1", uuid, 1, NULL) == 0);
+	CU_ASSERT(vbdev_cbt_auto_epoch_open("base", uuid) == -EEXIST);
 	CU_ASSERT(vbdev_cbt_epoch_covers_member("nope", "e1", "base", uuid, 0) == -ENODEV);
 	CU_ASSERT(vbdev_cbt_epoch_covers_member("cbt0", "nope", "base", uuid, 0) == -ENOENT);
 	/* never frozen */
@@ -736,17 +764,17 @@ test_epoch_refusals(void)
 	CU_ASSERT(rebuild_start("e1", 0, 0) == -EINVAL);
 	CU_ASSERT(bdev_cbt_epoch_close("cbt0", "e1", CBT_EPOCH_CLOSE_PRESERVE, NULL) == -EINVAL);
 	/* and a reset or a rotation would take the bits it accumulates */
-	CU_ASSERT(bdev_cbt_reset("cbt0") == -EBUSY);
-	CU_ASSERT(bdev_cbt_rotate("cbt0") == -EBUSY);
+	CU_ASSERT(reset() == -EBUSY);
+	CU_ASSERT(rotate_now() == -EBUSY);
 	CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "e1") == 0);
-	CU_ASSERT(bdev_cbt_reset("cbt0") == -EBUSY);
+	CU_ASSERT(reset() == -EBUSY);
 
 	/* an invalidated one is only good to close */
 	CU_ASSERT(bdev_cbt_epoch_invalidate("cbt0", "e1") == 0);
 	CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "e1") == -EINVAL);
 	CU_ASSERT(rebuild_start("e1", 0, 0) == -EINVAL);
 	close_epoch("e1");
-	CU_ASSERT(bdev_cbt_reset("cbt0") == 0);
+	CU_ASSERT(reset() == 0);
 	cbt_teardown();
 }
 
@@ -835,6 +863,236 @@ test_close_consumed(void)
 	cbt_teardown();
 }
 
+/* A member is attached again, and an epoch opened now for it is frozen, whatever epoch it had.
+ * Whether that delta may seed its rebuild; the epoch stays, as "late". */
+static int
+late_epoch_covers(const char *member)
+{
+	uint64_t attached = vbdev_cbt_freeze_seq();
+
+	CU_ASSERT(bdev_cbt_epoch_open("cbt0", "late", member, 1, NULL) == 0);
+	CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "late") == 0);
+	return vbdev_cbt_epoch_covers_member("cbt0", "late", "base", member, attached);
+}
+
+static void
+member_leaves(const char *member)
+{
+	char id[CBT_EPOCH_ID_MAX];
+
+	CU_ASSERT(vbdev_cbt_auto_epoch_open("base", member) == 0);
+	CU_ASSERT(ut_host_write(&g_host, 7 * CHUNK, 1, 'n') == 0);
+	snprintf(id, sizeof(id), "%s", TAILQ_FIRST(&cbt0()->epochs)->epoch_id);
+	CU_ASSERT(bdev_cbt_epoch_invalidate("cbt0", id) == 0);
+	close_epoch(id);
+}
+
+static void
+rotate(void)
+{
+	spdk_delay_us(CBT_ROTATE_MIN_INTERVAL_US);
+	CU_ASSERT(rotate_now() == 0);
+}
+
+/* A delta seeds the rebuild of a member only if every write since it left is in it: an epoch
+ * opened later, or by a cbt made after it left, may lack some. */
+static void
+test_epoch_covers_the_absence(void)
+{
+	const char *m1 = "6b1f30f2-4c1d-4e0e-9a55-0c5a1e1c2d3f";
+	const char *m2 = "7c2041f3-5d2e-4f1f-8b66-1d6b2f2d3e4a";
+	uint64_t attached;
+
+	cbt_setup();
+	/* it left before this cbt was made */
+	CU_ASSERT(late_epoch_covers(m1) == -ENODATA);
+	close_epoch("late");
+
+	/* its epoch is gone, not the marks; one rotation keeps them, and the second does not */
+	member_leaves(m1);
+	CU_ASSERT(late_epoch_covers(m1) == 0);
+	close_epoch("late");
+	rotate();
+	CU_ASSERT(late_epoch_covers(m1) == 0);
+	check_ranges("late", RANGES({7, 1}));
+	close_epoch("late");
+	rotate();
+	CU_ASSERT(late_epoch_covers(m1) == 0);
+	close_epoch("late");
+	rotate();
+	rotate();
+	CU_ASSERT(late_epoch_covers(m1) == -ENODATA);
+	close_epoch("late");
+
+	/* back, then out again; and a reset */
+	member_leaves(m1);
+	CU_ASSERT(late_epoch_covers(m1) == 0);
+	close_epoch("late");
+	CU_ASSERT(reset() == 0);
+	CU_ASSERT(late_epoch_covers(m1) == -ENODATA);
+	close_epoch("late");
+
+	/* its delta copied to a bdev that is no member: what is left is not what it misses */
+	member_leaves(m1);
+	CU_ASSERT(late_epoch_covers(m1) == 0);
+	CU_ASSERT(rebuild_start("late", 0, 4) == 0);
+	poll_threads();
+	CU_ASSERT(g_result.completed);
+	CU_ASSERT(vbdev_cbt_epoch_covers_member("cbt0", "late", "base", m1, 0) == -ENODATA);
+	CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "late") == 0);
+	CU_ASSERT(vbdev_cbt_epoch_covers_member("cbt0", "late", "base", m1, 0) == -ENODATA);
+	close_epoch("late");
+
+	/* no memory for the epoch of a member that leaves */
+	g_fail_malloc = true;
+	CU_ASSERT(vbdev_cbt_auto_epoch_open("base", m2) == -ENOMEM);
+	g_fail_malloc = false;
+	CU_ASSERT(late_epoch_covers(m2) == -ENODATA);
+	close_epoch("late");
+
+	/* a second member leaves during the round of the first, whose freeze took what both
+	 * miss, and whose proof is not one for the second */
+	CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e1", m1, 1, NULL) == 0);
+	CU_ASSERT(vbdev_cbt_auto_epoch_open("base", m2) == -EEXIST);
+	CU_ASSERT(ut_host_write(&g_host, 9 * CHUNK, 1, 'n') == 0);
+	CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "e1") == 0);
+	CU_ASSERT(ut_host_write(&g_host, 11 * CHUNK, 1, 'n') == 0);
+	CU_ASSERT(late_epoch_covers(m2) == 0);
+	check_ranges("late", RANGES({9, 1}, {11, 1}));
+	raid_attempt("proof", &g_base->bdev.uuid, m1, true);
+	CU_ASSERT(bdev_cbt_epoch_close("cbt0", "e1", CBT_EPOCH_CLOSE_CONSUMED, "proof") == 0);
+	attached = vbdev_cbt_freeze_seq();
+	CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "late") == 0);
+	CU_ASSERT(vbdev_cbt_epoch_covers_member("cbt0", "late", "base", m2, attached) == 0);
+	check_ranges("late", RANGES({9, 1}, {11, 1}));
+	close_epoch("late");
+	cbt_teardown();
+}
+
+/* What the base would lose with its power is marked: a member that comes back without it
+ * gets it from the next epoch. */
+static void
+check_power_cut_is_covered(void)
+{
+	uint64_t i;
+
+	for (i = 0; i < NUM_CHUNKS - 1; i++) {
+		if (memcmp(g_base->data + i * CHUNK * UT_BLOCKLEN, g_base->durable + i * CHUNK * UT_BLOCKLEN,
+			   CHUNK * UT_BLOCKLEN) != 0) {
+			CU_ASSERT(live_dirty(i) || (cbt0()->bitmap_prev[i / 64] >> (i % 64) & 1));
+		}
+	}
+}
+
+/* A reset and a rotation forget what is on the medium, or nothing. */
+static void
+test_forgets_what_is_durable(void)
+{
+	const char *member = "6b1f30f2-4c1d-4e0e-9a55-0c5a1e1c2d3f";
+	uint64_t chunk;
+	bool resets;
+	int rc, i;
+
+	cbt_setup();
+	CU_ASSERT(ut_host_flush(&g_host, 0, NUM_BLOCKS) == 0);
+	for (chunk = 1; chunk < 4; chunk++) {
+		CU_ASSERT(ut_host_write(&g_host, chunk * CHUNK, 1, 'n') == 0);
+		rotate();
+		check_power_cut_is_covered();
+	}
+	CU_ASSERT(ut_host_write(&g_host, 4 * CHUNK, 1, 'n') == 0);
+	CU_ASSERT(reset() == 0);
+	check_power_cut_is_covered();
+	CU_ASSERT(live_count() == 0);
+
+	/* the flush fails: nothing is forgotten, however often it is asked */
+	CU_ASSERT(ut_host_write(&g_host, 5 * CHUNK, 1, 'n') == 0);
+	g_base->fail[SPDK_BDEV_IO_TYPE_FLUSH] = true;
+	spdk_delay_us(CBT_ROTATE_MIN_INTERVAL_US);
+	for (i = 0; i < 2; i++) {
+		CU_ASSERT(rotate_now() == -EIO);
+		CU_ASSERT(reset() == -EIO);
+		check_power_cut_is_covered();
+	}
+	g_base->fail[SPDK_BDEV_IO_TYPE_FLUSH] = false;
+	freeze_delta(6, 1);
+	check_ranges("e1", RANGES({5, 2}));
+	close_epoch("e1");
+
+	for (i = 0; i < 2; i++) {
+		resets = i == 0;
+		spdk_delay_us(CBT_ROTATE_MIN_INTERVAL_US);
+		/* a write that ends during the flush, and that it may have missed */
+		g_base->hold = true;
+		rc = -EINPROGRESS;
+		(resets ? bdev_cbt_reset : bdev_cbt_rotate)("cbt0", forgotten, &rc);
+		ut_host_write_start(&g_host, 8 * CHUNK, 1, 'm' + i);
+		poll_threads();
+		CU_ASSERT(rc == -EINPROGRESS);
+		g_base->hold = false;
+		ut_disk_release(g_base, 0);
+		poll_threads();
+		CU_ASSERT(rc == 0);
+		check_power_cut_is_covered();
+
+		/* a round that starts during the flush, then one that ends during it too */
+		spdk_delay_us(CBT_ROTATE_MIN_INTERVAL_US);
+		g_base->hold = true;
+		rc = -EINPROGRESS;
+		(resets ? bdev_cbt_reset : bdev_cbt_rotate)("cbt0", forgotten, &rc);
+		poll_threads();
+		CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e1", member, 1, NULL) == 0);
+		ut_disk_release(g_base, 0);
+		poll_threads();
+		CU_ASSERT(rc == -EBUSY);
+		check_power_cut_is_covered();
+		CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "e1") == 0);
+		check_ranges("e1", RANGES({8, 1}));
+		close_epoch("e1");
+
+		rc = -EINPROGRESS;
+		(resets ? bdev_cbt_reset : bdev_cbt_rotate)("cbt0", forgotten, &rc);
+		CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e1", member, 1, NULL) == 0);
+		ut_host_write_start(&g_host, 9 * CHUNK, 1, 'm' + i);
+		poll_threads();
+		CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", "e1") == 0);
+		raid_attempt("proof", &g_base->bdev.uuid, member, true);
+		CU_ASSERT(bdev_cbt_epoch_close("cbt0", "e1", CBT_EPOCH_CLOSE_CONSUMED, "proof") == 0);
+		g_base->hold = false;
+		ut_disk_release(g_base, 0);
+		poll_threads();
+		CU_ASSERT(rc == -EBUSY);
+		check_power_cut_is_covered();
+		CU_ASSERT(reset() == 0);
+	}
+
+	/* the base goes during the flush */
+	g_base->hold = true;
+	rc = -EINPROGRESS;
+	bdev_cbt_reset("cbt0", forgotten, &rc);
+	poll_threads();
+	ut_host_close(&g_host);
+	spdk_bdev_unregister(&g_base->bdev, NULL, NULL);
+	poll_threads();
+	CU_ASSERT(cbt0() != NULL && rc == -EINPROGRESS);
+	g_base->hold = false;
+	ut_disk_release(g_base, 0);
+	poll_threads();
+	CU_ASSERT(rc == 0 && cbt0() == NULL);
+	spdk_io_device_unregister(g_base, NULL);
+	poll_threads();
+	ut_disk_plug(g_base);
+
+	/* a base with no cache to flush */
+	g_base->no_flush = true;
+	SPDK_CU_ASSERT_FATAL(bdev_cbt_create_disk("base", "cbt0", 64) == 0);
+	ut_host_open(&g_host, "cbt0", true);
+	CU_ASSERT(ut_host_write(&g_host, 1 * CHUNK, 1, 'n') == 0);
+	CU_ASSERT(reset() == 0);
+	CU_ASSERT(live_count() == 0);
+	cbt_teardown();
+}
+
 /* An epoch opened when a member leaves takes the previous window back: the member may
  * have missed a write from just before the rotation. */
 static void
@@ -845,13 +1103,13 @@ test_rotation_and_auto_epoch(void)
 
 	cbt_setup();
 	CU_ASSERT(ut_host_write(&g_host, 1 * CHUNK, 1, 'n') == 0);
-	CU_ASSERT(bdev_cbt_rotate("cbt0") == -EAGAIN);
+	CU_ASSERT(rotate_now() == -EAGAIN);
 	spdk_delay_us(CBT_ROTATE_MIN_INTERVAL_US);
-	CU_ASSERT(bdev_cbt_rotate("cbt0") == 0);
+	CU_ASSERT(rotate_now() == 0);
 	CU_ASSERT(live_count() == 0);
 	CU_ASSERT(ut_host_write(&g_host, 2 * CHUNK, 1, 'n') == 0);
 	spdk_delay_us(CBT_ROTATE_MIN_INTERVAL_US);
-	CU_ASSERT(bdev_cbt_rotate("cbt0") == 0);
+	CU_ASSERT(rotate_now() == 0);
 	CU_ASSERT(ut_host_write(&g_host, 3 * CHUNK, 1, 'n') == 0);
 
 	CU_ASSERT(vbdev_cbt_query_latest_epoch("cbt0", &facts) == -ENOENT);
@@ -932,7 +1190,7 @@ test_rebuild_converges(void)
 		}
 		CU_ASSERT(memcmp(g_base->data, g_target->data, NUM_BLOCKS * UT_BLOCKLEN) == 0);
 		close_epoch("e1");
-		CU_ASSERT(bdev_cbt_reset("cbt0") == 0);
+		CU_ASSERT(reset() == 0);
 	}
 	cbt_teardown();
 }
@@ -1412,6 +1670,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_epoch_refusals);
 	CU_ADD_TEST(suite, test_epoch_eviction);
 	CU_ADD_TEST(suite, test_close_consumed);
+	CU_ADD_TEST(suite, test_epoch_covers_the_absence);
+	CU_ADD_TEST(suite, test_forgets_what_is_durable);
 	CU_ADD_TEST(suite, test_rotation_and_auto_epoch);
 	CU_ADD_TEST(suite, test_rebuild);
 	CU_ADD_TEST(suite, test_rebuild_converges);

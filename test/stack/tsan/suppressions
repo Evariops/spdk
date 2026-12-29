@@ -33,6 +33,9 @@ race_top:spdk_bit_array_get
 # for the I/O that read it before.
 race_top:blob_request_submit_op_single
 race_top:blob_request_submit_rw_iov
+# The room left on the store, that an inflate looks at before it starts. A first write may take a
+# cluster meanwhile: each one is claimed under the lock, and the claim that finds none fails.
+race_top:bs_inflate_blob_open_cpl
 # The heat of a raid, counted without synchronization on purpose: it is an estimate, and each I/O
 # pays for it.
 race_top:raid_tier_heat_record

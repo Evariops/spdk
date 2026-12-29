@@ -117,7 +117,7 @@ Two RPCs, both `SPDK_RPC_RUNTIME`, both responding **only after the state-change
 
 - **Idempotent no-op:** `resume` of a subsystem with **no standing pause** (already resumed, or TTL auto-resumed) returns `{ "resumed": false }` success — never an error. Critical: after a controller restart it may `resume` defensively without knowing the prior state.
 - **Cancels the TTL:** explicit resume wins over the timer; the registry entry is freed only in the resume-done callback (so a failed resume keeps the entry retryable).
-- **Barrier integrity (`barrier_intact`):** when a `token` is supplied, it is `true` iff the namespace stayed continuously frozen under *that* pause until this resume; `false` if the TTL auto-resumed early, the target restarted (RAM-only registry, §3.3), the subsystem was stopped, or a different pause is now live. This lets the controller **invalidate a snapshot whose barrier broke** instead of silently accepting a non-atomic group snapshot (R1/R3, §8). A token mismatch resumes nothing (the live barrier is left untouched). Without a token, `barrier_intact` mirrors `resumed` and carries no continuity guarantee.
+- **Barrier integrity (`barrier_intact`):** when a `token` is supplied, it is `true` iff the namespace stayed continuously frozen under *that* pause until this resume; `false` if the TTL auto-resumed early, the target restarted (RAM-only registry, §3.3), the subsystem was stopped, a different pause is now live, or an earlier resume of that pause failed half-way (0179). This lets the controller **invalidate a snapshot whose barrier broke** instead of silently accepting a non-atomic group snapshot (R1/R3, §8). A token mismatch resumes nothing (the live barrier is left untouched). Without a token, `barrier_intact` mirrors `resumed`, but for a pause whose earlier resume failed half-way, and carries no continuity guarantee.
 
 ### 2.3 Errors
 
@@ -162,7 +162,7 @@ The implementation lives in **`lib/nvmf/nvmf_pause_rpc.c`**, delivered by `patch
 | subsystem stopped | the entry is dropped |
 | `pause`, entry `PSTATE_PAUSED` | idempotent: refresh the TTL and re-ack (no re-drain) |
 | `pause`, entry `PSTATE_RESUMING` | `-EAGAIN` — the subsystem is leaving Paused; do not ack a false barrier |
-| `resume`, entry `PSTATE_PAUSED` (token match / no token) | entry → `PSTATE_RESUMING`, **stays in the registry**, dispatch resume; callback frees it on success, or reverts to `PSTATE_PAUSED` + re-arms the TTL on failure |
+| `resume`, entry `PSTATE_PAUSED` (token match / no token) | entry → `PSTATE_RESUMING`, **stays in the registry**, dispatch resume; callback frees it on success, or reverts to `PSTATE_PAUSED` + re-arms the TTL on failure, the barrier marked as broken (0179) |
 | `resume`, no entry / `PSTATE_RESUMING` / token mismatch | `{resumed:false, barrier_intact:false}` no-op — never a second dispatch (this is what prevents a double-free of the entry) |
 | TTL expiry | the poller drives the same resume path (internal callback), logs a `WARN`, and self-heals a leaked pause |
 

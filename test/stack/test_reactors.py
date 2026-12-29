@@ -11,7 +11,7 @@ import unittest
 import uuid
 
 from node import Node
-from nvmf_tcp import Host, NvmeError, Queue, Volume, export
+from nvmf_tcp import WRITE, Host, NvmeError, Queue, Volume, export
 from stack import BLOCK, KIB, MIB, RpcError, StackTest, bdev, free_port, rebuilt
 
 HOSTS = 3
@@ -211,6 +211,8 @@ class Reactors(StackTest):
                 self.rpc("bdev_lvol_snapshot", lvol_name="lvs/vol", snapshot_name=f"s{i}")
                 # copies on write, on every reactor
                 load.go_on()
+            self.rpc("bdev_lvol_decouple_parent", **name)
+            load.go_on()
             self.rpc("bdev_tier_retire_band", name="tier", band_id=2)
             load.go_on()
         node.check_accounting()
@@ -245,6 +247,42 @@ class Reactors(StackTest):
                 t.join()
         self.assertEqual(failures, [])
         self.assertTrue(all(flushes), flushes)
+
+    def test_writes_as_a_volume_is_released(self):
+        """A snapshot and a decouple change the volume with its I/O held, then release it. A write
+        of the other reactor may go before it is told, and finds the volume as it is now."""
+        self.plug(["a"], 128 * MIB)
+        self.rpc("bdev_lvol_create_lvstore", bdev_name="a", lvs_name="lvs", cluster_sz=MIB)
+        self.rpc("bdev_lvol_create", lvs_name="lvs", lvol_name="vol", size_in_mib=HOSTS,
+                 thin_provision=True)
+        connect = self.connect("lvs/vol")
+        stopping, failures, rounds = threading.Event(), [], [0] * HOSTS
+
+        def write(i, host):
+            data = bytes([i + 1]) * BLOCK
+            try:
+                while not stopping.is_set():
+                    for command in [host.start(WRITE, i * MIB + b * BLOCK, BLOCK, data)
+                                    for b in range(32)]:
+                        host.wait(command)
+                    rounds[i] += 1
+                self.assertEqual(host.read(i * MIB, 32 * BLOCK), 32 * data)
+            except Exception as e:  # pylint: disable=broad-except
+                failures.append(e)
+
+        threads = [threading.Thread(target=write, args=(i, connect())) for i in range(HOSTS)]
+        for t in threads:
+            t.start()
+        try:
+            for i in range(20):
+                self.rpc("bdev_lvol_snapshot", lvol_name="lvs/vol", snapshot_name=f"s{i}")
+                self.rpc("bdev_lvol_decouple_parent", name="lvs/vol")
+        finally:
+            stopping.set()
+            for t in threads:
+                t.join()
+        self.assertEqual(failures, [])
+        self.assertTrue(all(rounds), rounds)
 
     def test_hosts_leave_under_notices(self):
         """Every reactor tells its hosts of a namespace that comes or goes, and of an access

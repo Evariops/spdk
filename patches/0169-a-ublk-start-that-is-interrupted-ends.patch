@@ -1,0 +1,164 @@
+diff --git a/lib/ublk/ublk.c b/lib/ublk/ublk.c
+index 5425b16..e1444a5 100644
+--- a/lib/ublk/ublk.c
++++ b/lib/ublk/ublk.c
+@@ -256,6 +256,10 @@ struct spdk_ublk_dev {
+ 	/* Evariops 0087: the bdev was removed, maybe while the disk was being recovered; 0087: or
+ 	 * quiesced. */
+ 	bool			bdev_removed;
++	/* Evariops 0169: until UBLK_CMD_START_DEV has succeeded. A stop sent meanwhile would find
++	 * nothing to stop, and take the place of the command in flight, whose end carries the start
++	 * on: the start ends first. */
++	bool			is_starting;
+ 	/* Evariops 0066: each queue takes its bdev channel, on its poll group's thread, before
+ 	 * the kernel is asked for anything; channels_next then goes on with the start or the
+ 	 * recovery. A queue that gets none fails it, with nothing done in the kernel. */
+@@ -624,6 +628,13 @@ ublk_ctrl_process_cqe(struct io_uring_cqe *cqe)
+ 		ublk_recovery_failed(ublk, -ENODEV);
+ 		return;
+ 	}
++	/* Evariops 0169: the device is added, and serves nobody yet. */
++	if (ublk->is_starting && ublk->bdev_removed && (ublk->current_cmd_op == UBLK_CMD_ADD_DEV ||
++			ublk->current_cmd_op == UBLK_CMD_SET_PARAMS)) {
++		rc = -ENODEV;
++		ublk_delete_dev(ublk);
++		goto cb_done;
++	}
+ 
+ 	switch (ublk->current_cmd_op) {
+ 	case UBLK_CMD_ADD_DEV:
+@@ -641,7 +652,11 @@ ublk_ctrl_process_cqe(struct io_uring_cqe *cqe)
+ 		}
+ 		break;
+ 	case UBLK_CMD_START_DEV:
++		ublk->is_starting = false;
+ 		ublk_dev_check_write_cache(ublk);
++		if (ublk->bdev_removed) {
++			ublk_close_dev(ublk);
++		}
+ 		goto cb_done;
+ 		break;
+ 	case UBLK_CMD_STOP_DEV:
+@@ -1292,8 +1307,9 @@ ublk_fini_release_or_close(struct spdk_ublk_dev *ublk)
+ {
+ 	int rc;
+ 
+-	/* Evariops 0087: a recovery ends first, and leaves a disk to release, or nothing. */
+-	if (ublk->is_closing || ublk->is_recovering) {
++	/* Evariops 0087: a recovery ends first, and leaves a disk to release, or nothing. 0169: so
++	 * does a start. */
++	if (ublk->is_closing || ublk->is_recovering || ublk->is_starting) {
+ 		return;
+ 	}
+ 	if (!g_ublk_tgt.delete_on_fini) {
+@@ -3019,8 +3035,9 @@ static void
+ ublk_bdev_hot_remove(struct spdk_ublk_dev *ublk)
+ {
+ 	ublk->bdev_removed = true;
+-	/* Evariops 0087: STOP_DEV would take the disk, and the recovery's next step be lost. */
+-	if (ublk->is_recovering) {
++	/* Evariops 0087: STOP_DEV would take the disk, and the recovery's next step be lost. 0169:
++	 * or the start's. */
++	if (ublk->is_recovering || ublk->is_starting) {
+ 		return;
+ 	}
+ 	ublk_close_dev(ublk);
+@@ -3758,6 +3775,7 @@ ublk_start_disk(const char *bdev_name, uint32_t ublk_id,
+ 	ublk->cdev_fd = -1;
+ 	ublk->ublk_id = ublk_id;
+ 	ublk->identity = identity;
++	ublk->is_starting = true;
+ 	UBLK_DEBUGLOG(ublk, "bdev %s num_queues %d queue_depth %d\n",
+ 		      bdev_name, num_queues, queue_depth);
+ 
+@@ -3902,10 +3920,10 @@ ublk_dev_channels_got(void *arg)
+ 	if (--ublk->channels_pending > 0) {
+ 		return;
+ 	}
+-	if (ublk->channels_failed > 0) {
++	if (ublk->channels_failed > 0 || (ublk->is_starting && ublk->bdev_removed)) {
+ 		/* The queues' channels are put, and their buffers freed, on their threads
+ 		 * (free_buffers); the caller is answered once the disk is gone. */
+-		ublk->failed_rc = -ENOMEM;
++		ublk->failed_rc = ublk->channels_failed > 0 ? -ENOMEM : -ENODEV;
+ 		ublk_free_dev(ublk);
+ 		return;
+ 	}
+diff --git a/test/unit/lib/ublk/ublk.c/ublk_ut.c b/test/unit/lib/ublk/ublk.c/ublk_ut.c
+index d951e55..1218c2c 100644
+--- a/test/unit/lib/ublk/ublk.c/ublk_ut.c
++++ b/test/unit/lib/ublk/ublk.c/ublk_ut.c
+@@ -1217,6 +1217,65 @@ test_start_over_a_quiesced_device(void)
+ 	ut_stop();
+ }
+ 
++/* A start whose bdev goes, or whose target or application stops, ends at whichever step it was:
++ * its caller is answered, and the target's end is not held up. */
++static void
++test_start_interrupted(void)
++{
++	/* 0: the queues take their bdev channels */
++	const uint32_t steps[] = {0, UBLK_CMD_ADD_DEV, UBLK_CMD_SET_PARAMS, UBLK_CMD_START_DEV};
++	enum { REMOVED, DESTROYED, STOPPED, EVENTS } event;
++	struct spdk_jsonrpc_request destroy;
++	uint32_t step;
++	bool done;
++	int i;
++
++	for (i = 0; i < EVENTS * (int)SPDK_COUNTOF(steps); i++) {
++		event = i / SPDK_COUNTOF(steps);
++		done = false;
++		ut_start("{}");
++		step = steps[i % SPDK_COUNTOF(steps)];
++		g_fk.hold_op = step;
++		ut_rpc_send(&g_rpc, rpc_ublk_start_disk, UT_START_DISK "}");
++		if (step != 0) {
++			ut_run(10);
++			SPDK_CU_ASSERT_FATAL(g_fk.held_op == step);
++		}
++		CU_ASSERT(g_rpc.answers == 0);
++		if (event == REMOVED) {
++			g_ut.event_cb(SPDK_BDEV_EVENT_REMOVE, &g_ut.bdev, g_ut.event_ctx);
++		} else if (event == DESTROYED) {
++			ut_rpc_send(&destroy, rpc_ublk_destroy_target, NULL);
++		} else {
++			CU_ASSERT(spdk_ublk_fini(ut_flag, &done) == 0);
++		}
++		if (step != 0) {
++			ut_run(5);
++			fk_release();
++		}
++		ut_run(100);
++
++		/* Its caller is answered, once, and the disk is not left half started. */
++		CU_ASSERT(g_rpc.answers == 1);
++		CU_ASSERT(g_rpc.error == (event == REMOVED && step != UBLK_CMD_START_DEV ? -ENODEV : 0));
++		SPDK_CU_ASSERT_FATAL(ublk_dev_find_by_id(1) == NULL);
++		CU_ASSERT(g_ut.open == 0);
++		if (event == STOPPED) {
++			/* left to the next process, as any disk */
++			CU_ASSERT(done && ut_dev()->info.state == UBLK_S_DEV_QUIESCED);
++		} else {
++			CU_ASSERT(fk_dev(1) == NULL);
++		}
++		if (event == REMOVED) {
++			ut_start_disk();
++			ut_stop_disk();
++		} else if (event == DESTROYED) {
++			CU_ASSERT(destroy.answers == 1 && destroy.error == 0);
++		}
++		ut_stop();
++	}
++}
++
+ /* A disk with no queue, or queues of no request, is answered, and leaves nothing. */
+ static void
+ test_start_without_queues(void)
+@@ -1294,6 +1353,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_write_cache);
+ 	CU_ADD_TEST(suite, test_recovery_refuses_what_it_cannot_serve);
+ 	CU_ADD_TEST(suite, test_start_over_a_quiesced_device);
++	CU_ADD_TEST(suite, test_start_interrupted);
+ 	CU_ADD_TEST(suite, test_start_without_queues);
+ 	CU_ADD_TEST(suite, test_save_config);
+ 

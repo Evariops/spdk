@@ -1,0 +1,58 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 742a2e0..5df00a1 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -334,6 +334,10 @@ raid_bdev_create_cb(void *io_device, void *ctx_buf)
+ 		return -ENOMEM;
+ 	}
+ 
++	/* Evariops 0158: looked at once. The process may start or end meanwhile, and visits this
++	 * channel then: it is given the target as a member, or as the target of that process. */
++	process = __atomic_load_n(&raid_bdev->channel_process, __ATOMIC_ACQUIRE);
++
+ 	for (i = 0; i < raid_bdev->num_base_bdevs; i++) {
+ 		/*
+ 		 * Get the spdk_io_channel for all the base bdevs. This is used during
+@@ -343,6 +347,8 @@ raid_bdev_create_cb(void *io_device, void *ctx_buf)
+ 		 * missing until the process completes.
+ 		 */
+ 		if (raid_bdev->base_bdev_info[i].is_configured == false ||
++		    (process != NULL && !process->seeded &&
++		     process->target == &raid_bdev->base_bdev_info[i]) ||
+ 		    raid_bdev->base_bdev_info[i].is_process_target == true) {
+ 			continue;
+ 		}
+@@ -362,7 +368,6 @@ raid_bdev_create_cb(void *io_device, void *ctx_buf)
+ 		}
+ 	}
+ 
+-	process = __atomic_load_n(&raid_bdev->channel_process, __ATOMIC_ACQUIRE);
+ 	if (process != NULL) {
+ 		ret = raid_bdev_ch_process_setup(raid_ch, process);
+ 		if (ret != 0) {
+@@ -3798,7 +3803,9 @@ raid_bdev_channel_process_finish(struct spdk_io_channel_iter *i)
+ 	struct spdk_io_channel *ch = spdk_io_channel_iter_get_channel(i);
+ 	struct raid_bdev_io_channel *raid_ch = spdk_io_channel_get_ctx(ch);
+ 
+-	if (process->status == 0) {
++	/* Evariops 0158: as raid_bdev_process_finish_quiesced() found it, for every channel: a process
++	 * may still be told to stop meanwhile */
++	if (!process->target->is_process_target) {
+ 		uint8_t slot = raid_bdev_base_bdev_slot(process->target);
+ 
+ 		if (process->seeded) {
+@@ -3872,12 +3879,13 @@ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ 	/* Evariops 0122: no longer the raid's, the process still has it to unquiesce */
+ 	raid_bdev_hold(raid_bdev);
+ 	raid_bdev->process = NULL;
+-	__atomic_store_n(&raid_bdev->channel_process, NULL, __ATOMIC_RELEASE);
+ 	/* A target that was not given all the data stays one until it is out: the channels opened
+ 	 * until then must not read from it. */
+ 	if (process->status == 0) {
+ 		process->target->is_process_target = false;
+ 	}
++	/* Evariops 0158: after the target became a member, for the channels opened from here on */
++	__atomic_store_n(&raid_bdev->channel_process, NULL, __ATOMIC_RELEASE);
+ 	if (process->seeded && process->status == 0) {
+ 		/* Promote read-eligibility under the whole-raid quiesce, so no read is
+ 		 * in flight across the transition. Clearing write_only_pending is what

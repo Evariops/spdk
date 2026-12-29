@@ -11,6 +11,7 @@
 static int dev_stat(struct stat *st);
 static int dev_ioctl(unsigned long request, void *arg);
 static FILE *dev_fopen(const char *path);
+static int dev_fallocate(int mode, uint64_t offset, uint64_t len);
 static int dev_sysfs(char **value, const char *fmt, ...);
 static int dev_sysfs_uint32(uint32_t *value, const char *fmt, ...);
 
@@ -18,6 +19,7 @@ static int dev_sysfs_uint32(uint32_t *value, const char *fmt, ...);
 #define fstat(fd, st)			dev_stat(st)
 #define ioctl(fd, request, arg)		dev_ioctl(request, arg)
 #define fopen(path, mode)		dev_fopen(path)
+#define fallocate(fd, mode, offset, len)	dev_fallocate(mode, offset, len)
 #undef spdk_read_sysfs_attribute
 #define spdk_read_sysfs_attribute	dev_sysfs
 #define spdk_read_sysfs_attribute_uint32	dev_sysfs_uint32
@@ -26,6 +28,7 @@ static int dev_sysfs_uint32(uint32_t *value, const char *fmt, ...);
 #undef fstat
 #undef ioctl
 #undef fopen
+#undef fallocate
 #undef spdk_read_sysfs_attribute
 #undef spdk_read_sysfs_attribute_uint32
 

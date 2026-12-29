@@ -97,6 +97,63 @@ test_verify(void)
 	RUN(scenarios);
 }
 
+/* ── The resync of what a crash left ───────────────────────────────── */
+
+/* The raid stopped with writes under way in its first region and in this one. */
+static void
+suspect(uint64_t region)
+{
+	raid_wib_set(g_raid->wib->suspect, 0);
+	raid_wib_set(g_raid->wib->suspect, region);
+	g_raid->wib->num_suspects = 2;
+}
+
+static void
+prepare_suspects(void)
+{
+	suspect(2);
+	/* a write that one member got: either content will do, when it is the same everywhere */
+	ut_fill(g_legs[1], DATA_OFFSET + 6, 2, 0x77);
+	ut_fill(g_legs[1], DATA_OFFSET + 20, 1, 0x77);
+	g_want[6] |= FILL(0x77);
+	g_want[7] |= FILL(0x77);
+	g_want[20] |= FILL(0x77);
+}
+
+/* Done once the members are known to hold the same there */
+static int
+act_resync(void)
+{
+	raid_bdev_resync(g_raid);
+	settle_for(100 * 1000);
+	return g_raid->wib->num_suspects == 0 ? 0 : -EIO;
+}
+
+/* A member that failed is rebuilt first: there is nothing to compare meanwhile. */
+static void
+check_resynced(int rc)
+{
+	CU_ASSERT(!g_raid->verify_active);
+	if (raid_is_down() || num_serving() == 0) {
+		return;
+	}
+	if (rc != 0) {
+		rejoin(g_legs[0]);
+		rejoin(g_legs[1]);
+		CU_ASSERT(act_resync() == 0);
+	}
+}
+
+static void
+test_resync(void)
+{
+	static const struct scenario scenarios[] = {
+		{ 2, prepare_suspects, act_resync, check_resynced },
+	};
+
+	RUN(scenarios);
+}
+
 /* ── A member that lost blocks ─────────────────────────────────────── */
 
 /* leg1, which the host reads, answers no read, and what it would answer is wrong. */
@@ -339,6 +396,14 @@ act_r5_read(void)
 }
 
 static void
+prepare_r5_suspects(void)
+{
+	suspect(1);
+	prepare_r5_divergent();
+	prepare_r5_unread();
+}
+
+static void
 test_raid5f(void)
 {
 	static const struct r5_scenario scenarios[] = {
@@ -349,6 +414,7 @@ test_raid5f(void)
 		},
 		{ prepare_r5_unreadable, act_repair, "'ranges_repaired':2" },
 		{ prepare_r5_unread, act_r5_read, NULL },
+		{ prepare_r5_suspects, act_resync, NULL },
 	};
 	size_t i;
 
@@ -386,6 +452,7 @@ main(int argc, char **argv)
 	CU_initialize_registry();
 	suite = CU_add_suite("raid_ranges_faults", NULL, NULL);
 	CU_ADD_TEST(suite, test_verify);
+	CU_ADD_TEST(suite, test_resync);
 	CU_ADD_TEST(suite, test_repair);
 	CU_ADD_TEST(suite, test_heat);
 	CU_ADD_TEST(suite, test_raid5f);

@@ -26,9 +26,11 @@ lib/nvme/nvme_ns.c          lib/nvme/nvme_ns.c
 lib/nvme/nvme_local.c       lib/nvme/nvme_local.c
 lib/nvme/nvme_tcp.c         lib/nvme/nvme_tcp.c
 lib/nvmf/ctrlr.c            lib/nvmf/ctrlr.c
+lib/nvmf/ctrlr_bdev.c       lib/nvmf/ctrlr_bdev.c
 lib/nvmf/local.c            lib/nvmf/local.c
 lib/nvmf/nvmf.c             lib/nvmf/nvmf.c lib/nvmf/subsystem.c
 lib/nvmf/subsystem.c        lib/nvmf/subsystem.c
+lib/nvmf/tcp.c              lib/nvmf/tcp.c
 lib/nvmf/nvmf_rpc.c         -
 lib/nvmf/nvmf_pause_rpc.c   lib/nvmf/nvmf_pause_rpc.c lib/nvmf/subsystem.c
 lib/rpc/                    lib/rpc/rpc.c

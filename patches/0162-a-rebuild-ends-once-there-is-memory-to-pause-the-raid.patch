@@ -1,0 +1,24 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 344f2f2..1420aa7 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3868,6 +3868,8 @@ raid_bdev_process_resume(void *ctx, int status)
+ 	spdk_thread_send_msg(process->thread, _raid_bdev_process_resume, process);
+ }
+ 
++static void _raid_bdev_process_finish(void *ctx);
++
+ static void
+ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ {
+@@ -3875,7 +3877,9 @@ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ 	struct raid_bdev *raid_bdev = process->raid_bdev;
+ 
+ 	if (status != 0) {
+-		SPDK_ERRLOG("Failed to quiesce bdev: %s\n", spdk_strerror(-status));
++		/* Evariops 0162: no memory. It is asked for again until there is some: the channels
++		 * cannot leave the process under the I/O of the host, and nothing else ends it. */
++		spdk_thread_send_msg(spdk_thread_get_app_thread(), _raid_bdev_process_finish, process);
+ 		return;
+ 	}
+ 

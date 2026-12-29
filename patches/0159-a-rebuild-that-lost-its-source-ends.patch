@@ -1,0 +1,16 @@
+diff --git a/module/bdev/raid/raid1.c b/module/bdev/raid/raid1.c
+index a9c040e..4643b92 100644
+--- a/module/bdev/raid/raid1.c
++++ b/module/bdev/raid/raid1.c
+@@ -288,8 +288,9 @@ raid1_submit_read_request(struct raid_bdev_io *raid_io)
+ 
+ 	idx = raid1_channel_next_read_base_bdev(raid_bdev, raid_ch);
+ 	if (spdk_unlikely(idx == UINT8_MAX)) {
+-		raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_FAILED);
+-		return 0;
++		/* Evariops 0159: the caller completes it: a process does not have its request in
++		 * flight yet */
++		return -EIO;
+ 	}
+ 
+ 	base_info = &raid_bdev->base_bdev_info[idx];

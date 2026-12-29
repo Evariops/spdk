@@ -1,0 +1,113 @@
+diff --git a/module/bdev/uring/bdev_uring.c b/module/bdev/uring/bdev_uring.c
+index 7246ac9..64ba3e5 100644
+--- a/module/bdev/uring/bdev_uring.c
++++ b/module/bdev/uring/bdev_uring.c
+@@ -1044,8 +1044,13 @@ static int
+ bdev_uring_create_cb(void *io_device, void *ctx_buf)
+ {
+ 	struct bdev_uring_io_channel *ch = ctx_buf;
++	struct spdk_io_channel *group_ch = spdk_get_io_channel(&uring_if);
+ 
+-	ch->group_ch = spdk_io_channel_get_ctx(spdk_get_io_channel(&uring_if));
++	/* Evariops 0201: the kernel may refuse the ring */
++	if (group_ch == NULL) {
++		return -ENOMEM;
++	}
++	ch->group_ch = spdk_io_channel_get_ctx(group_ch);
+ 
+ 	return 0;
+ }
+@@ -1172,8 +1177,8 @@ bdev_uring_group_create_cb(void *io_device, void *ctx_buf)
+ 		rc = io_uring_queue_init(SPDK_URING_QUEUE_DEPTH, &ch->uring, 0);
+ 	}
+ 	if (rc < 0) {
+-		SPDK_ERRLOG("uring I/O context setup failure\n");
+-		return -1;
++		SPDK_ERRLOG("uring I/O context setup failure: %s\n", spdk_strerror(-rc));
++		return rc;
+ 	}
+ 
+ 	ch->poller = SPDK_POLLER_REGISTER(bdev_uring_group_poll, ch, 0);
+@@ -1194,11 +1199,21 @@ struct spdk_bdev *
+ create_uring_bdev(const struct bdev_uring_opts *opts)
+ {
+ 	struct bdev_uring *uring;
++	struct spdk_io_channel *group_ch;
+ 	uint32_t detected_block_size;
+ 	uint64_t bdev_size;
+ 	int rc;
+ 	uint32_t block_size = opts->block_size;
+ 
++	/* Evariops 0201: without a ring (seccomp, kernel.io_uring_disabled, memory), no I/O of the
++	 * disk could be served. */
++	group_ch = spdk_get_io_channel(&uring_if);
++	if (group_ch == NULL) {
++		SPDK_ERRLOG("No io_uring for %s\n", opts->filename);
++		return NULL;
++	}
++	spdk_put_io_channel(group_ch);
++
+ 	uring = calloc(1, sizeof(*uring));
+ 	if (!uring) {
+ 		SPDK_ERRLOG("Unable to allocate enough memory for uring backend\n");
+diff --git a/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c b/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
+index 81e9cf7..e666bf7 100644
+--- a/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
++++ b/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
+@@ -45,6 +45,8 @@ static struct {
+ 	int			unregistered;
+ 	/* How many operations the kernel takes at most, or its error; 0: all */
+ 	int			takes;
++	/* Its error when it is asked for a ring */
++	int			no_ring;
+ 	/* The bdev's own ring, and that of a ublk queue. */
+ 	struct ut_ring		own;
+ 	struct ut_ring		ublk;
+@@ -136,6 +138,9 @@ ut_ring_init(struct ut_ring *ring, struct io_uring *r)
+ int
+ io_uring_queue_init(unsigned entries, struct io_uring *r, unsigned flags)
+ {
++	if (g_ut.no_ring != 0) {
++		return g_ut.no_ring;
++	}
+ 	ut_ring_init(&g_ut.own, r);
+ 	return 0;
+ }
+@@ -400,6 +405,29 @@ test_partial_submission(void)
+ 	ut_stop();
+ }
+ 
++/* The kernel refuses a ring: a disk is not created, and one that was has no channel to give. */
++static void
++test_no_ring(void)
++{
++	struct bdev_uring_opts opts = { .name = "other", .filename = "/dev/null" };
++	struct spdk_bdev *disk;
++
++	ut_start();
++	disk = g_ut.bdev;
++	spdk_put_io_channel(g_ut.ch);
++	poll_threads();
++
++	g_ut.no_ring = -EPERM;
++	CU_ASSERT(disk->fn_table->get_io_channel(disk->ctxt) == NULL);
++	CU_ASSERT(create_uring_bdev(&opts) == NULL);
++	CU_ASSERT(g_ut.bdev == disk);
++
++	g_ut.no_ring = 0;
++	g_ut.ch = disk->fn_table->get_io_channel(disk->ctxt);
++	SPDK_CU_ASSERT_FATAL(g_ut.ch != NULL);
++	ut_stop();
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -411,6 +439,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_copied_io);
+ 	CU_ADD_TEST(suite, test_zero_copy_io);
+ 	CU_ADD_TEST(suite, test_partial_submission);
++	CU_ADD_TEST(suite, test_no_ring);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();

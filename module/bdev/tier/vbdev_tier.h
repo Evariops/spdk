@@ -273,6 +273,9 @@ struct tier_band {
 	 * metadata write: go through tier_band_state(), tier_band_set_state() and
 	 * tier_band_degrade(). */
 	enum tier_band_state	state;
+	/* What a flush of the data [0], or of the copy of the metadata [1], has to do on the disk:
+	 * nothing if TIER_FLUSHED alone. Any reactor writes it, a write once per flush at most. */
+	uint32_t		flushed[2];
 
 	char			base_bdev_name[TIER_BDEV_NAME_LEN];
 	char			wwn[TIER_WWN_LEN];	/* disk identity — detect a swapped disk in a slot */
@@ -329,6 +332,9 @@ tier_band_state(const struct tier_band *band)
 {
 	return __atomic_load_n(&band->state, __ATOMIC_ACQUIRE);
 }
+
+#define TIER_FLUSHED	1u	/* no write ended since the last whole flush began */
+#define TIER_FLUSHING	2u	/* times the whole flushes under way */
 
 /* The management paths, on the composite's thread. */
 static inline void

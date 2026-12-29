@@ -633,6 +633,76 @@ test_md_leg_failure_in_wide_flush(void)
 	tier_teardown();
 }
 
+/* The flushes that one of the composite makes on each disk, a digit for each. */
+static uint32_t
+flush_reaches(void)
+{
+	uint64_t before[4];
+	uint32_t reached = 0;
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		before[i] = g_d[i]->count[SPDK_BDEV_IO_TYPE_FLUSH];
+	}
+	ut_host_flush(&g_host, 0, spdk_bdev_get_num_blocks(&tc()->bdev));
+	for (i = 0; i < 4; i++) {
+		reached = reached * 10 + g_d[i]->count[SPDK_BDEV_IO_TYPE_FLUSH] - before[i];
+	}
+	return reached;
+}
+
+/* A flush goes to the disks written since the last one that succeeded, and only to them. */
+static void
+test_flush_where_written(void)
+{
+	uint64_t end = BAND3 + PLAIN_BAND;
+	struct ut_host other;
+
+	tier_setup(4);
+	ut_host_open(&other, "tc", true);
+	/* the disks of the metadata have two ranges to flush */
+	CU_ASSERT(flush_reaches() == 2211 && g_host.last_status == 0);
+	CU_ASSERT(flush_reaches() == 0 && g_host.last_status == 0);
+	CU_ASSERT(ut_host_write(&g_host, BAND2, 1, 'a') == 0);
+	CU_ASSERT(flush_reaches() == 10);
+	CU_ASSERT(host_mgmt(spdk_bdev_unmap_blocks, BAND3, 1) == 0);
+	CU_ASSERT(host_mgmt(spdk_bdev_write_zeroes_blocks, BAND1, 1) == 0);
+	CU_ASSERT(flush_reaches() == 101);
+	CU_ASSERT(ut_host_write(&g_host, 0, 1, 'm') == 0);
+	CU_ASSERT(flush_reaches() == 1100);
+	CU_ASSERT(flush_reaches() == 0);
+
+	/* it failed, or was that of a part of the disk: the writes are still to be flushed */
+	CU_ASSERT(ut_host_write(&g_host, BAND2, 1, 'b') == 0);
+	g_d[2]->fail[SPDK_BDEV_IO_TYPE_FLUSH] = true;
+	CU_ASSERT(flush_reaches() == 10 && g_host.last_status == -EIO);
+	g_d[2]->fail[SPDK_BDEV_IO_TYPE_FLUSH] = false;
+	CU_ASSERT(host_mgmt(spdk_bdev_flush_blocks, BAND2, 1) == 0);
+	CU_ASSERT(flush_reaches() == 10 && g_host.last_status == 0);
+
+	/* one under way: another waits for the disk too, and it does not cover what ends meanwhile */
+	CU_ASSERT(ut_host_write(&g_host, BAND2, 1, 'c') == 0);
+	g_d[2]->hold = true;
+	other.outstanding++;
+	CU_ASSERT(spdk_bdev_flush_blocks(other.desc, other.ch, 0, end, ut_host_done, &other) == 0);
+	CU_ASSERT(flush_reaches() == 10 && g_host.last_status == -EINPROGRESS);
+	g_d[2]->hold = false;
+	ut_disk_release(g_d[2], 1);
+	poll_threads();
+	CU_ASSERT(other.outstanding == 0 && other.last_status == 0 && g_host.outstanding == 1);
+	CU_ASSERT(ut_host_write(&other, BAND2 + 1, 1, 'd') == 0);
+	ut_disk_release(g_d[2], 0);
+	poll_threads();
+	CU_ASSERT(g_host.outstanding == 0 && g_host.last_status == 0);
+	CU_ASSERT(flush_reaches() == 10);
+	CU_ASSERT(flush_reaches() == 0);
+
+	ut_host_close(&other);
+	tier_stop(true);
+	CU_ASSERT(ut_holds(g_d[2], SB, 1, 'c') && ut_holds(g_d[2], SB + 1, 1, 'd'));
+	tier_teardown();
+}
+
 /* A mirror taken down after it took a write, by another write that failed on it, does not
  * serve that write: it is not acknowledged when the mirror that serves refused it. */
 static void
@@ -1678,6 +1748,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_no_bdev_io);
 	CU_ADD_TEST(suite, test_md_last_leg_stays);
 	CU_ADD_TEST(suite, test_md_leg_failure_in_wide_flush);
+	CU_ADD_TEST(suite, test_flush_where_written);
 	CU_ADD_TEST(suite, test_md_write_only_the_down_leg_took);
 	CU_ADD_TEST(suite, test_md_resync_one_at_a_time);
 	CU_ADD_TEST(suite, test_md_resync_no_bdev_io);

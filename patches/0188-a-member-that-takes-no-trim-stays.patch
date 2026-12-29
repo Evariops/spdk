@@ -1,0 +1,63 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index eaa0447..70d5a30 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -1249,8 +1249,15 @@ raid_bdev_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
+ 		spdk_bdev_io_get_buf(bdev_io, raid_bdev_get_buf_cb,
+ 				     bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen);
+ 		break;
+-	case SPDK_BDEV_IO_TYPE_WRITE:
+ 	case SPDK_BDEV_IO_TYPE_UNMAP:
++		/* Evariops 0188: it is a hint. A member that fails it would leave the raid, and one
++		 * that ignores it would no longer be like the others. */
++		if (__atomic_load_n(&raid_io->raid_bdev->no_unmap, __ATOMIC_RELAXED)) {
++			raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_SUCCESS);
++			break;
++		}
++	/* fallthrough */
++	case SPDK_BDEV_IO_TYPE_WRITE:
+ 		raid_bdev_submit_write(raid_io);
+ 		break;
+ 
+@@ -6470,9 +6477,11 @@ raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info, bool existi
+ 			      raid_bdev_action_cb cb_fn, void *cb_ctx)
+ {
+ 	struct raid_bdev *raid_bdev = base_info->raid_bdev;
++	struct raid_base_bdev_info *iter;
+ 	struct spdk_bdev_desc *desc;
+ 	struct spdk_bdev *bdev;
+ 	const struct spdk_uuid *bdev_uuid;
++	bool no_unmap;
+ 	int rc;
+ 
+ 	assert(spdk_get_thread() == spdk_thread_get_app_thread());
+@@ -6640,6 +6649,15 @@ raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info, bool existi
+ 	 * to every member: an fsync on a replicated volume reaches every replica's drive. */
+ 	raid_bdev->bdev.write_cache |= bdev->write_cache;
+ 
++	/* Evariops 0188: before the channels have this member */
++	no_unmap = false;
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, iter) {
++		no_unmap |= iter->desc != NULL &&
++			    !spdk_bdev_io_type_supported(spdk_bdev_desc_get_bdev(iter->desc),
++					    SPDK_BDEV_IO_TYPE_UNMAP);
++	}
++	__atomic_store_n(&raid_bdev->no_unmap, no_unmap, __ATOMIC_RELAXED);
++
+ 	assert(base_info->configure_cb == NULL);
+ 	base_info->configure_cb = cb_fn;
+ 	base_info->configure_cb_ctx = cb_ctx;
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 754926b..4885b96 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -424,6 +424,9 @@ struct raid_bdev {
+ 	uint64_t			content_doubts;
+ 	uint64_t			verify_clean_doubts;
+ 
++	/* Evariops 0188: a member takes no UNMAP. The hosts asked before it came. */
++	bool				no_unmap;
++
+ 	/* Evariops 0100: the rebuild_ranges and the correction of a read under way. Atomic:
+ 	 * a read starts its correction on any thread. */
+ 	uint32_t			num_repairs;

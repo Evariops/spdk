@@ -1,0 +1,126 @@
+diff --git a/module/bdev/uring/bdev_uring.c b/module/bdev/uring/bdev_uring.c
+index 3c2e715..7246ac9 100644
+--- a/module/bdev/uring/bdev_uring.c
++++ b/module/bdev/uring/bdev_uring.c
+@@ -549,12 +549,13 @@ bdev_uring_group_poll(void *arg)
+ 		/* If there are I/O to submit, use io_uring_submit here.
+ 		 * It will automatically call spdk_io_uring_enter appropriately. */
+ 		ret = io_uring_submit(&group_ch->uring);
+-		if (ret < 0) {
+-			return SPDK_POLLER_BUSY;
++		/* Evariops 0171: the kernel may take a part of them, or none (short of memory, or
++		 * of room for completions until those that wait are reaped below). The next poll
++		 * submits the rest. */
++		if (spdk_likely(ret > 0)) {
++			group_ch->io_pending -= ret;
++			group_ch->io_inflight += ret;
+ 		}
+-
+-		group_ch->io_pending = 0;
+-		group_ch->io_inflight += to_submit;
+ 	}
+ 
+ 	to_complete = group_ch->io_inflight;
+diff --git a/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c b/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
+index 4e9db5a..81e9cf7 100644
+--- a/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
++++ b/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
+@@ -43,6 +43,8 @@ static struct {
+ 	struct spdk_bdev	*bdev;
+ 	struct spdk_io_channel	*ch;
+ 	int			unregistered;
++	/* How many operations the kernel takes at most, or its error; 0: all */
++	int			takes;
+ 	/* The bdev's own ring, and that of a ublk queue. */
+ 	struct ut_ring		own;
+ 	struct ut_ring		ublk;
+@@ -149,7 +151,13 @@ io_uring_submit(struct io_uring *r)
+ 	int n = r->sq.sqe_tail - g_ut.own.sq_head;
+ 
+ 	SPDK_CU_ASSERT_FATAL(r == g_ut.own.r);
+-	g_ut.own.sq_head = r->sq.sqe_tail;
++	if (g_ut.takes < 0) {
++		return g_ut.takes;
++	}
++	if (g_ut.takes > 0) {
++		n = spdk_min(n, g_ut.takes);
++	}
++	g_ut.own.sq_head += n;
+ 	return n;
+ }
+ 
+@@ -224,17 +232,23 @@ ut_submit(enum spdk_bdev_io_type type, int iovcnt, struct spdk_memory_domain *do
+ 	return io;
+ }
+ 
+-/* Ends the oldest operation of the bdev's own ring. */
+ static void
+-ut_own_done(struct ut_io *io, int res)
++ut_own_cqe(struct ut_io *io, int res)
+ {
+ 	struct ut_ring *ring = &g_ut.own;
+ 	struct io_uring_cqe *cqe = &ring->cqes[ring->cq_tail & ring->r->cq.ring_mask];
+ 
+-	poll_threads();
+ 	cqe->user_data = (uint64_t)(uintptr_t)&io->task;
+ 	cqe->res = res;
+ 	ring->cq_tail++;
++}
++
++/* Ends the oldest operation of the bdev's own ring. */
++static void
++ut_own_done(struct ut_io *io, int res)
++{
++	poll_threads();
++	ut_own_cqe(io, res);
+ 	poll_threads();
+ }
+ 
+@@ -353,6 +367,39 @@ test_zero_copy_io(void)
+ 	ut_stop();
+ }
+ 
++/* Operations the kernel did not take at once are submitted again, though no other I/O comes, and
++ * those it had taken end meanwhile. */
++static void
++test_partial_submission(void)
++{
++	struct ut_io *io[3];
++	int i;
++
++	ut_start();
++	for (i = 0; i < 3; i++) {
++		io[i] = ut_submit(SPDK_BDEV_IO_TYPE_WRITE, 1, NULL);
++	}
++	g_ut.takes = 1;
++	poll_thread_times(0, 1);
++	CU_ASSERT(g_ut.own.sq_head == 1);
++
++	/* It takes none until what has ended is reaped. */
++	g_ut.takes = -EBUSY;
++	ut_own_cqe(io[0], UT_BLOCK);
++	poll_thread_times(0, 1);
++	CU_ASSERT(g_ut.own.sq_head == 1);
++	ut_check(io[0], SPDK_BDEV_IO_STATUS_SUCCESS);
++
++	g_ut.takes = 0;
++	poll_threads();
++	CU_ASSERT(g_ut.own.sq_head == 3);
++	for (i = 1; i < 3; i++) {
++		ut_own_done(io[i], UT_BLOCK);
++		ut_check(io[i], SPDK_BDEV_IO_STATUS_SUCCESS);
++	}
++	ut_stop();
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -363,6 +410,7 @@ main(int argc, char **argv)
+ 	suite = CU_add_suite("bdev_uring", NULL, NULL);
+ 	CU_ADD_TEST(suite, test_copied_io);
+ 	CU_ADD_TEST(suite, test_zero_copy_io);
++	CU_ADD_TEST(suite, test_partial_submission);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();

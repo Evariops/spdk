@@ -92,6 +92,8 @@ struct cbt_epoch {
 
 	/* When this epoch was last frozen, in the order of the process's freezes. */
 	uint64_t                freeze_seq;
+	/* bitmap_frozen holds every write since then (complete_since of the cbt). */
+	uint64_t                covers_since;
 
 	TAILQ_ENTRY(cbt_epoch)  link;
 };
@@ -264,6 +266,9 @@ int bdev_cbt_epoch_get_dirty_ranges(const char *cbt_name, const char *epoch_id,
 				    uint32_t *out_chunk_size_kb,
 				    bool *out_truncated);
 
+/* The end of a reset or a rotation, before the call returns when it is refused. */
+typedef void (*cbt_forget_cb)(void *cb_arg, int rc);
+
 /**
  * Start a new history window: the live bitmap moves to the previous-window bitmap
  * (dropping the window before it) and starts again empty. Without it, the live
@@ -271,20 +276,23 @@ int bdev_cbt_epoch_get_dirty_ranges(const char *cbt_name, const char *epoch_id,
  * member leaves (vbdev_cbt_auto_epoch_open) would copy all of them, on a volume
  * that went days without an epoch the whole device. That epoch takes the previous
  * window back, so it covers one to two windows before the departure and
- * everything after.
+ * everything after. The base bdev is flushed before a window is dropped: a member
+ * that loses its power loses nothing that no epoch would give it back.
  *
- * \return 0; -EBUSY while an epoch is open, frozen or rebuilding (it reads the
- *         live bitmap whole); -EAGAIN less than CBT_ROTATE_MIN_INTERVAL_US after
- *         the previous rotation; -ENODEV if \c cbt_name is not a cbt bdev.
+ * \param cb_fn gets 0; -EBUSY while an epoch is open, frozen or rebuilding (it reads the
+ *        live bitmap whole), or when one opened during the flush; -EAGAIN less than
+ *        CBT_ROTATE_MIN_INTERVAL_US after the previous rotation; -ENODEV if \c cbt_name is
+ *        not a cbt bdev; the error of the flush. Nothing is forgotten unless it gets 0.
  */
-int bdev_cbt_rotate(const char *cbt_name);
+void bdev_cbt_rotate(const char *cbt_name, cbt_forget_cb cb_fn, void *cb_arg);
 
 /**
- * Forget every write so far: the caller vouches that every backend is in sync.
+ * Forget every write so far, once the base bdev is flushed: the caller vouches that every
+ * backend is in sync.
  *
- * \return 0; -EBUSY while an epoch is open, frozen or rebuilding; -ENODEV.
+ * \param cb_fn as bdev_cbt_rotate; there is no -EAGAIN.
  */
-int bdev_cbt_reset(const char *cbt_name);
+void bdev_cbt_reset(const char *cbt_name, cbt_forget_cb cb_fn, void *cb_arg);
 
 #ifdef __cplusplus
 }

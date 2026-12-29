@@ -1,0 +1,70 @@
+diff --git a/include/spdk/nvme.h b/include/spdk/nvme.h
+index 7b278e2..290834e 100644
+--- a/include/spdk/nvme.h
++++ b/include/spdk/nvme.h
+@@ -299,7 +299,7 @@ struct spdk_nvme_ctrlr_opts {
+ 	/* Hole at bytes 610-614. */
+ 	uint8_t reserved610[5];
+ 
+-	/* Disable SQ flow control. Default: false (SQ flow control enabled) */
++	/* Disable SQ flow control. Default: true (Evariops 0200) */
+ 	bool disable_sq_flow_control;
+ 
+ 	/** Values from enum spdk_nvme_ns_data_alloc_mode. */
+diff --git a/lib/nvme/nvme_ctrlr.c b/lib/nvme/nvme_ctrlr.c
+index a39dc93..66aae8f 100644
+--- a/lib/nvme/nvme_ctrlr.c
++++ b/lib/nvme/nvme_ctrlr.c
+@@ -229,7 +229,9 @@ spdk_nvme_ctrlr_get_default_ctrlr_opts(struct spdk_nvme_ctrlr_opts *opts, size_t
+ 		  SPDK_BIT(SPDK_NVMF_DHCHAP_DHGROUP_4096) |
+ 		  SPDK_BIT(SPDK_NVMF_DHCHAP_DHGROUP_6144) |
+ 		  SPDK_BIT(SPDK_NVMF_DHCHAP_DHGROUP_8192));
+-	SET_FIELD(disable_sq_flow_control, false);
++	/* Evariops 0200: this host counts the commands it has under way, and reads no SQHD of a
++	 * remote controller. Without it, the data of a read over TCP can do for its response. */
++	SET_FIELD(disable_sq_flow_control, true);
+ #undef FIELD_OK
+ #undef SET_FIELD
+ }
+diff --git a/python/spdk/cli/bdev_nvme.py b/python/spdk/cli/bdev_nvme.py
+index b1687ad..0342a06 100644
+--- a/python/spdk/cli/bdev_nvme.py
++++ b/python/spdk/cli/bdev_nvme.py
+@@ -220,8 +220,8 @@ def add_parser(subparsers):
+     p.add_argument('--selector', choices=['round_robin', 'queue_depth'], help='Multipath selector')
+     p.add_argument('--min-io', type=int,
+                    help='Number of IO to route to a path before switching (round_robin selector only)')
+-    p.add_argument('--disable-sq-flow-control', help='Disable SQ flow control (set bit 2 of cattr in Fabrics Connect command).',
+-                   action='store_true')
++    p.add_argument('--disable-sq-flow-control', action=argparse.BooleanOptionalAction,
++                   help='Disable SQ flow control (set bit 2 of cattr in Fabrics Connect command). Default is true.')
+ 
+     p.set_defaults(func=bdev_nvme_attach_controller)
+ 
+diff --git a/schema/schema.yaml b/schema/schema.yaml
+index 51a35e0..28c08b7 100644
+--- a/schema/schema.yaml
++++ b/schema/schema.yaml
+@@ -2129,7 +2129,8 @@ methods:
+         description: Multipath options.
+       - name: disable_sq_flow_control
+         type: boolean
+-        description: Disable SQ flow control (set bit 2 of cattr in Fabrics Connect command).
++        description: Disable SQ flow control (set bit 2 of cattr in Fabrics Connect command). The answer to a read over TCP
++          then comes with its data. Default is true.
+   - name: bdev_nvme_get_controllers
+     description: Get information about NVMe controllers.
+     params:
+diff --git a/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c b/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
+index 1728e41..2b328d9 100644
+--- a/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
++++ b/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
+@@ -2075,6 +2075,8 @@ test_ctrlr_get_default_ctrlr_opts(void)
+ 	CU_ASSERT(strlen(opts.src_addr) == 0);
+ 	CU_ASSERT(strlen(opts.src_svcid) == 0);
+ 	CU_ASSERT_EQUAL(opts.admin_timeout_ms, NVME_MAX_ADMIN_TIMEOUT_IN_SECS * 1000);
++	/* Evariops 0200 */
++	CU_ASSERT(opts.disable_sq_flow_control);
+ }
+ 
+ static void

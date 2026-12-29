@@ -89,13 +89,13 @@ is_set(const uint64_t *bitmap, uint64_t chunk)
 	return (bitmap[chunk / 64] & (1ULL << (chunk % 64))) != 0;
 }
 
-/* The chunk is in the live bitmap, or in the delta an epoch holds. */
+/* The chunk is in the live bitmap, the previous window, or the delta an epoch holds. */
 static bool
 is_tracked(uint64_t chunk)
 {
 	struct cbt_epoch *ep;
 
-	if (is_set(cbt0()->bitmap, chunk)) {
+	if (is_set(cbt0()->bitmap, chunk) || is_set(cbt0()->bitmap_prev, chunk)) {
 		return true;
 	}
 	TAILQ_FOREACH(ep, &cbt0()->epochs, link) {
@@ -393,10 +393,74 @@ run_epoch(void)
 	cbt_teardown();
 }
 
+/* A member leaves, and an epoch is opened for it if the raid's could not be: its delta is all
+ * the member misses, or is refused. */
+static void
+run_departure(void)
+{
+	const char *member = "6b1f30f2-4c1d-4e0e-9a55-0c5a1e1c2d3f";
+	const char *id = "e1";
+	int rc;
+
+	cbt_setup();
+	ut_faults_on();
+	rc = vbdev_cbt_auto_epoch_open("base", member);
+	ut_faults_off();
+	CU_ASSERT(rc == 0 || (rc == -ENOMEM && ut_fault_fired()));
+	CU_ASSERT(ut_host_write(&g_host, 5 * CHUNK, 1, 'a') == 0);
+	if (rc != 0) {
+		CU_ASSERT(bdev_cbt_epoch_open("cbt0", id, member, 1, NULL) == 0);
+	} else {
+		id = TAILQ_FIRST(&cbt0()->epochs)->epoch_id;
+	}
+	CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", id) == 0);
+	check_nothing_lost();
+	CU_ASSERT(vbdev_cbt_epoch_covers_member("cbt0", id, "base", member, 0) ==
+		  (ut_fault_fired() ? -ENODATA : 0));
+	cbt_teardown();
+}
+
+static void
+forgotten(void *ctx, int rc)
+{
+	*(int *)ctx = rc;
+}
+
+/* A rotation and a reset answer; one that fails forgets nothing. */
+static void
+run_forget(void)
+{
+	int rotated = -EINPROGRESS, reset = -EINPROGRESS;
+
+	cbt_setup();
+	CU_ASSERT(ut_host_write(&g_host, 3 * CHUNK, 1, 'n') == 0);
+	spdk_delay_us(CBT_ROTATE_MIN_INTERVAL_US);
+	ut_faults_on();
+	bdev_cbt_rotate("cbt0", forgotten, &rotated);
+	poll_threads();
+	check_nothing_lost();
+	bdev_cbt_reset("cbt0", forgotten, &reset);
+	poll_threads();
+	ut_faults_off();
+	CU_ASSERT(rotated == 0 || (rotated != -EINPROGRESS && ut_fault_fired()));
+	CU_ASSERT(reset == 0 || (reset != -EINPROGRESS && ut_fault_fired()));
+	if (reset != 0) {
+		check_nothing_lost();
+		bdev_cbt_reset("cbt0", forgotten, &reset);
+		poll_threads();
+		CU_ASSERT(reset == 0);
+	}
+	CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e1", "target", 1, NULL) == 0);
+	CU_ASSERT(cbt_popcount_bitmap(cbt0()) == 0);
+	cbt_teardown();
+}
+
 static void
 test_epoch(void)
 {
+	CU_ASSERT(ut_each_fault(run_forget) > 0);
 	CU_ASSERT(ut_each_fault(run_epoch) > 0);
+	CU_ASSERT(ut_each_fault(run_departure) > 0);
 }
 
 /* ── Growth ────────────────────────────────────────────────────────── */

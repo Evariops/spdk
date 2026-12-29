@@ -1,0 +1,370 @@
+diff --git a/lib/nvme/nvme_ctrlr.c b/lib/nvme/nvme_ctrlr.c
+index 2c38f4a..a39dc93 100644
+--- a/lib/nvme/nvme_ctrlr.c
++++ b/lib/nvme/nvme_ctrlr.c
+@@ -1301,6 +1301,10 @@ nvme_ctrlr_shutdown_async(struct spdk_nvme_ctrlr *ctrlr,
+ 		return;
+ 	}
+ 
++	/* Evariops 0173: the wait for these answers has an end too. A target that hangs, or has
++	 * vanished, gives none. */
++	ctx->shutdown_start_tsc = spdk_get_ticks();
++	ctx->shutdown_timeout_ms = 5000;
+ 	ctx->state = NVME_CTRLR_DETACH_SET_CC;
+ 	rc = nvme_ctrlr_get_cc_async(ctrlr, nvme_ctrlr_shutdown_get_cc_done, ctx);
+ 	if (rc != 0) {
+@@ -1337,7 +1341,7 @@ nvme_ctrlr_shutdown_poll_async(struct spdk_nvme_ctrlr *ctrlr,
+ 	case NVME_CTRLR_DETACH_GET_CSTS:
+ 		/* We're still waiting for the register operation to complete */
+ 		spdk_nvme_qpair_process_completions(ctrlr->adminq, 0);
+-		return -EAGAIN;
++		break;
+ 
+ 	case NVME_CTRLR_DETACH_CHECK_CSTS:
+ 		ctx->state = NVME_CTRLR_DETACH_GET_CSTS;
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index 598f849..64528ba 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -2084,6 +2084,8 @@ bdev_nvme_change_adminq_poll_period(struct nvme_ctrlr *nvme_ctrlr, uint64_t new_
+ 					  nvme_ctrlr, new_period_us);
+ }
+ 
++static void bdev_nvme_destruct_abort_io(struct nvme_ctrlr *nvme_ctrlr);
++
+ static int
+ bdev_nvme_poll_adminq(void *arg)
+ {
+@@ -2093,6 +2095,10 @@ bdev_nvme_poll_adminq(void *arg)
+ 
+ 	assert(nvme_ctrlr != NULL);
+ 
++	if (spdk_unlikely(nvme_ctrlr->abort_io_tsc != 0)) {
++		bdev_nvme_destruct_abort_io(nvme_ctrlr);
++	}
++
+ 	rc = spdk_nvme_ctrlr_process_admin_completions(nvme_ctrlr->ctrlr);
+ 	if (rc < 0) {
+ 		disconnected_cb = nvme_ctrlr->disconnected_cb;
+@@ -6382,6 +6388,29 @@ attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+ 	free(name);
+ }
+ 
++static void
++bdev_nvme_destruct_abort_io_done(struct nvme_ctrlr *nvme_ctrlr, void *ctx, int status)
++{
++}
++
++/* Evariops 0173: the bdevs of a deleted controller go once their I/O has ended. A target that
++ * hangs, or has vanished, never ends it, and nothing resets a deleted controller. */
++static void
++bdev_nvme_destruct_abort_io(struct nvme_ctrlr *nvme_ctrlr)
++{
++	/* A reset has aborted it already. Without a reference, no bdev is left. */
++	if (spdk_get_ticks() < nvme_ctrlr->abort_io_tsc || nvme_ctrlr->resetting ||
++	    nvme_ctrlr->ref == 0) {
++		return;
++	}
++
++	NVME_CTRLR_WARNLOG(nvme_ctrlr, "deleted, and its I/O does not end: aborted\n");
++	nvme_ctrlr->abort_io_tsc = 0;
++	spdk_nvme_ctrlr_fail(nvme_ctrlr->ctrlr);
++	nvme_ctrlr_for_each_channel(nvme_ctrlr, bdev_nvme_reset_destroy_qpair, NULL,
++				    bdev_nvme_destruct_abort_io_done);
++}
++
+ static int
+ bdev_nvme_start_ctrlr_destruct(struct nvme_ctrlr *nvme_ctrlr, bool hotplug)
+ {
+@@ -6427,6 +6456,11 @@ bdev_nvme_start_ctrlr_destruct(struct nvme_ctrlr *nvme_ctrlr, bool hotplug)
+ 
+ 	NVME_CTRLR_INFOLOG(nvme_ctrlr, "destructing ctrlr\n");
+ 	nvme_ctrlr->destruct = true;
++	/* Evariops 0173: three seconds for what is in flight: a slow disk needs some. Over TCP:
++	 * elsewhere the target has our buffers, and would write to them. */
++	if (nvme_ctrlr->active_path_id->trid.trtype == SPDK_NVME_TRANSPORT_TCP) {
++		nvme_ctrlr->abort_io_tsc = spdk_get_ticks() + 3 * spdk_get_ticks_hz();
++	}
+ 	/* Evariops 0028/0029: record the lifecycle state at delete time. A delete
+ 	 * landing mid-reset defers its destruct until the reset puts its ref, and
+ 	 * whoever completes it later has to be traceable back to here. */
+diff --git a/module/bdev/nvme/bdev_nvme.h b/module/bdev/nvme/bdev_nvme.h
+index a62cf2a..9801fc4 100644
+--- a/module/bdev/nvme/bdev_nvme.h
++++ b/module/bdev/nvme/bdev_nvme.h
+@@ -180,6 +180,8 @@ struct nvme_ctrlr {
+ 	struct spdk_nvme_detach_ctx		*detach_ctx;
+ 
+ 	uint64_t				reset_start_tsc;
++	/* Evariops 0173: when the I/O of a deleted controller is aborted; 0 for never. */
++	uint64_t				abort_io_tsc;
+ 	struct spdk_poller			*reconnect_delay_timer;
+ 
+ 	nvme_ctrlr_disconnected_cb		disconnected_cb;
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index e8f4da0..84e6ca1 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -349,6 +349,7 @@ struct spdk_nvme_qpair {
+ 	struct spdk_nvme_ctrlr		*ctrlr;
+ 	uint8_t				failure_reason;
+ 	bool				is_connected;
++	bool				hangs;
+ 	bool				in_completion_context;
+ 	bool				delete_after_completion_context;
+ 	TAILQ_HEAD(, ut_nvme_req)	outstanding_reqs;
+@@ -1310,6 +1311,10 @@ spdk_nvme_qpair_process_completions(struct spdk_nvme_qpair *qpair,
+ 		return -ENXIO;
+ 	}
+ 
++	if (qpair->hangs) {
++		return 0;
++	}
++
+ 	qpair->in_completion_context = true;
+ 
+ 	TAILQ_FOREACH_SAFE(req, &qpair->outstanding_reqs, tailq, tmp) {
+@@ -1336,6 +1341,7 @@ spdk_nvme_poll_group_process_completions(struct spdk_nvme_poll_group *group,
+ 		spdk_nvme_disconnected_qpair_cb disconnected_qpair_cb)
+ {
+ 	struct spdk_nvme_qpair *qpair, *tmp_qpair;
++	struct ut_nvme_req *req;
+ 	int64_t local_completions = 0, error_reason = 0, num_completions = 0;
+ 
+ 	SPDK_CU_ASSERT_FATAL(completions_per_qpair == 0);
+@@ -1345,6 +1351,13 @@ spdk_nvme_poll_group_process_completions(struct spdk_nvme_poll_group *group,
+ 	}
+ 
+ 	TAILQ_FOREACH_SAFE(qpair, &group->disconnected_qpairs, poll_group_tailq, tmp_qpair) {
++		while ((req = TAILQ_FIRST(&qpair->outstanding_reqs)) != NULL) {
++			TAILQ_REMOVE(&qpair->outstanding_reqs, req, tailq);
++			qpair->num_outstanding_reqs--;
++			req->cpl.status.sc = SPDK_NVME_SC_ABORTED_SQ_DELETION;
++			req->cb_fn(req->cb_arg, &req->cpl);
++			free(req);
++		}
+ 		disconnected_qpair_cb(qpair, group->ctx);
+ 	}
+ 
+@@ -1410,11 +1423,18 @@ spdk_bdev_register(struct spdk_bdev *bdev)
+ 	return g_ut_register_bdev_status;
+ }
+ 
++/* Evariops 0173: like the bdev layer, to which an I/O holds a bdev that goes. */
++static bool g_ut_unregister_waits;
++
+ void
+ spdk_bdev_unregister(struct spdk_bdev *bdev, spdk_bdev_unregister_cb cb_fn, void *cb_arg)
+ {
+ 	int rc;
+ 
++	if (g_ut_unregister_waits) {
++		return;
++	}
++
+ 	rc = bdev->fn_table->destruct(bdev->ctxt);
+ 
+ 	if (bdev == g_ut_registered_bdev) {
+@@ -8779,6 +8799,129 @@ test_io_timeout_over_local_reads_no_register(void)
+ 	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
+ }
+ 
++/* Evariops 0173: the target of a deleted controller hangs. */
++static void
++test_delete_ctrlr_whose_target_hangs(void)
++{
++	struct spdk_bdev_nvme_path_id path1 = {}, path2 = {};
++	struct spdk_bdev_nvme_ctrlr_opts bdev_opts = {};
++	struct spdk_nvme_ctrlr_opts opts = {.hostnqn = UT_HOSTNQN};
++	struct spdk_nvme_ctrlr *ctrlr1, *ctrlr2;
++	struct nvme_ctrlr *nvme_ctrlr;
++	struct spdk_nvme_transport_id *trid;
++	struct nvme_bdev *nbdev;
++	struct spdk_bdev_io *write_io;
++	struct spdk_io_channel *ch;
++	struct spdk_uuid uuid = { .u.raw = { 0x1 } };
++	const char *attached_names[UT_ATTACHED_NAMES_MAX] = {};
++	enum { TCP, LOCAL, RESETTING, MULTIPATH, CASES } i;
++
++	spdk_bdev_nvme_get_default_ctrlr_opts(&bdev_opts);
++	bdev_opts.multipath = true;
++	ut_init_trid(&path1.trid);
++	ut_init_trid2(&path2.trid);
++	g_ut_attach_ctrlr_status = 0;
++	g_ut_attach_bdev_count = 1;
++	g_opts.bdev_retry_count = 3;
++
++	for (i = TCP; i < CASES; i++) {
++		set_thread(0);
++		ctrlr1 = ut_attach_ctrlr(&path1.trid, 1, true, true);
++		SPDK_CU_ASSERT_FATAL(ctrlr1 != NULL);
++		ctrlr1->ns[0].uuid = &uuid;
++		CU_ASSERT(spdk_bdev_nvme_create(&path1.trid, "nvme0", attached_names,
++						UT_ATTACHED_NAMES_MAX, attach_ctrlr_done, NULL,
++						&opts, &bdev_opts) == 0);
++		ut_complete_async_attach();
++		if (i == MULTIPATH) {
++			ctrlr2 = ut_attach_ctrlr(&path2.trid, 1, true, true);
++			SPDK_CU_ASSERT_FATAL(ctrlr2 != NULL);
++			ctrlr2->ns[0].uuid = &uuid;
++			CU_ASSERT(spdk_bdev_nvme_create(&path2.trid, "nvme0", attached_names,
++							UT_ATTACHED_NAMES_MAX, attach_ctrlr_done,
++							NULL, &opts, &bdev_opts) == 0);
++			ut_complete_async_attach();
++		}
++		nbdev = nvme_bdev_ctrlr_get_bdev(nvme_bdev_ctrlr_get_by_name("nvme0"), 1);
++		SPDK_CU_ASSERT_FATAL(nbdev != NULL);
++		nvme_ctrlr = nvme_bdev_ctrlr_get_ctrlr(nbdev->nbdev_ctrlr, &path1.trid,
++						       opts.hostnqn);
++		SPDK_CU_ASSERT_FATAL(nvme_ctrlr != NULL);
++		trid = &nvme_ctrlr->active_path_id->trid;
++
++		set_thread(1);
++		ch = spdk_get_io_channel(nbdev);
++		SPDK_CU_ASSERT_FATAL(ch != NULL);
++		write_io = ut_alloc_bdev_io(SPDK_BDEV_IO_TYPE_WRITE, nbdev, ch);
++		ut_bdev_io_set_buf(write_io);
++		write_io->internal.f.in_submit_request = true;
++		TAILQ_FIRST(&ctrlr1->active_io_qpairs)->hangs = true;
++		bdev_nvme_submit_request(ch, write_io);
++
++		set_thread(0);
++		if (i == LOCAL) {
++			trid->trtype = SPDK_NVME_TRANSPORT_CUSTOM_FABRICS;
++		}
++		path1.trid = *trid;
++		g_ut_unregister_waits = i != MULTIPATH;
++		CU_ASSERT(spdk_bdev_nvme_delete("nvme0", &path1, NULL, NULL) == 0);
++		nvme_ctrlr->resetting = i == RESETTING;
++		ut_init_trid(&path1.trid);
++
++		/* A target that is only slow has the time to complete it. */
++		spdk_delay_us(2999999);
++		poll_threads();
++		if (i == MULTIPATH) {
++			/* it was aborted at once, and went to the other path */
++			CU_ASSERT(write_io->internal.f.in_submit_request == false);
++			CU_ASSERT(write_io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
++		} else {
++			CU_ASSERT(write_io->internal.f.in_submit_request == true);
++			spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
++			poll_threads();
++		}
++		switch (i) {
++		case LOCAL:
++			/* its target has the buffer: as long as it takes */
++			CU_ASSERT(write_io->internal.f.in_submit_request == true);
++			CU_ASSERT(ctrlr1->is_failed == false);
++			TAILQ_FIRST(&ctrlr1->active_io_qpairs)->hangs = false;
++			poll_threads();
++			CU_ASSERT(write_io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
++			break;
++		case RESETTING:
++			/* what a reset does is not disturbed */
++			CU_ASSERT(write_io->internal.f.in_submit_request == true);
++			nvme_ctrlr->resetting = false;
++			spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
++			poll_threads();
++		/* fallthrough */
++		case TCP:
++			CU_ASSERT(write_io->internal.status == SPDK_BDEV_IO_STATUS_NVME_ERROR);
++			CU_ASSERT(ctrlr1->is_failed == true);
++			break;
++		default:
++			break;
++		}
++		CU_ASSERT(write_io->internal.f.in_submit_request == false);
++
++		set_thread(1);
++		spdk_put_io_channel(ch);
++		free(write_io);
++		poll_threads();
++		set_thread(0);
++		if (g_ut_unregister_waits) {
++			g_ut_unregister_waits = false;
++			spdk_bdev_unregister(&nbdev->disk, NULL, NULL);
++		} else {
++			CU_ASSERT(spdk_bdev_nvme_delete("nvme0", &g_any_path, NULL, NULL) == 0);
++		}
++		ut_complete_async_delete();
++		CU_ASSERT(nvme_bdev_ctrlr_get_by_name("nvme0") == NULL);
++	}
++	g_opts.bdev_retry_count = 0;
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -8838,6 +8981,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_bdev_ctrlr_op_rpc);
+ 	CU_ADD_TEST(suite, test_disable_enable_ctrlr);
+ 	CU_ADD_TEST(suite, test_delete_ctrlr_done);
++	CU_ADD_TEST(suite, test_delete_ctrlr_whose_target_hangs);
+ 	CU_ADD_TEST(suite, test_ns_remove_during_reset);
+ 	CU_ADD_TEST(suite, test_io_path_is_current);
+ 	CU_ADD_TEST(suite, test_bdev_reset_abort_io);
+diff --git a/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c b/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
+index 0a1aca6..1728e41 100644
+--- a/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
++++ b/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
+@@ -177,6 +177,9 @@ nvme_transport_ctrlr_set_reg_8_async(struct spdk_nvme_ctrlr *ctrlr, uint32_t off
+ 	return 0;
+ }
+ 
++/* Evariops 0173: how many reads are answered before the target hangs. */
++static int g_ut_reg_4_answers = INT_MAX;
++
+ int
+ nvme_transport_ctrlr_get_reg_4_async(struct spdk_nvme_ctrlr *ctrlr, uint32_t offset,
+ 				     spdk_nvme_reg_cb cb_fn, void *cb_arg)
+@@ -184,6 +187,11 @@ nvme_transport_ctrlr_get_reg_4_async(struct spdk_nvme_ctrlr *ctrlr, uint32_t off
+ 	struct spdk_nvme_cpl cpl = {};
+ 	uint32_t value;
+ 
++	if (g_ut_reg_4_answers == 0) {
++		return 0;
++	}
++	g_ut_reg_4_answers--;
++
+ 	cpl.status.sct = SPDK_NVME_SCT_GENERIC;
+ 	cpl.status.sc = SPDK_NVME_SC_SUCCESS;
+ 
+@@ -3962,6 +3970,30 @@ test_nvme_ctrlr_disable(void)
+ 	nvme_ctrlr_destruct(&ctrlr);
+ }
+ 
++/* Evariops 0173: the shutdown of a controller whose target answers no more has an end. */
++static void
++test_nvme_ctrlr_destruct_unanswered(void)
++{
++	const uint32_t timeout_us[] = { 5000000, 10000000 };	/* of CC, then of CSTS */
++	uint32_t i;
++
++	for (i = 0; i < SPDK_COUNTOF(timeout_us); i++) {
++		DECLARE_AND_CONSTRUCT_CTRLR();
++		struct nvme_ctrlr_detach_ctx ctx = { .ctrlr = &ctrlr };
++
++		memset(&g_ut_nvme_regs, 0, sizeof(g_ut_nvme_regs));
++		SPDK_CU_ASSERT_FATAL(nvme_ctrlr_construct(&ctrlr) == 0);
++		g_ut_reg_4_answers = i;
++		nvme_ctrlr_destruct_async(&ctrlr, &ctx);
++		CU_ASSERT(nvme_ctrlr_destruct_poll_async(&ctrlr, &ctx) == -EAGAIN);
++		spdk_delay_us(timeout_us[i] - 1000);
++		CU_ASSERT(nvme_ctrlr_destruct_poll_async(&ctrlr, &ctx) == -EAGAIN);
++		spdk_delay_us(1000);
++		CU_ASSERT(nvme_ctrlr_destruct_poll_async(&ctrlr, &ctx) == 0);
++	}
++	g_ut_reg_4_answers = INT_MAX;
++}
++
+ static void
+ test_nvme_numa_id(void)
+ {
+@@ -4084,6 +4116,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_nvme_ctrlr_get_memory_domains);
+ 	CU_ADD_TEST(suite, test_nvme_transport_ctrlr_ready);
+ 	CU_ADD_TEST(suite, test_nvme_ctrlr_disable);
++	CU_ADD_TEST(suite, test_nvme_ctrlr_destruct_unanswered);
+ 	CU_ADD_TEST(suite, test_nvme_numa_id);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);

@@ -8,6 +8,7 @@ tests run in an image build. It is the debug build with the sanitizers, so a sto
 check too: clean exit, no report, no leak.
 """
 
+import contextlib
 import ctypes
 import errno
 import itertools
@@ -24,7 +25,9 @@ import unittest
 import uuid
 
 TGT = os.environ.get("STACK_TGT", "build/bin/spdk_tgt")
-CORES = os.environ.get("STACK_CORES", "0x1")
+REACTORS = int(os.environ.get("STACK_CORES", "0x1"), 16).bit_count()
+# One of the tests that run side by side (see run.py)
+SLOT = int(os.environ.get("STACK_SLOT", "0"))
 # One line per RPC, for the contract (see run.py): what was asked, and whether it was done.
 CALLS = os.environ.get("STACK_CALLS")
 
@@ -39,7 +42,9 @@ REPORTS = ("ERROR: AddressSanitizer", "ERROR: LeakSanitizer", "runtime error:", 
 
 
 PR_SET_PDEATHSIG = 1
-LIBC = ctypes.CDLL(None)
+# The same number on every architecture
+IO_URING_SETUP = 425
+LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 def die_with_the_test():
@@ -111,8 +116,18 @@ class Rpc:
         return self.wait(self.send(method, params or None), timeout)
 
 
+def cores(n):
+    """The mask of the nth target. A reactor never sleeps: two on one core answer each other a time
+    slice later, some milliseconds, whatever they do."""
+    cpus = sorted(os.sched_getaffinity(0))
+    return sum({1 << cpus[((SLOT + n) * REACTORS + i) % len(cpus)] for i in range(REACTORS)})
+
+
 class Target:
+    started = itertools.count()
+
     def __init__(self, workdir, name="tgt"):
+        self.cores = cores(next(Target.started))
         self.dir = workdir
         self.name = name
         self.sock = os.path.join(workdir, name + ".sock")
@@ -124,7 +139,7 @@ class Target:
     def start(self):
         with open(self.log, "ab") as log:
             self.proc = subprocess.Popen(
-                [TGT, "--no-huge", "-s", "1024", "-m", CORES, "-r", self.sock,
+                [TGT, "--no-huge", "-s", "1024", "-m", hex(self.cores), "-r", self.sock,
                  "--num-trace-entries", "0", "--disable-cpumask-locks"],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=self.dir,
                 preexec_fn=die_with_the_test)
@@ -160,6 +175,15 @@ class Target:
         self.proc.send_signal(signal.SIGKILL)
         self.proc.wait()
         self._gone()
+
+    @contextlib.contextmanager
+    def hung(self):
+        """Its connections are up, and nobody answers."""
+        self.proc.send_signal(signal.SIGSTOP)
+        try:
+            yield
+        finally:
+            self.proc.send_signal(signal.SIGCONT)
 
     def stop(self):
         """An orderly stop. The sanitizers have their say on the way out."""
@@ -215,6 +239,16 @@ class Disk:
         fd = os.open(self.path, os.O_RDONLY)
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         os.close(fd)
+
+
+def io_uring():
+    """Whether the kernel gives rings here. Docker's seccomp profile refuses them, in an image build
+    too: local-functional sets STACK_IO_URING, for a test that must have them."""
+    if os.environ.get("STACK_IO_URING"):
+        return True
+    ctypes.set_errno(0)
+    LIBC.syscall(IO_URING_SETUP, 0, None)
+    return ctypes.get_errno() not in (errno.EPERM, errno.ENOSYS)
 
 
 def free_port():

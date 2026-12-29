@@ -1,0 +1,227 @@
+diff --git a/module/bdev/uring/bdev_uring.c b/module/bdev/uring/bdev_uring.c
+index c7ce764..3c2e715 100644
+--- a/module/bdev/uring/bdev_uring.c
++++ b/module/bdev/uring/bdev_uring.c
+@@ -5,6 +5,8 @@
+ 
+ #include "bdev_uring.h"
+ 
++#include <linux/falloc.h>
++
+ #include "spdk/stdinc.h"
+ #include "spdk/config.h"
+ #include "spdk/barrier.h"
+@@ -83,6 +85,8 @@ struct bdev_uring_task {
+ 	uint64_t			zc_done;
+ 	/* The first error of an operation, one not to be tried again rather than -EAGAIN. */
+ 	int32_t				zc_error;
++	/* Evariops 0170: the fallocate mode of a write zeroes or an unmap. */
++	int32_t				zeroing;
+ };
+ 
+ struct bdev_uring {
+@@ -95,6 +99,10 @@ struct bdev_uring {
+ 	bool			hot_remove_in_progress;
+ 	/* Evariops 0084: flushes submitted, for bdev_get_bdevs. */
+ 	uint64_t		flushes;
++	/* Evariops 0170: what the file or the device takes, and the modes it has refused since. */
++	bool			write_zeroes;
++	bool			unmap;
++	int			zeroing_refused;
+ };
+ 
+ static int bdev_uring_init(void);
+@@ -327,36 +335,119 @@ bdev_uring_flush(struct bdev_uring *uring, struct spdk_io_channel *ch,
+ 	return 0;
+ }
+ 
+-/* Evariops 0084: a device with a volatile write cache says "write back" in sysfs. A file, or a
+- * device whose cache cannot be read, counts as having one: a flush then costs a syscall, and
+- * an acknowledged write is never left in a cache nobody flushes. */
++/* An attribute of the queue of a block device; false: a file, or it does not say. */
+ static bool
+-bdev_uring_has_volatile_cache(int fd)
++bdev_uring_queue_attribute(int fd, const char *name, char *value, int size)
+ {
+ 	struct stat st;
+-	char path[96], state[32] = "";
++	char path[96];
+ 	FILE *f;
+ 
+ 	if (fstat(fd, &st) != 0 || !S_ISBLK(st.st_mode)) {
+-		return true;
++		return false;
+ 	}
+-	snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/queue/write_cache",
+-		 major(st.st_rdev), minor(st.st_rdev));
++	snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/queue/%s",
++		 major(st.st_rdev), minor(st.st_rdev), name);
+ 	f = fopen(path, "r");
+ 	if (f == NULL) {
+ 		/* A partition has no queue of its own: its disk's. */
+-		snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/../queue/write_cache",
+-			 major(st.st_rdev), minor(st.st_rdev));
++		snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/../queue/%s",
++			 major(st.st_rdev), minor(st.st_rdev), name);
+ 		f = fopen(path, "r");
+ 	}
+ 	if (f == NULL) {
+-		return true;
++		return false;
+ 	}
+-	if (fgets(state, sizeof(state), f) == NULL) {
+-		state[0] = '\0';
++	if (fgets(value, size, f) == NULL) {
++		value[0] = '\0';
+ 	}
+ 	fclose(f);
+-	return strncmp(state, "write through", strlen("write through")) != 0;
++	return true;
++}
++
++/* Evariops 0084: a device with a volatile write cache says "write back" in sysfs. A file, or a
++ * device whose cache cannot be read, counts as having one: a flush then costs a syscall, and
++ * an acknowledged write is never left in a cache nobody flushes. */
++static bool
++bdev_uring_has_volatile_cache(int fd)
++{
++	char state[32];
++
++	return !bdev_uring_queue_attribute(fd, "write_cache", state, sizeof(state)) ||
++	       strncmp(state, "write through", strlen("write through")) != 0;
++}
++
++/* Evariops 0170: zeroes are written, and blocks given back, by the device or the filesystem, with
++ * no data sent. Both modes read as zeroes afterwards, whatever a discard leaves on the drive: the
++ * legs of a raid stay equal. */
++#define URING_ZERO_RANGE	(FALLOC_FL_KEEP_SIZE | FALLOC_FL_ZERO_RANGE)
++#define URING_PUNCH_HOLE	(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE)
++
++static void
++bdev_uring_detect_zeroing(struct bdev_uring *uring, uint64_t size)
++{
++	char zeroes[32], discard[32];
++
++	if (uring->bdev.zoned) {
++		return;
++	}
++	if (bdev_uring_queue_attribute(uring->fd, "write_zeroes_max_bytes", zeroes, sizeof(zeroes))) {
++		/* 0: the kernel would write the zeroes itself, as the bdev layer does. */
++		uring->write_zeroes = strtoull(zeroes, NULL, 10) > 0;
++		uring->unmap = uring->write_zeroes &&
++			       bdev_uring_queue_attribute(uring->fd, "discard_max_bytes", discard,
++					       sizeof(discard)) &&
++			       strtoull(discard, NULL, 10) > 0;
++	} else {
++		/* A hole past the end of a file changes nothing; a block device has nothing there,
++		 * and refuses. */
++		uring->write_zeroes = fallocate(uring->fd, URING_PUNCH_HOLE, size,
++						uring->bdev.blocklen) == 0;
++		uring->unmap = uring->write_zeroes;
++	}
++}
++
++static int
++bdev_uring_zero(struct bdev_uring *uring, struct spdk_io_channel *ch, struct bdev_uring_task *uring_task,
++		int mode, uint64_t offset, uint64_t nbytes)
++{
++	struct bdev_uring_io_channel *uring_ch = spdk_io_channel_get_ctx(ch);
++	struct bdev_uring_group_channel *group_ch = uring_ch->group_ch;
++	struct io_uring_sqe *sqe;
++
++	sqe = io_uring_get_sqe(&group_ch->uring);
++	if (!sqe) {
++		URING_DEBUGLOG(uring, "get sqe failed as out of resource\n");
++		return -ENOMEM;
++	}
++
++	if (__atomic_load_n(&uring->zeroing_refused, __ATOMIC_RELAXED) == mode) {
++		mode = mode == URING_ZERO_RANGE ? URING_PUNCH_HOLE : URING_ZERO_RANGE;
++	}
++	io_uring_prep_fallocate(sqe, uring->fd, mode, offset, nbytes);
++	io_uring_sqe_set_data(sqe, uring_task);
++	uring_task->len = 0;
++	uring_task->zeroing = mode;
++	uring_task->ch = uring_ch;
++
++	group_ch->io_pending++;
++	return 0;
++}
++
++/* The file or the device does not take the mode, or no more: tmpfs has no ZERO_RANGE, and a drive
++ * may refuse what it announced. The I/O is tried again with the other, unless that was refused
++ * before. */
++static enum spdk_bdev_io_status
++bdev_uring_zeroing_refused(struct bdev_uring *uring, int mode)
++{
++	int none = 0;
++
++	if (__atomic_compare_exchange_n(&uring->zeroing_refused, &none, mode, false,
++					__ATOMIC_RELAXED, __ATOMIC_RELAXED) || none == mode) {
++		return SPDK_BDEV_IO_STATUS_NOMEM;
++	}
++	URING_ERRLOG(uring, "neither ZERO_RANGE nor PUNCH_HOLE is supported\n");
++	return SPDK_BDEV_IO_STATUS_FAILED;
+ }
+ 
+ static int
+@@ -426,7 +517,11 @@ bdev_uring_reap(struct bdev_uring_group_channel *group_ch, int max)
+ 		uring_task = (struct bdev_uring_task *)cqe->user_data;
+ 		bdev_io = spdk_bdev_io_from_ctx(uring_task);
+ 		rc = cqe->res;
+-		if (spdk_unlikely(rc != (signed)uring_task->len)) {
++		if (spdk_unlikely(rc == -EOPNOTSUPP && (bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP ||
++							bdev_io->type == SPDK_BDEV_IO_TYPE_WRITE_ZEROES))) {
++			status = bdev_uring_zeroing_refused(uring_from_bdev(bdev_io->bdev),
++							    uring_task->zeroing);
++		} else if (spdk_unlikely(rc != (signed)uring_task->len)) {
+ 			status = bdev_uring_io_error(uring_from_bdev(bdev_io->bdev), group_ch, rc);
+ 		} else {
+ 			status = SPDK_BDEV_IO_STATUS_SUCCESS;
+@@ -896,6 +991,18 @@ _bdev_uring_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev
+ 			spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_NOMEM);
+ 		}
+ 		return 0;
++	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
++	case SPDK_BDEV_IO_TYPE_UNMAP:
++		/* Evariops 0170 */
++		if (bdev_uring_zero(uring_from_bdev(bdev_io->bdev), ch,
++				    (struct bdev_uring_task *)bdev_io->driver_ctx,
++				    bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP ? URING_PUNCH_HOLE :
++				    URING_ZERO_RANGE,
++				    bdev_io->u.bdev.offset_blocks * bdev_io->bdev->blocklen,
++				    bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen) == -ENOMEM) {
++			spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_NOMEM);
++		}
++		return 0;
+ 	default:
+ 		return -1;
+ 	}
+@@ -912,6 +1019,8 @@ bdev_uring_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_
+ static bool
+ bdev_uring_io_type_supported(void *ctx, enum spdk_bdev_io_type io_type)
+ {
++	struct bdev_uring *uring = ctx;
++
+ 	switch (io_type) {
+ #ifdef SPDK_CONFIG_URING_ZNS
+ 	case SPDK_BDEV_IO_TYPE_GET_ZONE_INFO:
+@@ -921,6 +1030,10 @@ bdev_uring_io_type_supported(void *ctx, enum spdk_bdev_io_type io_type)
+ 	case SPDK_BDEV_IO_TYPE_WRITE:
+ 	case SPDK_BDEV_IO_TYPE_FLUSH:	/* Evariops 0084 */
+ 		return true;
++	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:	/* Evariops 0170 */
++		return uring->write_zeroes;
++	case SPDK_BDEV_IO_TYPE_UNMAP:
++		return uring->unmap;
+ 	default:
+ 		return false;
+ 	}
+@@ -1160,6 +1273,7 @@ create_uring_bdev(const struct bdev_uring_opts *opts)
+ 
+ 	uring->bdev.blockcnt = bdev_size / uring->bdev.blocklen;
+ 	uring->bdev.ctxt = uring;
++	bdev_uring_detect_zeroing(uring, bdev_size);
+ 
+ 	uring->bdev.fn_table = &uring_fn_table;
+ 

@@ -1,0 +1,147 @@
+diff --git a/lib/nvme/nvme_ctrlr.c b/lib/nvme/nvme_ctrlr.c
+index 197df0d..2c38f4a 100644
+--- a/lib/nvme/nvme_ctrlr.c
++++ b/lib/nvme/nvme_ctrlr.c
+@@ -3381,6 +3381,7 @@ nvme_ctrlr_set_keep_alive_timeout_done(void *arg, const struct spdk_nvme_cpl *cp
+ 
+ 		/* Schedule the first Keep Alive to be sent as soon as possible. */
+ 		ctrlr->next_keep_alive_tick = spdk_get_ticks();
++		ctrlr->keep_alives_unanswered = 0;
+ 	}
+ 
+ 	if (spdk_nvme_ctrlr_is_discovery(ctrlr)) {
+@@ -5177,7 +5178,9 @@ nvme_ctrlr_submit_admin_request(struct spdk_nvme_ctrlr *ctrlr,
+ static void
+ nvme_keep_alive_completion(void *cb_ctx, const struct spdk_nvme_cpl *cpl)
+ {
+-	/* Do nothing */
++	struct spdk_nvme_ctrlr *ctrlr = cb_ctx;
++
++	ctrlr->keep_alives_unanswered = 0;
+ }
+ 
+ /*
+@@ -5197,7 +5200,20 @@ nvme_ctrlr_keep_alive(struct spdk_nvme_ctrlr *ctrlr)
+ 		return rc;
+ 	}
+ 
+-	req = nvme_allocate_request_null(ctrlr->adminq, nvme_keep_alive_completion, NULL);
++	/* Evariops 0172: two in a row without an answer, a whole keep-alive timeout: the target
++	 * hangs or has vanished, and its I/O would wait for ever. Counted, not timed: a thread that
++	 * was late itself reads the answer before the next one is due. Not on PCIe, where processes
++	 * share the queue, nor over LOCAL, whose target is this process: a reset waits for it. */
++	if (ctrlr->keep_alives_unanswered >= 2 && spdk_nvme_ctrlr_is_fabrics(ctrlr) &&
++	    ctrlr->trid.trtype != SPDK_NVME_TRANSPORT_CUSTOM_FABRICS) {
++		NVME_CTRLR_ERRLOG(ctrlr, "no answer to Keep Alive in %u ms\n",
++				  ctrlr->opts.keep_alive_timeout_ms);
++		ctrlr->keep_alives_unanswered = 0;
++		ctrlr->next_keep_alive_tick = now + ctrlr->keep_alive_interval_ticks;
++		return -ENXIO;
++	}
++
++	req = nvme_allocate_request_null(ctrlr->adminq, nvme_keep_alive_completion, ctrlr);
+ 	if (req == NULL) {
+ 		return rc;
+ 	}
+@@ -5205,6 +5221,7 @@ nvme_ctrlr_keep_alive(struct spdk_nvme_ctrlr *ctrlr)
+ 	cmd = &req->cmd;
+ 	cmd->opc = SPDK_NVME_OPC_KEEP_ALIVE;
+ 
++	ctrlr->keep_alives_unanswered++;
+ 	rc = nvme_ctrlr_submit_admin_request(ctrlr, req);
+ 	if (rc != 0) {
+ 		NVME_CTRLR_ERRLOG(ctrlr, "Submitting Keep Alive failed\n");
+diff --git a/lib/nvme/nvme_internal.h b/lib/nvme/nvme_internal.h
+index fa2d9ab..8884112 100644
+--- a/lib/nvme/nvme_internal.h
++++ b/lib/nvme/nvme_internal.h
+@@ -1171,6 +1171,8 @@ struct spdk_nvme_ctrlr {
+ 
+ 	uint64_t			next_keep_alive_tick;
+ 	uint64_t			keep_alive_interval_ticks;
++	/* Evariops 0172: how many Keep Alives were sent since the last answer. */
++	uint32_t			keep_alives_unanswered;
+ 
+ 	TAILQ_ENTRY(spdk_nvme_ctrlr)	tailq;
+ 
+diff --git a/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c b/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
+index 10471e9..0a1aca6 100644
+--- a/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
++++ b/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
+@@ -355,7 +355,8 @@ spdk_nvme_ctrlr_cmd_get_feature(struct spdk_nvme_ctrlr *ctrlr, uint8_t feature,
+ int
+ nvme_qpair_submit_request(struct spdk_nvme_qpair *qpair, struct nvme_request *req)
+ {
+-	CU_ASSERT(req->cmd.opc == SPDK_NVME_OPC_ASYNC_EVENT_REQUEST);
++	CU_ASSERT(req->cmd.opc == SPDK_NVME_OPC_ASYNC_EVENT_REQUEST ||
++		  req->cmd.opc == SPDK_NVME_OPC_KEEP_ALIVE);
+ 	STAILQ_INSERT_HEAD(&qpair->free_req, req, stailq);
+ 
+ 	/*
+@@ -2720,6 +2721,58 @@ test_nvme_ctrlr_init_set_keep_alive_timeout(void)
+ 	nvme_ctrlr_destruct(&ctrlr);
+ }
+ 
++/* Evariops 0172: a target that answers no Keep Alive for the keep-alive timeout has failed. */
++static void
++test_nvme_ctrlr_keep_alive_unanswered(void)
++{
++	const enum spdk_nvme_transport_type spared[] = {
++		SPDK_NVME_TRANSPORT_PCIE, SPDK_NVME_TRANSPORT_CUSTOM_FABRICS
++	};
++	uint32_t i, j;
++	DECLARE_AND_CONSTRUCT_CTRLR();
++
++	SPDK_CU_ASSERT_FATAL(nvme_ctrlr_construct(&ctrlr) == 0);
++	ctrlr.trid.trtype = SPDK_NVME_TRANSPORT_TCP;
++	ctrlr.cdata.kas = 1;
++	ctrlr.opts.keep_alive_timeout_ms = 10000;
++	ctrlr.state = NVME_CTRLR_STATE_SET_KEEP_ALIVE_TIMEOUT;
++	ctrlr.keep_alives_unanswered = 2;	/* of the connection before this one */
++	fake_cpl.cdw0 = 10000;
++	CU_ASSERT(nvme_ctrlr_process_init(&ctrlr) == 0);
++	fake_cpl.cdw0 = 0;
++
++	/* The first one goes at once. The stub answers nothing: the test does. This thread is late
++	 * by a minute, and finds the answer when it is back. */
++	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 0);
++	spdk_delay_us(60000000);
++	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 0);
++	SPDK_CU_ASSERT_FATAL(req.cmd.opc == SPDK_NVME_OPC_KEEP_ALIVE);
++	req.cb_fn(req.cb_arg, &fake_cpl);
++
++	/* The next two are not answered: failed 10 s after the first of them, not before. */
++	for (i = 0; i < 2; i++) {
++		spdk_delay_us(5000000);
++		CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 0);
++	}
++	spdk_delay_us(4999999);
++	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 0);
++	spdk_delay_us(1);
++	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == -ENXIO);
++	/* Said once: who goes on polling finds a target that is back. */
++	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 0);
++
++	/* Neither a queue that processes share, nor a target of this process. */
++	for (j = 0; j < SPDK_COUNTOF(spared); j++) {
++		ctrlr.trid.trtype = spared[j];
++		for (i = 0; i < 4; i++) {
++			spdk_delay_us(5000000);
++			CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 0);
++		}
++	}
++
++	nvme_ctrlr_destruct(&ctrlr);
++}
++
+ static void
+ test_alloc_io_qpair_fail(void)
+ {
+@@ -4010,6 +4063,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_nvme_ctrlr_init_set_nvmf_ioccsz);
+ 	CU_ADD_TEST(suite, test_nvme_ctrlr_init_set_num_queues);
+ 	CU_ADD_TEST(suite, test_nvme_ctrlr_init_set_keep_alive_timeout);
++	CU_ADD_TEST(suite, test_nvme_ctrlr_keep_alive_unanswered);
+ 	CU_ADD_TEST(suite, test_alloc_io_qpair_fail);
+ 	CU_ADD_TEST(suite, test_nvme_ctrlr_add_remove_process);
+ 	CU_ADD_TEST(suite, test_nvme_ctrlr_set_arbitration_feature);

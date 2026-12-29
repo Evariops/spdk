@@ -76,6 +76,24 @@ class ZeroCopy(StackTest):
         self.assertEqual(received.count(bytes([OTHERS]) * 512), 0,
                          "the host received the data of another")
 
+    def test_a_read_does_not_wait_for_an_acknowledgement(self):
+        """One read at a time. The answer came after the end of the send of the data, which is
+        their acknowledgement by the host's TCP: a host that waits for the answer has nothing to
+        send with it, and puts it off by 40 ms (0178)."""
+        addr = own_address()
+        if addr is None:
+            self.skipTest("no address but the loopback: SPDK does not send without a copy")
+        tgt = self.target()
+        tgt.rpc("bdev_malloc_create", name="m", num_blocks=256, block_size=4096)
+        port, nqn = free_port(), "nqn.2026-12.io.evariops:read"
+        export(tgt, port, nqn, "m", addr=addr)
+        host = Host(port, nqn, addr=addr)
+        begin = time.monotonic()
+        for i in range(200):
+            host.read(i * 4096, 4096)
+        took = time.monotonic() - begin
+        self.assertLess(took, 2, "the reads waited: 5 s in all, 0.1 s if none does")
+
 
 if __name__ == "__main__":
     unittest.main()

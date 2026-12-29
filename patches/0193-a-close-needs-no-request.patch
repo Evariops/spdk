@@ -1,0 +1,97 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 883ade5..42a8429 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -11192,12 +11192,8 @@ blob_free_cluster_on_md_thread(struct spdk_blob *blob, uint32_t cluster_num, uin
+ /* START spdk_blob_close */
+ 
+ static void
+-blob_close_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++blob_close_ref(struct spdk_blob *blob)
+ {
+-	struct spdk_blob *blob = cb_arg;
+-
+-	/* Evariops 0091: closed whether or not its metadata could be written: the error is reported,
+-	 * and a blob on a device that is gone must not stay open for ever. */
+ 	blob->open_ref--;
+ 	if (blob->open_ref == 0) {
+ 		/*
+@@ -11212,7 +11208,14 @@ blob_close_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 		}
+ 		blob_free(blob);
+ 	}
++}
+ 
++static void
++blob_close_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	/* Evariops 0091: closed whether or not its metadata could be written: the error is reported,
++	 * and a blob on a device that is gone must not stay open for ever. */
++	blob_close_ref(cb_arg);
+ 	bs_sequence_finish(seq, bserrno);
+ }
+ 
+@@ -11235,6 +11238,18 @@ blob_close_esnap_done(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 	blob_persist(seq, blob, blob_close_cpl, blob);
+ }
+ 
++#define BLOB_CLOSE_RETRY_US	1000
++
++static int
++blob_close_again(void *arg)
++{
++	struct spdk_blob *blob = arg;
++
++	spdk_poller_unregister(&blob->close_poller);
++	spdk_blob_close(blob, blob->close_cb_fn, blob->close_cb_arg);
++	return SPDK_POLLER_BUSY;
++}
++
+ void
+ spdk_blob_close(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+@@ -11256,7 +11271,27 @@ spdk_blob_close(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_ar
+ 
+ 	seq = bs_sequence_start_bs(blob->bs->md_channel, &cpl);
+ 	if (!seq) {
+-		cb_fn(cb_arg, -ENOMEM);
++		/* Evariops 0193: the I/O of this thread has them all. A close with nothing to write
++		 * needs none, and what there is to write is for the last one, which waits. */
++		if (blob->open_ref > 1 ||
++		    (blob->state == SPDK_BLOB_STATE_CLEAN && TAILQ_EMPTY(&blob->persists_to_complete) &&
++		     !blob_is_esnap_clone(blob))) {
++			blob_close_ref(blob);
++			cb_fn(cb_arg, 0);
++			return;
++		}
++		assert(blob->close_poller == NULL);
++		blob->close_cb_fn = cb_fn;
++		blob->close_cb_arg = cb_arg;
++		blob->close_poller = SPDK_POLLER_REGISTER(blob_close_again, blob, BLOB_CLOSE_RETRY_US);
++		if (blob->close_poller == NULL) {
++			/* as when the device refuses it: closed, and the error is reported */
++			if (!blob_is_esnap_clone(blob)) {
++				blob->bs->replay_at_load = true;
++				blob_close_ref(blob);
++			}
++			cb_fn(cb_arg, -ENOMEM);
++		}
+ 		return;
+ 	}
+ 
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index 08b3373..6512d77 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -122,6 +122,11 @@ struct spdk_blob {
+ 
+ 	uint32_t	open_ref;
+ 
++	/* Evariops 0193: the last close, while it waits for a request to write the metadata with */
++	struct spdk_poller	*close_poller;
++	spdk_blob_op_complete	close_cb_fn;
++	void			*close_cb_arg;
++
+ 	spdk_blob_id	id;
+ 	spdk_blob_id	parent_id;
+ 

@@ -1,0 +1,67 @@
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index 64528ba..140568c 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -5128,14 +5128,10 @@ timeout_cb(void *cb_arg, struct spdk_nvme_ctrlr *ctrlr,
+ 	NVME_CTRLR_WARNLOG(nvme_ctrlr, "Warning: Detected a timeout. ctrlr:%p,qpair:%p,cid:%u\n", ctrlr,
+ 			   qpair, cid);
+ 
+-	/* Only try to read CSTS if it's a PCIe controller or we have a timeout on an I/O
+-	 * queue.  (Note: qpair == NULL when there's an admin cmd timeout.)  Otherwise we
+-	 * would submit another fabrics cmd on the admin queue to read CSTS and check for its
+-	 * completion recursively.
+-	 * Evariops 0090: nor over LOCAL, which refuses to wait for a register.
++	/* Evariops 0174: over fabrics a register is read by a command to the controller that does
++	 * not answer, and this reactor would do nothing else until it gives up.
+ 	 */
+-	if (nvme_ctrlr->active_path_id->trid.trtype == SPDK_NVME_TRANSPORT_PCIE ||
+-	    (qpair != NULL && !bdev_nvme_trid_is_local(&nvme_ctrlr->active_path_id->trid))) {
++	if (!spdk_nvme_trtype_is_fabrics(nvme_ctrlr->active_path_id->trid.trtype)) {
+ 		csts = spdk_nvme_ctrlr_get_regs_csts(ctrlr);
+ 		if (csts.bits.cfs) {
+ 			NVME_CTRLR_ERRLOG(nvme_ctrlr, "%s on qpair:%p, reset required\n",
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index 84e6ca1..71c51ef 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -8751,10 +8751,10 @@ test_discovery_over_local_is_refused(void)
+ 	CU_ASSERT(TAILQ_EMPTY(&g_discovery_ctxs));
+ }
+ 
+-/* An I/O timed out: the controller's status is read by a command to it, which the caller waits for.
+- * Not over LOCAL: its target runs on this reactor. */
++/* An I/O timed out. Over fabrics the controller's status is read by a command to it, which the
++ * reactor would wait for: the controller does not answer, or, over LOCAL, runs on this reactor. */
+ static void
+-test_io_timeout_over_local_reads_no_register(void)
++test_io_timeout_over_fabrics_reads_no_register(void)
+ {
+ 	struct spdk_bdev_nvme_path_id path = {};
+ 	struct spdk_bdev_nvme_ctrlr_opts bdev_opts = {};
+@@ -8782,12 +8782,13 @@ test_io_timeout_over_local_reads_no_register(void)
+ 
+ 	g_ut_csts_reads = 0;
+ 	timeout_cb(nvme_ctrlr, ctrlr, &qpair, 1);
+-	CU_ASSERT(g_ut_csts_reads == 1);
++	CU_ASSERT(g_ut_csts_reads == 0);
+ 
+ 	path.trid = nvme_ctrlr->active_path_id->trid;
+-	nvme_ctrlr->active_path_id->trid.trtype = SPDK_NVME_TRANSPORT_CUSTOM;
+-	snprintf(nvme_ctrlr->active_path_id->trid.trstring, SPDK_NVMF_TRSTRING_MAX_LEN + 1,
+-		 "LOCAL");
++	nvme_ctrlr->active_path_id->trid.trtype = SPDK_NVME_TRANSPORT_CUSTOM_FABRICS;
++	timeout_cb(nvme_ctrlr, ctrlr, &qpair, 1);
++	CU_ASSERT(g_ut_csts_reads == 0);
++	nvme_ctrlr->active_path_id->trid.trtype = SPDK_NVME_TRANSPORT_PCIE;
+ 	timeout_cb(nvme_ctrlr, ctrlr, &qpair, 1);
+ 	CU_ASSERT(g_ut_csts_reads == 1);
+ 	CU_ASSERT(nvme_ctrlr->resetting == false);
+@@ -8995,7 +8996,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_nvme_rpc_cmd_times_out);
+ 	CU_ADD_TEST(suite, test_add_secondary_trid_detaches_async);
+ 	CU_ADD_TEST(suite, test_discovery_over_local_is_refused);
+-	CU_ADD_TEST(suite, test_io_timeout_over_local_reads_no_register);
++	CU_ADD_TEST(suite, test_io_timeout_over_fabrics_reads_no_register);
+ 
+ 	allocate_threads(3);
+ 	set_thread(0);

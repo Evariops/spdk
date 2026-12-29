@@ -24,6 +24,21 @@ start_write(uint64_t lba, uint64_t n, uint8_t c)
 }
 
 static void
+start_zeroes(uint64_t lba, uint64_t n)
+{
+	uint64_t i;
+
+	g_host.outstanding++;
+	g_host.last_status = -EINPROGRESS;
+	CU_ASSERT(spdk_bdev_write_zeroes_blocks(g_host.desc, g_host.ch, lba, n, ut_host_done,
+						&g_host) == 0);
+	for (i = lba; i < lba + n; i++) {
+		g_want[i] |= FILL(0);
+	}
+	settle();
+}
+
+static void
 write_acknowledged(uint64_t lba, uint64_t n, uint8_t c)
 {
 	uint64_t i;
@@ -245,14 +260,18 @@ test_member_fails_while_it_is_removed(void)
 
 /* A thin leg is full: it stays a member, and the host is told. */
 static void
-test_a_full_leg_is_told_to_the_host(void)
+check_full_leg(bool zeroes)
 {
 	struct ut_disk_io *io;
 	struct spdk_bdev_io *write;
 
 	bench_open_raid(2);
 	g_legs[1]->hold = true;
-	start_write(4, 2, 0x22);
+	if (zeroes) {
+		start_zeroes(4, 2);
+	} else {
+		start_write(4, 2, 0x22);
+	}
 	io = TAILQ_FIRST(&g_ut_held);
 	SPDK_CU_ASSERT_FATAL(io != NULL && g_legs[1]->held == 1);
 	TAILQ_REMOVE(&g_ut_held, io, link);
@@ -267,6 +286,86 @@ test_a_full_leg_is_told_to_the_host(void)
 
 	/* the legs differ there until the host writes again, which it does once there is room */
 	CU_ASSERT(host_write(4, 2, 0x33) == 0);
+	bench_close(9);
+}
+
+static void
+test_a_full_leg_is_told_to_the_host(void)
+{
+	check_full_leg(false);
+	check_full_leg(true);
+}
+
+/* The legs of a raid1 are told of zeroes, not sent them. They are data: a leg that fails them, or
+ * that waits for its rebuild, is as with a write. */
+static void
+test_zeroes_reach_the_legs(void)
+{
+	uint64_t writes;
+	uint8_t i;
+
+	bench_open_raid(3);
+	CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg2'}") == 0);
+	CU_ASSERT(rpc(rpc_bdev_raid_add_base_bdev,
+		      "{'raid_bdev':'r','base_bdev':'leg2','write_only':true}") == 0);
+	writes = g_legs[0]->count[SPDK_BDEV_IO_TYPE_WRITE];
+	CU_ASSERT(host_io(SPDK_BDEV_IO_TYPE_WRITE_ZEROES, 0, DATA, 0) == 0);
+	CU_ASSERT(g_legs[0]->count[SPDK_BDEV_IO_TYPE_WRITE] == writes);
+	for (i = 0; i < 3; i++) {
+		CU_ASSERT(g_legs[i]->count[SPDK_BDEV_IO_TYPE_WRITE_ZEROES] == 1);
+		CU_ASSERT(ut_holds(g_legs[i], DATA_OFFSET, DATA, 0));
+	}
+
+	CU_ASSERT(host_write(0, DATA, 0x22) == 0);
+	g_legs[1]->fail[SPDK_BDEV_IO_TYPE_WRITE_ZEROES] = true;
+	CU_ASSERT(host_io(SPDK_BDEV_IO_TYPE_WRITE_ZEROES, 4, 8, 0) == 0);
+	g_legs[1]->fail[SPDK_BDEV_IO_TYPE_WRITE_ZEROES] = false;
+	CU_ASSERT(member(g_legs[1]) == NULL && num_serving() == 1);
+
+	/* taken by the one that waits for its data alone, they are not acknowledged */
+	g_legs[0]->fail[SPDK_BDEV_IO_TYPE_WRITE_ZEROES] = true;
+	CU_ASSERT(host_io(SPDK_BDEV_IO_TYPE_WRITE_ZEROES, 4, 8, 0) != 0);
+	g_legs[0]->fail[SPDK_BDEV_IO_TYPE_WRITE_ZEROES] = false;
+	ut_host_close(&g_host);
+	settle();
+	CU_ASSERT(raid_delete() == 0);
+	legs_teardown();
+}
+
+/* leg1 takes no trim since it came back, and fails one that it is sent. The host asked before. */
+static void
+test_leg_that_takes_no_trim(void)
+{
+	uint64_t trims;
+
+	bench_open_raid(2);
+	CU_ASSERT(host_io(SPDK_BDEV_IO_TYPE_UNMAP, 0, 4, 0) == 0);
+	trims = g_legs[0]->count[SPDK_BDEV_IO_TYPE_UNMAP];
+	CU_ASSERT(trims == 1 && g_legs[1]->count[SPDK_BDEV_IO_TYPE_UNMAP] == 1);
+
+	CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}") == 0);
+	g_legs[1]->bdev.io_type_supported &= ~(1u << SPDK_BDEV_IO_TYPE_UNMAP);
+	g_legs[1]->fail[SPDK_BDEV_IO_TYPE_UNMAP] = true;
+	CU_ASSERT(rpc(rpc_bdev_raid_add_base_bdev, "{'raid_bdev':'r','base_bdev':'leg1'}") == 0);
+	settle_for(SPDK_SEC_TO_USEC);
+	CU_ASSERT(num_serving() == 2);
+	ut_host_write(&g_host, 0, DATA, 0x22);
+	g_host.outstanding++;
+	CU_ASSERT(spdk_bdev_unmap_blocks(g_host.desc, g_host.ch, 0, DATA, ut_host_done, &g_host) == 0);
+	settle();
+	CU_ASSERT(g_host.last_status == 0);
+	CU_ASSERT(num_serving() == 2 && g_legs[0]->count[SPDK_BDEV_IO_TYPE_UNMAP] == trims);
+	CU_ASSERT(ut_holds(g_legs[0], DATA_OFFSET, DATA, 0x22));
+	CU_ASSERT(ut_holds(g_legs[1], DATA_OFFSET, DATA, 0x22));
+
+	/* one that takes them comes in its place */
+	CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}") == 0);
+	g_legs[1]->bdev.io_type_supported |= 1u << SPDK_BDEV_IO_TYPE_UNMAP;
+	g_legs[1]->fail[SPDK_BDEV_IO_TYPE_UNMAP] = false;
+	CU_ASSERT(rpc(rpc_bdev_raid_add_base_bdev, "{'raid_bdev':'r','base_bdev':'leg1'}") == 0);
+	settle_for(SPDK_SEC_TO_USEC);
+	CU_ASSERT(host_io(SPDK_BDEV_IO_TYPE_UNMAP, 0, DATA, 0) == 0);
+	CU_ASSERT(g_legs[0]->count[SPDK_BDEV_IO_TYPE_UNMAP] == trims + 1);
 	bench_close(9);
 }
 
@@ -332,6 +431,30 @@ test_members_grow(void)
 	bench_end();
 }
 
+/* leg1, that waits for its rebuild, is removed as it is written the superblock of a raid that
+ * grew: it leaves once it answered. */
+static void
+test_joiner_leaves_under_a_superblock(void)
+{
+	bench_open_raid(2);
+	CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}") == 0);
+	CU_ASSERT(rpc(rpc_bdev_raid_add_base_bdev,
+		      "{'raid_bdev':'r','base_bdev':'leg1','write_only':true}") == 0);
+	g_legs[1]->hold = true;
+	ut_disk_grow(g_legs[0], DATA_OFFSET + 2 * DATA);
+	ut_disk_grow(g_legs[1], DATA_OFFSET + 2 * DATA);
+	settle();
+	CU_ASSERT(g_raid->bdev.blockcnt == 2 * DATA && g_legs[1]->held == 1);
+	rpc_start(&g_rpc, rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}");
+	settle();
+	CU_ASSERT(g_rpc.answers == 0 && member(g_legs[1]) != NULL);
+	g_legs[1]->hold = false;
+	leg_release(g_legs[1]);
+	settle();
+	CU_ASSERT(g_rpc.answers == 1 && g_rpc.rc == 0 && leg_is_free(g_legs[1]));
+	bench_end();
+}
+
 /* ── A disk goes under an RPC ──────────────────────────────────────── */
 
 /* leg1 goes while the RPC reads it. No member: nobody but the RPC knows of its descriptor. */
@@ -377,6 +500,98 @@ test_disk_goes_under_an_rpc(void)
 		raid_close();
 		legs_teardown();
 	}
+}
+
+/* leg1 goes under a superblock that the raid writes to it: the first, the raid being created. */
+static void
+test_disk_goes_as_the_raid_is_created(void)
+{
+	uint32_t i;
+
+	bench_open(2);
+	g_legs[1]->hold = true;
+	rpc_start(&g_rpc, rpc_bdev_raid_create,
+		  "{'name':'r','raid_level':'raid1','superblock':true,'uuid':'" RAID_UUID "',"
+		  "'incarnation':'ut','base_bdevs':['leg0','leg1'],"
+		  "'view_epoch':1,'lineage':'" LINEAGE "'}");
+	settle();
+	for (i = 0; i < 9 && g_legs[1]->count[SPDK_BDEV_IO_TYPE_WRITE] == 0; i++) {
+		leg_release(g_legs[1]);
+		settle();
+	}
+	CU_ASSERT(g_rpc.answers == 0 && g_legs[1]->held == 1);
+	pull(g_legs[1]);
+	CU_ASSERT(!g_gone && g_rpc.answers == 0);
+	g_legs[1]->hold = false;
+	leg_release(g_legs[1]);
+	settle_for(100 * 1000);
+	CU_ASSERT(g_rpc.answers == 1 && g_rpc.rc == 0);
+
+	/* a member like another: it left the raid, which serves */
+	plug_again(g_legs[1]);
+	g_raid = raid_bdev_find_by_name("r");
+	raid_open();
+	CU_ASSERT(num_serving() == 1 && host_write(0, DATA, 0x11) == 0);
+	bench_end();
+}
+
+/* ── The raid is down, and its host has it still ───────────────────── */
+
+/* leg0, the last with the data, left. The host may still write to the raid: neither what is left
+ * of it, a member that waited for its rebuild, nor the raid itself goes before the host. */
+static void
+test_raid_that_is_down_waits_for_its_host(void)
+{
+	static struct spdk_jsonrpc_request source, deletion;
+
+	bench_open_raid(3);
+	CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}") == 0);
+	CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg2'}") == 0);
+	CU_ASSERT(rpc(rpc_bdev_raid_add_base_bdev,
+		      "{'raid_bdev':'r','base_bdev':'leg1','write_only':true}") == 0);
+	rpc_start(&source, rpc_bdev_raid_remove_base_bdev, "{'name':'leg0'}");
+	settle();
+	CU_ASSERT(raid_is_down());
+
+	pull(g_legs[1]);
+	CU_ASSERT(rpc(rpc_bdev_raid_add_base_bdev, "{'raid_bdev':'r','base_bdev':'leg2'}") == -ENODEV);
+	rpc_start(&deletion, rpc_bdev_raid_delete, "{'name':'r','expected_incarnation':'ut'}");
+	settle();
+	CU_ASSERT(ut_host_write(&g_host, 0, 4, 0x33) != 0);
+	CU_ASSERT(source.answers == 0 && deletion.answers == 0 && !g_gone);
+
+	ut_host_close(&g_host);
+	settle();
+	CU_ASSERT(source.answers == 1 && deletion.answers == 1 && deletion.rc == 0);
+	CU_ASSERT(raid_bdev_find_by_name("r") == NULL && leg_is_free(g_legs[0]));
+	plug_again(g_legs[1]);
+	legs_teardown();
+}
+
+/* As a target stops, every bdev is unregistered, the raid and the disks. leg0 goes while the raid,
+ * unregistered already, waits for leg1 to take its superblock. */
+static void
+test_disk_goes_as_the_raid_closes(void)
+{
+	bench_open_raid(2);
+	g_legs[1]->hold = true;
+	ut_disk_grow(g_legs[0], DATA_OFFSET + 2 * DATA);
+	ut_disk_grow(g_legs[1], DATA_OFFSET + 2 * DATA);
+	settle();
+	CU_ASSERT(g_legs[1]->held == 1);
+	ut_host_close(&g_host);
+	spdk_bdev_unregister(&g_raid->bdev, NULL, NULL);
+	settle();
+	pull(g_legs[0]);
+	CU_ASSERT(!g_gone);
+
+	g_legs[1]->hold = false;
+	leg_release(g_legs[1]);
+	settle();
+	CU_ASSERT(g_gone && raid_is_down());
+	plug_again(g_legs[0]);
+	CU_ASSERT(rpc(rpc_bdev_raid_delete, "{'name':'r','expected_incarnation':'ut'}") == 0);
+	legs_teardown();
 }
 
 /* ── A leg comes back by itself ────────────────────────────────────── */
@@ -619,9 +834,15 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_target_that_stays_after_its_rebuild_failed);
 	CU_ADD_TEST(suite, test_member_fails_while_it_is_removed);
 	CU_ADD_TEST(suite, test_a_full_leg_is_told_to_the_host);
+	CU_ADD_TEST(suite, test_zeroes_reach_the_legs);
+	CU_ADD_TEST(suite, test_leg_that_takes_no_trim);
 	CU_ADD_TEST(suite, test_leg_left_out_keeps_its_own_standing);
 	CU_ADD_TEST(suite, test_members_grow);
+	CU_ADD_TEST(suite, test_joiner_leaves_under_a_superblock);
 	CU_ADD_TEST(suite, test_disk_goes_under_an_rpc);
+	CU_ADD_TEST(suite, test_disk_goes_as_the_raid_is_created);
+	CU_ADD_TEST(suite, test_raid_that_is_down_waits_for_its_host);
+	CU_ADD_TEST(suite, test_disk_goes_as_the_raid_closes);
 	CU_ADD_TEST(suite, test_leg_comes_back_by_itself);
 	CU_ADD_TEST(suite, test_seeds_scattered_over_a_window);
 	CU_ADD_TEST(suite, test_target_that_does_not_keep_its_data);

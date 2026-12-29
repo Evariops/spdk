@@ -3,11 +3,13 @@
 """A storage node: disks, a tier made of them, an lvolstore, a volume and its host."""
 
 import errno
+import os
+import tempfile
 import unittest
 
 from node import ACTIVE, DEGRADED, RETIRED, Node
-from nvmf_tcp import WRITE, NvmeError, Volume
-from stack import BLOCK, MIB, StackTest
+from nvmf_tcp import WRITE, Host, NvmeError, Volume, export
+from stack import BLOCK, MIB, RpcError, StackTest, bdev, free_port, io_uring
 
 CLUSTER = MIB
 PER_CLUSTER = CLUSTER // BLOCK
@@ -97,12 +99,37 @@ class TierLvol(StackTest):
                 self.node.send("bdev_lvol_relocate_cluster", name="lvs/vol", tier_name="tier",
                                cluster_num=round_ * 6 + i, dst_lba_start=slow[0],
                                dst_lba_count=slow[1])
-            vol.crash_writes(16)
+            vol.crash_writes(vol.anywhere(64, 8), 8, 0.005)
             self.node.tgt.kill()
             self.node.reassemble()
             vol.host = self.node.serve("vol")
             vol.check(self)
             self.node.check_accounting()
+
+    def test_snapshots_under_first_writes(self):
+        """The volume is snapshotted, and its snapshots deleted, with writes under way to clusters
+        it does not have yet. What was acknowledged is there after a restart, and so is the
+        lvolstore."""
+        rpc, vol = self.node.rpc, self.vol
+        vol.write(0, 1)
+        for i in range(7):
+            under_way = []
+            for c in range(1 + 8 * i, 9 + 8 * i):
+                values, data = vol.payload(c * PER_CLUSTER, 1)
+                under_way.append((vol.host.start(WRITE, c * CLUSTER, BLOCK, data), c, values))
+            if i % 2 == 0:
+                rpc("bdev_lvol_snapshot", lvol_name="lvs/vol", snapshot_name=f"s{i}")
+            else:
+                rpc("bdev_lvol_delete", name=f"lvs/s{i - 1}")
+            for command, c, values in under_way:
+                vol.host.wait(command)
+                vol.spread(c * PER_CLUSTER, values, True)
+        vol.check(self)
+        self.node.tgt.stop()
+        self.node.reassemble()
+        vol.host = self.node.serve("vol")
+        vol.check(self)
+        self.node.check_accounting()
 
     def test_a_metadata_disk_leaves_and_comes_back(self):
         """A leg of the metadata mirror goes. The volume goes on, on what is left; the leg is
@@ -173,6 +200,36 @@ class TierLvol(StackTest):
         self.assertEqual(self.node.bands()[2]["state"], RETIRED)
         vol.host = self.node.serve("vol")
         vol.check(self)
+
+    def test_zeroes_of_a_file(self):
+        """The zeroes and the trims of bdev_uring are the filesystem's: they read as zeroes, where
+        it takes both ways of it (ext4, xfs) and where it takes one (tmpfs). Where the kernel
+        refuses io_uring, as in an image build, so is the disk, and the target lives."""
+        rpc = self.node.rpc
+        for where in (self.dir, "/dev/shm"):
+            with tempfile.NamedTemporaryFile(dir=where) as f:
+                f.truncate(4 * MIB)
+                if not io_uring():
+                    with self.assertRaises(RpcError):
+                        rpc("bdev_uring_create", name="u", filename=f.name, block_size=BLOCK)
+                    self.assertIsNone(bdev(self.node.tgt, "u"))
+                    continue
+                rpc("bdev_uring_create", name="u", filename=f.name, block_size=BLOCK)
+                types = bdev(self.node.tgt, "u")["supported_io_types"]
+                self.assertEqual((types["write_zeroes"], types["unmap"]), (True, True), where)
+                port = free_port()
+                export(self.node.tgt, port, "nqn.2026-12.io.evariops:u", "u")
+                host = Host(port, "nqn.2026-12.io.evariops:u")
+                for zero in (host.write_zeroes, host.unmap):
+                    host.write(0, b"x" * 16 * BLOCK)
+                    zero(3 * BLOCK, 5 * BLOCK)
+                    host.flush()
+                    want = b"x" * 3 * BLOCK + bytes(5 * BLOCK) + b"x" * 8 * BLOCK
+                    self.assertEqual(host.read(0, 16 * BLOCK), want, where)
+                    self.assertEqual(os.pread(f.fileno(), 16 * BLOCK, 0), want, where)
+                host.close()
+                rpc("nvmf_delete_subsystem", nqn="nqn.2026-12.io.evariops:u")
+                rpc("bdev_uring_delete", name="u")
 
 
 if __name__ == "__main__":
