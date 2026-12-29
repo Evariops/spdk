@@ -92,7 +92,8 @@ struct cbt_epoch {
 
 	/* When this epoch was last frozen, in the order of the process's freezes. */
 	uint64_t                freeze_seq;
-	/* bitmap_frozen holds every write since then (complete_since of the cbt). */
+	/* bitmap_frozen holds what a member that left since then is owed (complete_since of the
+	 * cbt). */
 	uint64_t                covers_since;
 
 	TAILQ_ENTRY(cbt_epoch)  link;

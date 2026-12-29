@@ -50,6 +50,16 @@ int vbdev_cbt_query_latest_epoch(const char *bdev_name, struct vbdev_cbt_epoch_f
 int vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id);
 
 /**
+ * Marks blocks that the raid named \c base_bdev_name wrote on its members by itself, under the cbt: a
+ * member that leaves without them, or with them in its cache only, is owed them as it is the writes
+ * of a host. The raid module calls this before vbdev_cbt_auto_epoch_open. What is past the size that
+ * the cbt has is left out: the epochs are truncated by then.
+ *
+ * \return 0; -ENODEV if no cbt bdev sits on \c base_bdev_name. App thread only.
+ */
+int vbdev_cbt_mark_dirty(const char *base_bdev_name, uint64_t offset_blocks, uint64_t num_blocks);
+
+/**
  * The place of now in the order of this process's freezes. The raid module reads it once a member it
  * attached receives every write, and gives it back to vbdev_cbt_epoch_covers_member. App thread
  * only.
@@ -67,8 +77,8 @@ uint64_t vbdev_cbt_freeze_seq(void);
  *         on another bdev, or the epoch is another member's; -EINVAL when the epoch was not
  *         frozen since the member was attached: freeze it (again), and its delta takes in what
  *         the member missed meanwhile; -ENODATA when the member was not seen to leave
- *         (vbdev_cbt_auto_epoch_open), or writes were forgotten since: only a full rebuild is
- *         safe. App thread only.
+ *         (vbdev_cbt_auto_epoch_open), or writes were forgotten since by a rotation, a reset or a
+ *         copy to a bdev that is no member: only a full rebuild is safe. App thread only.
  */
 int vbdev_cbt_epoch_covers_member(const char *bdev_name, const char *epoch_id,
 				  const char *base_bdev_name, const char *member_id,

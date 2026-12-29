@@ -1632,6 +1632,41 @@ test_admission(void)
 	tier_teardown();
 }
 
+static void
+event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *ctx)
+{
+	((uint32_t *)ctx)[type]++;
+}
+
+/* A band of a composite that serves gains a volatile write cache: those above hear of it. The
+ * composite takes the caches of its bands as it is registered, and no band comes after that. */
+static void
+test_write_cache_gained(void)
+{
+	uint32_t events[SPDK_BDEV_EVENT_WRITE_CACHE + 1] = {};
+	struct spdk_bdev_desc *desc = NULL;
+
+	tier_setup(2);
+	SPDK_CU_ASSERT_FATAL(spdk_bdev_open_ext("tc", false, event_cb, events, &desc) == 0);
+	CU_ASSERT(!spdk_bdev_has_write_cache(spdk_bdev_desc_get_bdev(desc)));
+	spdk_bdev_notify_write_cache(&g_d[1]->bdev);
+	poll_threads();
+	CU_ASSERT(spdk_bdev_has_write_cache(spdk_bdev_desc_get_bdev(desc)));
+	CU_ASSERT(events[SPDK_BDEV_EVENT_WRITE_CACHE] == 1);
+	spdk_bdev_close(desc);
+	tier_teardown();
+
+	/* the bands are there, the composite is not registered */
+	tier_disks();
+	CU_ASSERT(vbdev_tier_create("tc", MD, CLUSTER) != NULL);
+	CU_ASSERT(add_band(0) == 0 && add_band(1) == 0);
+	spdk_bdev_notify_write_cache(&g_d[1]->bdev);
+	poll_threads();
+	CU_ASSERT(tier_register() == 0);
+	CU_ASSERT(spdk_bdev_has_write_cache(&tc()->bdev));
+	tier_teardown();
+}
+
 /* ── Relocation copy ───────────────────────────────────────────────── */
 
 static int
@@ -1769,6 +1804,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_register_unreadable_superblock);
 	CU_ADD_TEST(suite, test_register_is_durable);
 	CU_ADD_TEST(suite, test_admission);
+	CU_ADD_TEST(suite, test_write_cache_gained);
 	CU_ADD_TEST(suite, test_relocate_copy);
 	CU_ADD_TEST(suite, test_relocate_no_bdev_io);
 	CU_ADD_TEST(suite, test_register_no_bdev_io);

@@ -269,7 +269,8 @@ class Tier(ContractTest):
         step = self.ask("bdev_lvol_inflate_step", name,
                         {"decouple": True, "start_cluster": 0, "max_clusters": 2},
                         [UNKNOWN, (errno.ENODEV, {"name": "d3"})])
-        self.assertEqual(step, {"complete": False, "next_cluster": 2, "copied_clusters": 2})
+        # the first one is its own since the snapshot (0222)
+        self.assertEqual(step, {"complete": False, "next_cluster": 3, "copied_clusters": 2})
         self.assertTrue(volume()["clone"])
         vol.write(3 * CLUSTER_BLOCKS, 9)
         copied = 0
@@ -277,7 +278,7 @@ class Tier(ContractTest):
             step = self.rpc("bdev_lvol_inflate_step", decouple=True, max_clusters=1,
                             start_cluster=step["next_cluster"], **name)
             copied += step["copied_clusters"]
-        self.assertEqual((copied, step["next_cluster"]), (2, 0))
+        self.assertEqual((copied, step["next_cluster"]), (1, 0))
         self.assertFalse(volume()["clone"])
         self.assertTrue(volume()["thin_provision"])
         self.refused(errno.EINVAL, self.tgt, "bdev_lvol_inflate_step", decouple=True, **name)

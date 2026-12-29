@@ -248,7 +248,7 @@ ut_disk_plug(struct ut_disk *d)
 	poll_threads();
 }
 
-static struct ut_disk *
+static inline struct ut_disk *
 ut_disk_create(const char *name, uint64_t num_blocks)
 {
 	struct ut_disk *d = calloc(1, sizeof(*d));
@@ -295,7 +295,7 @@ ut_disk_grow(struct ut_disk *d, uint64_t num_blocks)
 	poll_threads();
 }
 
-static void
+static inline void
 ut_disk_free(struct ut_disk *d)
 {
 	CU_ASSERT(d->held == 0);

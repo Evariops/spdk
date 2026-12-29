@@ -1255,6 +1255,9 @@ tier_base_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void 
 	struct tier_band *band = event_ctx;
 	struct vbdev_tier *t = band->t;
 
+	if (type == SPDK_BDEV_EVENT_WRITE_CACHE && t->registered) {
+		spdk_bdev_notify_write_cache(&t->bdev);
+	}
 	if (type != SPDK_BDEV_EVENT_REMOVE) {
 		return;
 	}

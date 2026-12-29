@@ -461,6 +461,30 @@ test_growth(void)
 	cbt_teardown();
 }
 
+static void
+event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *ctx)
+{
+	((uint32_t *)ctx)[type]++;
+}
+
+/* A raid gains a volatile write cache with a member: the hosts of the tracking bdev hear of it. */
+static void
+test_write_cache_gained(void)
+{
+	uint32_t events[SPDK_BDEV_EVENT_WRITE_CACHE + 1] = {};
+	struct spdk_bdev_desc *desc = NULL;
+
+	cbt_setup();
+	SPDK_CU_ASSERT_FATAL(spdk_bdev_open_ext("cbt0", false, event_cb, events, &desc) == 0);
+	CU_ASSERT(!spdk_bdev_has_write_cache(spdk_bdev_desc_get_bdev(desc)));
+	spdk_bdev_notify_write_cache(&g_base->bdev);
+	poll_threads();
+	CU_ASSERT(spdk_bdev_has_write_cache(spdk_bdev_desc_get_bdev(desc)));
+	CU_ASSERT(events[SPDK_BDEV_EVENT_WRITE_CACHE] == 1);
+	spdk_bdev_close(desc);
+	cbt_teardown();
+}
+
 /* The I/O goes on while the channels move to the larger bitmap one after the other: whichever
  * one a write marks, at its submission and at its completion, it is in the delta. */
 static void
@@ -908,18 +932,14 @@ test_epoch_covers_the_absence(void)
 	CU_ASSERT(late_epoch_covers(m1) == -ENODATA);
 	close_epoch("late");
 
-	/* its epoch is gone, not the marks; one rotation keeps them, and the second does not */
+	/* its epoch is gone, not the marks, until a rotation */
 	member_leaves(m1);
-	CU_ASSERT(late_epoch_covers(m1) == 0);
-	close_epoch("late");
-	rotate();
 	CU_ASSERT(late_epoch_covers(m1) == 0);
 	check_ranges("late", RANGES({7, 1}));
 	close_epoch("late");
-	rotate();
 	CU_ASSERT(late_epoch_covers(m1) == 0);
+	check_ranges("late", RANGES({7, 1}));
 	close_epoch("late");
-	rotate();
 	rotate();
 	CU_ASSERT(late_epoch_covers(m1) == -ENODATA);
 	close_epoch("late");
@@ -952,6 +972,7 @@ test_epoch_covers_the_absence(void)
 
 	/* a second member leaves during the round of the first, whose freeze took what both
 	 * miss, and whose proof is not one for the second */
+	rotate();
 	CU_ASSERT(bdev_cbt_epoch_open("cbt0", "e1", m1, 1, NULL) == 0);
 	CU_ASSERT(vbdev_cbt_auto_epoch_open("base", m2) == -EEXIST);
 	CU_ASSERT(ut_host_write(&g_host, 9 * CHUNK, 1, 'n') == 0);
@@ -966,6 +987,87 @@ test_epoch_covers_the_absence(void)
 	CU_ASSERT(vbdev_cbt_epoch_covers_member("cbt0", "late", "base", m2, attached) == 0);
 	check_ranges("late", RANGES({9, 1}, {11, 1}));
 	close_epoch("late");
+	cbt_teardown();
+}
+
+/* A chunk is written while one member of three is away, and the second loses its power with it in its
+ * cache: nothing that the cbt forgets of it later may go for the delta of that one. */
+static void
+test_writes_lost_with_the_power(void)
+{
+	const char *m1 = "6b1f30f2-4c1d-4e0e-9a55-0c5a1e1c2d3f";
+	const char *m2 = "7c2041f3-5d2e-4f1f-8b66-1d6b2f2d3e4a";
+	char id[CBT_EPOCH_ID_MAX];
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		cbt_setup();
+		CU_ASSERT(vbdev_cbt_auto_epoch_open("base", m1) == 0);
+		snprintf(id, sizeof(id), "%s", TAILQ_FIRST(&cbt0()->epochs)->epoch_id);
+		CU_ASSERT(ut_host_write(&g_host, 9 * CHUNK, 1, 'n') == 0);
+		CU_ASSERT(bdev_cbt_epoch_freeze("cbt0", id) == 0);
+		if (i == 3) {
+			/* the delta goes to a bdev that is no member, and m2 loses its power after that */
+			CU_ASSERT(rebuild_start(id, 0, 4) == 0);
+			poll_threads();
+			CU_ASSERT(g_result.completed);
+		}
+		CU_ASSERT(vbdev_cbt_auto_epoch_open("base", m2) == -EEXIST);
+		if (i < 3) {
+			/* the round of the first ends well */
+			spdk_delay_us(1000);
+			raid_attempt("proof", &g_base->bdev.uuid, m1, true);
+			CU_ASSERT(bdev_cbt_epoch_close("cbt0", id, CBT_EPOCH_CLOSE_CONSUMED, "proof") == 0);
+		} else {
+			close_epoch(id);
+		}
+
+		if (i == 1) {
+			rotate();
+		} else if (i == 2) {
+			CU_ASSERT(reset() == 0);
+		}
+		if (i == 0) {
+			CU_ASSERT(late_epoch_covers(m2) == 0);
+			check_ranges("late", RANGES({9, 1}));
+		} else {
+			CU_ASSERT(late_epoch_covers(m2) == -ENODATA);
+		}
+		close_epoch("late");
+
+		/* and a member that leaves after a flush of them all is owed no more than its absence */
+		rotate();
+		member_leaves(m2);
+		CU_ASSERT(late_epoch_covers(m2) == 0);
+		close_epoch("late");
+		cbt_teardown();
+	}
+}
+
+/* The raid tells of what it wrote on its members by itself. */
+static void
+test_marks_of_the_raid(void)
+{
+	const char *m1 = "6b1f30f2-4c1d-4e0e-9a55-0c5a1e1c2d3f";
+
+	cbt_setup();
+	CU_ASSERT(vbdev_cbt_mark_dirty("target", 0, 1) == -ENODEV);
+	CU_ASSERT(vbdev_cbt_mark_dirty("base", 3 * CHUNK + 1, CHUNK) == 0);
+	/* the last chunk, and what is past it: the cbt has yet to grow there */
+	CU_ASSERT(vbdev_cbt_mark_dirty("base", NUM_BLOCKS - 1, 100 * CHUNK) == 0);
+	CU_ASSERT(vbdev_cbt_mark_dirty("base", NUM_BLOCKS, 100 * CHUNK) == 0);
+	CU_ASSERT(vbdev_cbt_auto_epoch_open("base", m1) == 0);
+	CU_ASSERT(late_epoch_covers(m1) == 0);
+	check_ranges("late", RANGES({3, 2}, {NUM_CHUNKS - 1, 1}));
+	close_epoch("late");
+
+	/* as the cbt grows */
+	ut_disk_grow_start(g_base, GROWN_BLOCKS);
+	poll_thread_times(0, 1);
+	SPDK_CU_ASSERT_FATAL(cbt0()->growth.bitmap != NULL);
+	CU_ASSERT(vbdev_cbt_mark_dirty("base", GROWN_BLOCKS - 1, 1) == 0);
+	poll_threads();
+	CU_ASSERT(cbt0()->growth.bitmap == NULL && live_dirty((GROWN_BLOCKS - 1) / CHUNK));
 	cbt_teardown();
 }
 
@@ -1657,6 +1759,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_concurrent_marks_and_freezes);
 	CU_ADD_TEST(suite, test_dirty_ranges_limit);
 	CU_ADD_TEST(suite, test_growth);
+	CU_ADD_TEST(suite, test_write_cache_gained);
 	CU_ADD_TEST(suite, test_growth_during_writes);
 	CU_ADD_TEST(suite, test_growth_new_channel);
 	CU_ADD_TEST(suite, test_growth_twice);
@@ -1671,6 +1774,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_epoch_eviction);
 	CU_ADD_TEST(suite, test_close_consumed);
 	CU_ADD_TEST(suite, test_epoch_covers_the_absence);
+	CU_ADD_TEST(suite, test_writes_lost_with_the_power);
+	CU_ADD_TEST(suite, test_marks_of_the_raid);
 	CU_ADD_TEST(suite, test_forgets_what_is_durable);
 	CU_ADD_TEST(suite, test_rotation_and_auto_epoch);
 	CU_ADD_TEST(suite, test_rebuild);
