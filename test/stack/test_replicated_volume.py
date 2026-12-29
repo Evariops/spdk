@@ -269,7 +269,10 @@ class ReplicatedVolume(StackTest):
         block = min(self.vol.may_hold)
         disk = self.b.disks["d0"]
         disk.corrupt(self.find(disk, next(iter(self.vol.may_hold[block])) * (BLOCK // 16)))
+        read = self.bytes_read("bn1")
         r = self.rpc("bdev_raid_verify_ranges", name="r")
+        # its target told its checksums, and sent none of its blocks
+        self.assertEqual(self.bytes_read("bn1"), read)
         self.assertEqual(len(r["divergent_ranges"]), 1)
         found = r["divergent_ranges"][0]
         self.assertTrue(found["start_lba"] <= block < found["start_lba"] + found["num_blocks"],
@@ -281,6 +284,9 @@ class ReplicatedVolume(StackTest):
         self.until("the leg is rebuilt", lambda: self.members().get("bn1") == "configured")
         self.check_legs_agree()
         self.vol.check(self)
+
+    def bytes_read(self, bdev):
+        return self.rpc("bdev_get_iostat", names=[bdev])["bdevs"][0]["bytes_read"]
 
     def find(self, disk, data):
         with open(disk.path, "rb") as f:

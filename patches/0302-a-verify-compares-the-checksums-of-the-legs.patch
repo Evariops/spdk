@@ -1,0 +1,328 @@
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index db6697f..00c6246 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -26,6 +26,7 @@
+ #include "bdev_raid_outcomes.h"
+ #include "bdev_raid_envelopes.h"
+ 
++#include "spdk/endian.h"
+ #include "spdk/env.h"
+ #include "spdk/json.h"
+ #include "spdk/log.h"
+@@ -33,11 +34,14 @@
+ #include "spdk/string.h"
+ #include "spdk/thread.h"
+ #include "spdk/util.h"
++#include "spdk_internal/nvmf_instance.h"
+ /* spdk_bdev_lock_lba_range comes from spdk/bdev_module.h, which bdev_raid.h
+  * already includes. */
+ 
+ #define RAID_VERIFY_MAX_RANGES		4096u
+ #define RAID_VERIFY_MAX_REPORTED	128u
++/* Evariops 0302: each checksum is of that many bytes */
++#define RAID_VERIFY_CHECKSUM_SIZE	4096u
+ /* Evariops 0223: a target that comes back may have hundreds of raids to resync */
+ #define RAID_RESYNC_MAX_CONCURRENT	4u
+ 
+@@ -48,6 +52,17 @@ struct raid_verify_range {
+ 	uint64_t num_blocks;
+ };
+ 
++struct raid_verify_ctx;
++
++/* A leg that is compared */
++struct raid_verify_leg {
++	struct raid_verify_ctx		*c;
++	struct raid_base_bdev_info	*base_info;
++	struct iovec			iov;
++	/* Evariops 0302: its target does not tell the checksums of its blocks, and they are read */
++	bool				is_read;
++};
++
+ struct raid_verify_ctx {
+ 	struct spdk_jsonrpc_request	*request;
+ 	struct raid_bdev		*raid_bdev;
+@@ -69,7 +84,8 @@ struct raid_verify_ctx {
+ 	bool				removed;
+ 	int				rc;
+ 	void				*buf_xor;	/* of a syndrome */
+-	void				*buf_leg;	/* a chunk of each member, and then their iovs */
++	void				*buf_leg;	/* a chunk of each member */
++	struct raid_verify_leg		*legs;		/* one for each slot */
+ 	int				ios_remaining;
+ 	int				io_status;
+ 	/* raid5f syndrome mode (level == RAID5F): geometry + strip walk.
+@@ -123,6 +139,7 @@ raid_verify_close(struct raid_verify_ctx *c)
+ 	}
+ 	spdk_dma_free(c->buf_xor);
+ 	spdk_dma_free(c->buf_leg);
++	free(c->legs);
+ 	spdk_dma_free(c->buf_write);
+ }
+ 
+@@ -394,19 +411,12 @@ raid_verify_chunk_failed(struct raid_verify_ctx *c, int rc)
+ 	raid_verify_chunk_unlock(c);
+ }
+ 
+-/* buf_leg has a chunk of each slot, and then their iovs */
+ static void *
+ raid_verify_leg_buf(struct raid_verify_ctx *c, struct raid_base_bdev_info *leg)
+ {
+ 	return c->buf_leg + raid_bdev_base_bdev_slot(leg) * c->chunk_blocks * c->raid_bdev->bdev.blocklen;
+ }
+ 
+-static struct iovec *
+-raid_verify_leg_iovs(struct raid_verify_ctx *c)
+-{
+-	return c->buf_leg + c->raid_bdev->num_base_bdevs * c->chunk_blocks * c->raid_bdev->bdev.blocklen;
+-}
+-
+ static void
+ raid_verify_record_divergence(struct raid_verify_ctx *c, const struct raid_base_bdev_info *leg)
+ {
+@@ -485,13 +495,41 @@ raid_verify_make_alike(struct raid_verify_ctx *c)
+ 	}
+ }
+ 
+-/* A read of the chunk is over, or they are all submitted. */
++/* Evariops 0302: the legs that were read have their checksums too, if one of them has nothing else.
++ * Returns how many bytes of each there are to compare. */
++static size_t
++raid_verify_make_comparable(struct raid_verify_ctx *c)
++{
++	size_t len = c->io_blocks * c->raid_bdev->bdev.blocklen;
++	struct raid_base_bdev_info *base_info;
++	struct raid_verify_leg *leg;
++	bool checksums = false;
++
++	RAID_FOR_EACH_BASE_BDEV(c->raid_bdev, base_info) {
++		leg = &c->legs[raid_bdev_base_bdev_slot(base_info)];
++		checksums |= raid_verify_leg_readable(base_info) && !leg->is_read;
++	}
++	if (!checksums) {
++		return len;
++	}
++	RAID_FOR_EACH_BASE_BDEV(c->raid_bdev, base_info) {
++		leg = &c->legs[raid_bdev_base_bdev_slot(base_info)];
++		if (raid_verify_leg_readable(base_info) && leg->is_read) {
++			nvmf_checksum_blocks(leg->iov.iov_base, leg->iov.iov_base, len,
++					     RAID_VERIFY_CHECKSUM_SIZE);
++		}
++	}
++
++	return spdk_divide_round_up(len, RAID_VERIFY_CHECKSUM_SIZE) * sizeof(uint64_t);
++}
++
++/* A leg has answered, or they were all asked. */
+ static void
+ raid_verify_legs_read(struct raid_verify_ctx *c)
+ {
+ 	struct raid_bdev *raid_bdev = c->raid_bdev;
+-	size_t len = c->io_blocks * raid_bdev->bdev.blocklen;
+ 	struct raid_base_bdev_info *leg;
++	size_t len;
+ 	int rc;
+ 
+ 	if (--c->ios_remaining > 0) {
+@@ -513,6 +551,7 @@ raid_verify_legs_read(struct raid_verify_ctx *c)
+ 		return;
+ 	}
+ 
++	len = raid_verify_make_comparable(c);
+ 	RAID_FOR_EACH_BASE_BDEV(raid_bdev, leg) {
+ 		if (leg == c->arbiter || !raid_verify_leg_readable(leg) ||
+ 		    memcmp(raid_verify_leg_buf(c, c->arbiter), raid_verify_leg_buf(c, leg), len) == 0) {
+@@ -530,13 +569,79 @@ raid_verify_legs_read(struct raid_verify_ctx *c)
+ static void
+ raid_verify_leg_read_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+ {
+-	struct raid_verify_ctx *c = cb_arg;
++	struct raid_verify_leg *leg = cb_arg;
+ 
+ 	spdk_bdev_free_io(bdev_io);
+ 	if (!success) {
+-		c->io_status = -EIO;
++		leg->c->io_status = -EIO;
++	}
++	raid_verify_legs_read(leg->c);
++}
++
++static void
++raid_verify_leg_read(struct raid_verify_leg *leg)
++{
++	struct raid_verify_ctx *c = leg->c;
++	int rc;
++
++	leg->is_read = true;
++	leg->iov.iov_base = raid_verify_leg_buf(c, leg->base_info);
++	leg->iov.iov_len = c->io_blocks * c->raid_bdev->bdev.blocklen;
++	rc = raid_bdev_readv_blocks_ext(leg->base_info, leg->base_info->app_thread_ch, &leg->iov, 1,
++					c->io_lba, c->io_blocks, raid_verify_leg_read_cb, leg, NULL);
++	if (rc != 0) {
++		c->io_status = rc;
++		raid_verify_legs_read(c);
+ 	}
+-	raid_verify_legs_read(c);
++}
++
++static void
++raid_verify_leg_checksums_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	struct raid_verify_leg *leg = cb_arg;
++	struct raid_verify_ctx *c = leg->c;
++	int rc;
++
++	spdk_bdev_free_io(bdev_io);
++	if (success) {
++		raid_verify_legs_read(c);
++		return;
++	}
++	/* Its target does not know the command. Or the disk failed, and will tell the read as well. */
++	rc = raid_verify_check(c);
++	if (rc != 0) {
++		c->io_status = rc;
++		raid_verify_legs_read(c);
++		return;
++	}
++	raid_verify_leg_read(leg);
++}
++
++/* Evariops 0302: a leg gives the checksums of its blocks instead of the blocks: 2 KiB of a chunk of 1 MiB,
++ * and the legs are compared as fast as their disks read, whatever the network between them. One that
++ * cannot is read, for the rest of the pass. */
++static void
++raid_verify_leg_ask(struct raid_verify_leg *leg)
++{
++	struct raid_verify_ctx *c = leg->c;
++	struct raid_base_bdev_info *base_info = leg->base_info;
++	uint32_t blocklen = c->raid_bdev->bdev.blocklen;
++	size_t len = spdk_divide_round_up(c->io_blocks * blocklen, RAID_VERIFY_CHECKSUM_SIZE) *
++		     sizeof(uint64_t);
++	struct spdk_nvme_cmd cmd = { .opc = NVMF_OPC_CHECKSUMS };
++
++	if (!leg->is_read && blocklen <= RAID_VERIFY_CHECKSUM_SIZE &&
++	    c->io_blocks * blocklen <= NVMF_CHECKSUMS_MAX_SIZE) {
++		to_le64(&cmd.cdw10, base_info->data_offset + c->io_lba);
++		to_le32(&cmd.cdw12, c->io_blocks - 1);
++		to_le32(&cmd.cdw13, RAID_VERIFY_CHECKSUM_SIZE / blocklen);
++		if (spdk_bdev_nvme_io_passthru(base_info->desc, base_info->app_thread_ch, &cmd,
++					       raid_verify_leg_buf(c, base_info), len,
++					       raid_verify_leg_checksums_cb, leg) == 0) {
++			return;
++		}
++	}
++	raid_verify_leg_read(leg);
+ }
+ 
+ /* Evariops 0300: the locked chunk, of all the legs at once. The first one was read again for each of
+@@ -544,9 +649,8 @@ raid_verify_leg_read_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg
+ static void
+ raid_verify_read_legs(struct raid_verify_ctx *c)
+ {
+-	struct raid_bdev *raid_bdev = c->raid_bdev;
+-	struct raid_base_bdev_info *leg;
+-	struct iovec *iov;
++	struct raid_base_bdev_info *base_info;
++	struct raid_verify_leg *leg;
+ 	int rc;
+ 
+ 	rc = raid_verify_check(c);
+@@ -557,20 +661,13 @@ raid_verify_read_legs(struct raid_verify_ctx *c)
+ 
+ 	c->io_status = 0;
+ 	c->ios_remaining = 1;
+-	RAID_FOR_EACH_BASE_BDEV(raid_bdev, leg) {
+-		if (!raid_verify_leg_readable(leg)) {
+-			continue;
+-		}
+-		iov = &raid_verify_leg_iovs(c)[raid_bdev_base_bdev_slot(leg)];
+-		iov->iov_base = raid_verify_leg_buf(c, leg);
+-		iov->iov_len = c->io_blocks * raid_bdev->bdev.blocklen;
+-		c->ios_remaining++;
+-		rc = raid_bdev_readv_blocks_ext(leg, leg->app_thread_ch, iov, 1, c->io_lba, c->io_blocks,
+-						raid_verify_leg_read_cb, c, NULL);
+-		if (rc != 0) {
+-			c->ios_remaining--;
+-			c->io_status = rc;
+-			break;
++	RAID_FOR_EACH_BASE_BDEV(c->raid_bdev, base_info) {
++		if (raid_verify_leg_readable(base_info)) {
++			leg = &c->legs[raid_bdev_base_bdev_slot(base_info)];
++			leg->c = c;
++			leg->base_info = base_info;
++			c->ios_remaining++;
++			raid_verify_leg_ask(leg);
+ 		}
+ 	}
+ 	raid_verify_legs_read(c);
+@@ -688,13 +785,12 @@ raid_verify_syndrome_subchunk(struct raid_verify_ctx *c)
+ 	uint64_t member_lba = (c->io_lba / c->stripe_blocks) * c->strip_blocks + c->member_off;
+ 	size_t len;
+ 	struct raid_base_bdev_info *base_info;
+-	struct iovec *iovs, *iov;
++	struct iovec *iov;
+ 	int rc;
+ 
+ 	c->member_len = spdk_min(c->strip_blocks - c->member_off, c->chunk_blocks);
+ 	len = c->member_len * raid_bdev->bdev.blocklen;
+ 	memset(c->buf_xor, 0, len);
+-	iovs = raid_verify_leg_iovs(c);
+ 	c->io_status = raid_verify_check(c);
+ 	c->ios_remaining = 1;
+ 
+@@ -711,16 +807,17 @@ raid_verify_syndrome_subchunk(struct raid_verify_ctx *c)
+ 			break;
+ 		}
+ 
+-		iov = &iovs[raid_bdev_base_bdev_slot(base_info)];
++		iov = &c->legs[raid_bdev_base_bdev_slot(base_info)].iov;
+ 		iov->iov_base = c->buf_leg + raid_bdev_base_bdev_slot(base_info) * len;
+ 		iov->iov_len = len;
++		c->ios_remaining++;
+ 		rc = raid_bdev_readv_blocks_ext(base_info, base_info->app_thread_ch, iov, 1, member_lba,
+ 						c->member_len, raid_verify_syndrome_read_cb, c, NULL);
+ 		if (rc != 0) {
++			c->ios_remaining--;
+ 			c->io_status = rc;
+ 			break;
+ 		}
+-		c->ios_remaining++;
+ 	}
+ 	raid_verify_syndrome_read_done(c);
+ }
+@@ -875,8 +972,8 @@ raid_verify_open(struct raid_verify_ctx *c, const char *token, const char *what)
+ 
+ 	c->chunk_blocks = raid_bdev_locked_chunk_blocks(raid_bdev);
+ 	buf_len = c->chunk_blocks * raid_bdev->bdev.blocklen;
+-	c->buf_leg = spdk_dma_malloc(raid_bdev->num_base_bdevs * (buf_len + sizeof(struct iovec)), 4096,
+-				     NULL);
++	c->buf_leg = spdk_dma_malloc(raid_bdev->num_base_bdevs * buf_len, 4096, NULL);
++	c->legs = calloc(raid_bdev->num_base_bdevs, sizeof(*c->legs));
+ 	if (c->syndrome) {
+ 		c->buf_xor = spdk_dma_malloc(buf_len, 4096, NULL);
+ 	}
+@@ -886,7 +983,7 @@ raid_verify_open(struct raid_verify_ctx *c, const char *token, const char *what)
+ 	}
+ 	c->ch = spdk_bdev_get_io_channel(c->desc);
+ 	rc = -ENOMEM;
+-	if (c->ch == NULL || c->buf_leg == NULL || (c->syndrome && c->buf_xor == NULL)) {
++	if (c->ch == NULL || c->buf_leg == NULL || c->legs == NULL || (c->syndrome && c->buf_xor == NULL)) {
+ 		goto err;
+ 	}
+ 	if (c->resync) {
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 90da71d..a1a9329 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -560,6 +560,10 @@ DEFINE_STUB_V(raid_envelopes_get, (struct raid_envelopes *out));
+ DEFINE_STUB_V(raid_envelopes_set, (const struct raid_envelopes *envelopes));
+ DEFINE_STUB(spdk_bdev_get_block_size, uint32_t, (const struct spdk_bdev *bdev), 4096);
+ DEFINE_STUB(spdk_bdev_get_buf_align, size_t, (const struct spdk_bdev *bdev), 0);
++/* No member of this suite tells the checksums of its blocks (Evariops 0301). */
++DEFINE_STUB(spdk_bdev_nvme_io_passthru, int, (struct spdk_bdev_desc *desc,
++		struct spdk_io_channel *ch, const struct spdk_nvme_cmd *cmd, void *buf, size_t nbytes,
++		spdk_bdev_io_completion_cb cb, void *cb_arg), -ENOTSUP);
+ 
+ uint32_t
+ spdk_bdev_get_data_block_size(const struct spdk_bdev *bdev)
