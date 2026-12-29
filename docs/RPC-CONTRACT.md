@@ -131,6 +131,16 @@ No params, read-only, idempotent. Returns `boot_id` (per-process uuid), `tier_sb
 - `bdev_lvol_start_shallow_copy` answers `-ENODEV` for a volume whose deletion waits for its hosts.
 - **`bdev_lvol_snapshot` copies the first MiB of a volume that has something there** (0222), one cluster or as many as that takes, before it answers: the superblock and the map of a raid are written there, and must not need a cluster of a store that is full by then. A `bdev_lvol_delete` sent meanwhile waits for it. A store without room for the copy gives the snapshot all the same, and says so in its log.
 
+## Copying a snapshot to another bdev (patch 0303)
+
+`bdev_lvol_start_flat_copy {src_lvol_name, dst_bdev_name}` → `{operation_id}`
+
+- Copies **all that the snapshot reads**, each cluster once, whichever layer holds it. A cluster that no layer holds is not written: **the destination must read zeroes there already**, as a new thin volume does. `bdev_lvol_start_shallow_copy` copies the clusters of the snapshot itself, and nothing of its parents.
+- Followed by `bdev_lvol_check_shallow_copy {operation_id}`, like a shallow copy. `total_clusters` is the size of the volume, the most there may be to copy, until the copy ends; it is then what was copied.
+- Of both copies: `complete` means that nothing holds the volume or the destination any more. **`complete` and `error` are said once**, and the operation is unknown afterwards (`-ENODEV`).
+- `-ENODEV`: no such volume, its deletion waits for its hosts, or no such destination. What is only known once the copy has begun comes in its status, as an `error`: a volume that is not read-only (`-EPERM`), another operation on it (`-EBUSY`), a destination smaller than it, or whose blocks are larger than its own (`-EINVAL`).
+- A target older than 0303 answers that it does not know the method. Copy then each layer, the oldest first.
+
 ## Capacity and ENOSPC (patch 0009)
 
 A raid1 write to a **thin** member that is full returns NVMe `CAPACITY_EXCEEDED` to the host **without** failing the member: the write is NACKed and no leg is silently degraded away. **Divergence follows, by design**: both legs stay ONLINE but now disagree on that block. A NACKed write has indeterminate content, so this is correct block semantics, and the fork does **not** auto-reconverge. Treat that LBA as undefined until it is rewritten, and keep thin reservations symmetric across legs (placement-side) so the case stays rare. The raid counts it in `content_doubts` (below): it is for the control-plane to order the verify, and the repair, that settle it.

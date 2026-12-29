@@ -3,6 +3,7 @@
 """The contract of the tier RPCs, and of those of the lvol that place its clusters."""
 
 import errno
+import os
 import unittest
 
 from contract import ContractTest
@@ -334,6 +335,112 @@ class Tier(ContractTest):
         vol.host.close()
         self.rpc("bdev_lvol_delete", name="lvs/v")
         self.assertEqual(free_clusters(), free)
+
+    def test_flat_copy(self):
+        """A snapshot of three layers is copied in one go, each cluster once, from the layer that has it."""
+        def free_clusters():
+            return self.rpc("bdev_lvol_get_lvstores", lvs_name="lvs")[0]["free_clusters"]
+
+        def ends(copy):
+            # the end of a copy is said once
+            said = []
+
+            def ended():
+                said.append(self.rpc("bdev_lvol_check_shallow_copy", operation_id=copy))
+                return said[-1]["state"] != "in progress"
+            self.until("the copy ends", ended, 30)
+            return said[-1]
+
+        self.rpc("bdev_lvol_create_lvstore", bdev_name="d0", lvs_name="lvs", cluster_sz=MIB)
+        free = free_clusters()
+        self.rpc("bdev_lvol_create", lvol_name="v", size_in_mib=8, lvs_name="lvs",
+                 thin_provision=True)
+        port = free_port()
+        export(self.tgt, port, "nqn.2026-12.io.evariops:v", "lvs/v")
+        vol = Volume(8 * MIB, self.rng)
+        vol.host = Host(port, "nqn.2026-12.io.evariops:v")
+        # 0 to 4 in the oldest, 0 to 2 in the next one, 0 in the last: 9 clusters for 5 that are read
+        for snapshot, clusters in (("s1", 5), ("s2", 3), ("s3", 1)):
+            for c in range(clusters):
+                vol.write(c * CLUSTER_BLOCKS, CLUSTER_BLOCKS)
+            self.rpc("bdev_lvol_snapshot", lvol_name="lvs/v", snapshot_name=snapshot)
+        vol.host.close()
+        self.rpc("nvmf_delete_subsystem", nqn="nqn.2026-12.io.evariops:v")
+        self.rpc("bdev_lvol_create", lvol_name="d", size_in_mib=8, lvs_name="lvs",
+                 thin_provision=True)
+        self.rpc("bdev_lvol_create", lvol_name="small", size_in_mib=4, lvs_name="lvs",
+                 thin_provision=True)
+
+        copy = self.contract(self.tgt, "bdev_lvol_start_flat_copy",
+                             {"src_lvol_name": "lvs/s3", "dst_bdev_name": "lvs/d"}, refused=(
+                                 (errno.ENODEV, {"src_lvol_name": "lvs/none"}),
+                                 (errno.ENODEV, {"dst_bdev_name": "none"})))["operation_id"]
+        self.assertEqual(ends(copy), {"state": "complete", "copied_clusters": 5,
+                                      "total_clusters": 5})
+        # said once it has begun: a volume that is written, a destination too small
+        for src, dst, err in (("lvs/v", "lvs/d", errno.EPERM), ("lvs/s3", "lvs/small", errno.EINVAL)):
+            copy = self.rpc("bdev_lvol_start_flat_copy", src_lvol_name=src,
+                            dst_bdev_name=dst)["operation_id"]
+            failed = ends(copy)
+            self.assertEqual((failed["state"], failed["copied_clusters"]), ("error", 0))
+            self.assertEqual(failed["error"], os.strerror(err))
+        self.assertEqual(bdev(self.tgt, "lvs/d")["driver_specific"]["lvol"]
+                         ["num_allocated_clusters"], 5)
+        # ended: neither side is held any more
+        port = free_port()
+        export(self.tgt, port, "nqn.2026-12.io.evariops:d", "lvs/d")
+        vol.host = Host(port, "nqn.2026-12.io.evariops:d")
+        vol.check(self)
+        vol.host.close()
+        for name in ("lvs/v", "lvs/s3", "lvs/s2", "lvs/s1", "lvs/small", "lvs/d"):
+            self.rpc("bdev_lvol_delete", name=name)
+        self.assertEqual(free_clusters(), free)
+
+    def test_layers_deleted_during_a_flat_copy(self):
+        """A flat copy reads all the layers until its end. Those under the snapshot are deleted in the
+        meantime, but for the one it stands on, and the copy is the snapshot as it was."""
+        self.rpc("bdev_lvol_create_lvstore", bdev_name="d0", lvs_name="lvs", cluster_sz=MIB)
+        self.rpc("bdev_lvol_create", lvol_name="v", size_in_mib=8, lvs_name="lvs",
+                 thin_provision=True)
+        nqn = "nqn.2026-12.io.evariops:v"
+        port = free_port()
+        export(self.tgt, port, nqn, "lvs/v")
+        vol = Volume(8 * MIB, self.rng)
+        vol.host = Host(port, nqn)
+        # each layer has a cluster that none after it has, and one that all have
+        for i in range(4):
+            for c in (0, 1 + i, 5 + i % 3):
+                vol.write(c * CLUSTER_BLOCKS, CLUSTER_BLOCKS)
+            self.rpc("bdev_lvol_snapshot", lvol_name="lvs/v", snapshot_name=f"s{i}")
+        vol.host.close()
+
+        ms = 1000
+        self.rpc("bdev_delay_create", base_bdev_name="d1", name="slow", avg_read_latency=0,
+                 p99_read_latency=0, avg_write_latency=300 * ms, p99_write_latency=300 * ms)
+        self.rpc("bdev_wait_for_examine")
+        copy = self.rpc("bdev_lvol_start_flat_copy", src_lvol_name="lvs/s3",
+                        dst_bdev_name="slow")["operation_id"]
+
+        def status():
+            return self.rpc("bdev_lvol_check_shallow_copy", operation_id=copy)
+        self.refused(errno.EBUSY, self.tgt, "bdev_lvol_delete", name="lvs/s3")
+        self.refused(errno.EBUSY, self.tgt, "bdev_lvol_delete", name="lvs/s2")
+        self.until("a cluster is copied", lambda: status()["copied_clusters"] >= 1, 10)
+        for name in ("lvs/s1", "lvs/s0"):
+            self.rpc("bdev_lvol_delete", name=name)
+        self.assertEqual(status()["state"], "in progress")
+        said = []
+        self.until("the copy ends",
+                   lambda: said.append(status()) or said[-1]["state"] != "in progress", 30)
+        self.assertEqual((said[-1]["state"], said[-1]["copied_clusters"]), ("complete", 8))
+
+        self.rpc("bdev_delay_delete", name="slow")
+        nqn = "nqn.2026-12.io.evariops:d1"
+        port = free_port()
+        export(self.tgt, port, nqn, "d1")
+        vol.host = Host(port, nqn)
+        vol.check(self)
+        vol.host.close()
 
 
 if __name__ == "__main__":

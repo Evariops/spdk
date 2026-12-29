@@ -670,6 +670,7 @@ static const char *g_evariops_methods[] = {
 	"bdev_lvol_remap_clusters",
 	"bdev_lvol_get_allocated_ranges",
 	"bdev_lvol_quiesce", "bdev_lvol_unquiesce", "bdev_lvol_inflate_step",
+	"bdev_lvol_start_flat_copy",
 	"bdev_raid_rebuild_ranges", "bdev_raid_start_seeded_rebuild",
 	"bdev_raid_start_seeded_rebuild_from_epoch", "bdev_raid_get_rebuild_outcomes",
 	"bdev_raid_verify_ranges", "bdev_raid_restamp_copied_member",
