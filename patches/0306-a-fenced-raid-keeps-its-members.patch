@@ -1,0 +1,93 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 1824e50..a4237a9 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -876,6 +876,24 @@ raid_bdev_trims_differ(struct raid_bdev *raid_bdev, bool resync)
+ 	}
+ }
+ 
++/* Evariops 0306: a member that refuses what another one took has missed it, and leaves before the
++ * write is acknowledged. When none took it, the raid was fenced: the volume has another writer now,
++ * and no member is at fault. They used to be put out one after the other, by a flush or a resync of
++ * the raid itself as well. The raid then went with its last one, and its namespace from the hosts,
++ * which failed their I/O if they had not reached the new writer yet. */
++static void
++raid_bdev_fail_refusing_members(struct raid_bdev_io *raid_io)
++{
++	uint8_t i;
++
++	for (i = 0; i < raid_io->raid_bdev->num_base_bdevs && i < 64; i++) {
++		if (raid_io->refused & (1ull << i)) {
++			raid_bdev_fail_base_bdev(&raid_io->raid_bdev->base_bdev_info[i]);
++		}
++	}
++	raid_io->refused = 0;
++}
++
+ void
+ raid_bdev_io_complete(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status status)
+ {
+@@ -884,6 +902,10 @@ raid_bdev_io_complete(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status sta
+ 
+ 	spdk_trace_record(TRACE_BDEV_RAID_IO_DONE, 0, 0, (uintptr_t)raid_io, (uintptr_t)bdev_io);
+ 
++	if (spdk_unlikely(raid_io->refused != 0) && status == SPDK_BDEV_IO_STATUS_SUCCESS) {
++		raid_bdev_fail_refusing_members(raid_io);
++	}
++
+ 	if (raid_io->split.offset != RAID_OFFSET_BLOCKS_INVALID) {
+ 		struct iovec *split_iov = raid_io->split.iov;
+ 		const struct iovec *split_iov_orig = &raid_io->split.iov_copy;
+@@ -979,6 +1001,12 @@ raid_bdev_io_complete(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status sta
+ 							  SPDK_NVME_SC_CAPACITY_EXCEEDED);
+ 			return;
+ 		}
++		if (spdk_unlikely(raid_io->refused != 0)) {
++			/* Evariops 0306: the host has it wait for another path, or for this one */
++			spdk_bdev_io_complete_nvme_status(bdev_io, 0, SPDK_NVME_SCT_PATH,
++							  SPDK_NVME_SC_ASYMMETRIC_ACCESS_INACCESSIBLE);
++			return;
++		}
+ 		/* Evariops 0098: not before the superblock tells the members that took it from
+ 		 * those that did not */
+ 		if (spdk_unlikely(__atomic_load_n(&raid_io->raid_bdev->num_unrecorded_misses,
+@@ -1315,6 +1343,7 @@ raid_bdev_io_init(struct raid_bdev_io *raid_io, struct raid_bdev_io_channel *rai
+ 	raid_io->base_bdev_io_submitted = 0;
+ 	raid_io->completion_cb = NULL;
+ 	raid_io->enospc = false;	/* Evariops 0009 */
++	raid_io->refused = 0;
+ 	raid_io->trims_differ = false;
+ 	raid_io->wib_writes = NULL;
+ 	raid_io->split.offset = RAID_OFFSET_BLOCKS_INVALID;
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index e6eb879..03857f3 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -222,6 +222,9 @@ struct raid_bdev_io {
+ 	/* Evariops 0110: a member took the write when it was submitted */
+ 	bool				taken;
+ 
++	/* Evariops 0306: the members, by slot, that refused it for a reservation of another host */
++	uint64_t			refused;
++
+ 	/* Evariops 0292: what the first member to answer did for an UNMAP (SPDK_BDEV_UNMAP_*), and
+ 	 * whether another one did not do the same */
+ 	uint32_t			trimmed;
+diff --git a/module/bdev/raid/raid1.c b/module/bdev/raid/raid1.c
+index ecc6bb0..8722bde 100644
+--- a/module/bdev/raid/raid1.c
++++ b/module/bdev/raid/raid1.c
+@@ -89,7 +89,12 @@ raid1_member_write_completed(struct raid_bdev_io *raid_io, struct spdk_bdev_io *
+ 			struct raid_base_bdev_info *base_info;
+ 
+ 			base_info = raid_bdev_get_base_info(raid_io->raid_bdev, bdev_io->bdev);
+-			if (base_info) {
++			if (base_info && sct == SPDK_NVME_SCT_GENERIC &&
++			    sc == SPDK_NVME_SC_RESERVATION_CONFLICT &&
++			    raid_bdev_base_bdev_slot(base_info) < 64) {
++				/* Evariops 0306: its fault or not, by what the others do */
++				raid_io->refused |= 1ull << raid_bdev_base_bdev_slot(base_info);
++			} else if (base_info) {
+ 				raid_bdev_fail_base_bdev(base_info);
+ 			}
+ 		}
