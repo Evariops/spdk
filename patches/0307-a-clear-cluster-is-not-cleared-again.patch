@@ -1,0 +1,287 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index b3272b9..5629ac9 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -4005,6 +4005,55 @@ bs_user_op_again(void *arg)
+ 	bs_user_op_execute(arg);
+ }
+ 
++static void
++blob_clear_new_cluster(spdk_bs_sequence_t *seq, struct spdk_blob_copy_cluster_ctx *ctx)
++{
++	struct spdk_blob_store *bs = ctx->blob->bs;
++
++	bs_sequence_write_zeroes_dev(seq, bs_cluster_to_lba(bs, ctx->new_cluster),
++				     bs_cluster_to_lba(bs, 1), blob_write_copy_cpl, ctx);
++}
++
++/* Evariops 0307: a drive that was told to forget a cluster mostly reads as zeroes there. Clearing it
++ * again wears the drive as much as the data that follows, where a read costs it nothing. */
++static void
++blob_new_cluster_read(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
++	struct spdk_blob_store *bs = ctx->blob->bs;
++
++	if (bserrno == 0 && spdk_mem_all_zero(ctx->buf, bs->cluster_sz)) {
++		__atomic_store_n(&bs->unclear_clusters, 0, __ATOMIC_RELAXED);
++		/* With the flush of a cluster just cleared: the drive may not have made the trim
++		 * durable yet. */
++		blob_write_copy_cpl(seq, ctx, 0);
++		return;
++	}
++	__atomic_fetch_add(&bs->unclear_clusters, 1, __ATOMIC_RELAXED);
++	blob_clear_new_cluster(seq, ctx);
++}
++
++/* Evariops 0307: the reads are for nothing on a store whose drives take no trim, or did not have one
++ * yet: after a few in a row, one new cluster in 32 is looked at. */
++static bool
++blob_look_at_new_cluster(struct spdk_blob_copy_cluster_ctx *ctx)
++{
++	struct spdk_blob_store *bs = ctx->blob->bs;
++	uint32_t unclear = __atomic_load_n(&bs->unclear_clusters, __ATOMIC_RELAXED);
++
++	if (unclear < 8 || unclear % 32 == 0) {
++		ctx->buf = spdk_malloc(bs->cluster_sz, bs->dev->blocklen, NULL,
++				       SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
++	}
++	if (ctx->buf == NULL) {
++		__atomic_fetch_add(&bs->unclear_clusters, 1, __ATOMIC_RELAXED);
++		return false;
++	}
++	bs_sequence_read_dev(ctx->seq, ctx->buf, bs_cluster_to_lba(bs, ctx->new_cluster),
++			     bs_cluster_to_lba(bs, 1), blob_new_cluster_read, ctx);
++	return true;
++}
++
+ static void
+ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 			     struct spdk_io_channel *_ch,
+@@ -4132,7 +4181,7 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 
+ 	} else if (blob_op_covers_cluster(blob, op, cluster_start_io_unit)) {
+ 		blob_write_covering_op(ctx, op);
+-	} else {
++	} else if (!blob_look_at_new_cluster(ctx)) {
+ 		/*
+ 		 * A cluster whose backing reads as zeroes is handed out as the device left it: the part
+ 		 * the triggering write does not cover would read whatever an earlier blob wrote there,
+@@ -4140,8 +4189,7 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
+ 		 * one blob's data into another, and makes the legs of a mirror differ in bytes nobody
+ 		 * wrote. The cluster is cleared before the blob sees it.
+ 		 */
+-		bs_sequence_write_zeroes_dev(ctx->seq, bs_cluster_to_lba(blob->bs, ctx->new_cluster),
+-					     bs_cluster_to_lba(blob->bs, 1), blob_write_copy_cpl, ctx);
++		blob_clear_new_cluster(ctx->seq, ctx);
+ 	}
+ }
+ 
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index c1761de..b8871b4 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -263,6 +263,9 @@ struct spdk_blob_store {
+ 	TAILQ_HEAD(, bs_freed_cluster)	flushing_clusters;	/* those the flush in flight serves */
+ 	TAILQ_HEAD(, bs_freed_waiter)	freed_waiters;
+ 	uint64_t			num_freed_clusters;	/* of both lists; protected by used_lock */
++
++	/* Evariops 0307: how many new clusters in a row were not known to be clear already */
++	uint32_t			unclear_clusters;
+ 	struct spdk_poller		*freed_poller;
+ 
+ 	spdk_bs_esnap_dev_create	esnap_bs_dev_create;
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 0f81c34..0f8074a 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -5013,16 +5013,16 @@ blob_thin_prov_rw(void)
+ 	CU_ASSERT(g_bserrno == 0);
+ 	CU_ASSERT(free_clusters - 1 == spdk_bs_free_cluster_count(bs));
+ 	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 1);
+-	/* For thin-provisioned blob we need to write 20 io_units plus one page metadata and
+-	 * read 0 bytes. Each thread allocated a cluster and cleared it before inserting it,
+-	 * the one that lost the race included. */
+-	expected_bytes = 20 * io_unit_size + spdk_bs_get_page_size(bs) + 2 * spdk_bs_get_cluster_size(bs);
++	/* For thin-provisioned blob we need to write 20 io_units plus one page metadata. Each
++	 * thread allocated a cluster and found it clear before inserting it, the one that lost
++	 * the race included. */
++	expected_bytes = 20 * io_unit_size + spdk_bs_get_page_size(bs);
+ 	if (g_use_extent_table) {
+ 		/* Add one more page for EXTENT_PAGE write */
+ 		expected_bytes += spdk_bs_get_page_size(bs);
+ 	}
+ 	CU_ASSERT(g_dev_write_bytes - write_bytes == expected_bytes);
+-	CU_ASSERT(g_dev_read_bytes - read_bytes == 0);
++	CU_ASSERT(g_dev_read_bytes - read_bytes == 2 * spdk_bs_get_cluster_size(bs));
+ 
+ 	spdk_blob_io_read(blob, channel, payload_read, 4, 10, blob_op_complete, NULL);
+ 	poll_threads();
+@@ -5117,19 +5117,19 @@ blob_thin_prov_write_count_io(void)
+ 		CU_ASSERT(g_bserrno == 0);
+ 		CU_ASSERT(free_clusters - (2 * i + 1) == spdk_bs_free_cluster_count(bs));
+ 
+-		CU_ASSERT(g_dev_read_bytes == read_bytes);
+-		/* The write covers one io_unit of a new cluster: the cluster is cleared first. */
++		/* The write covers one io_unit of a new cluster, which is found clear first. */
++		CU_ASSERT(g_dev_read_bytes - read_bytes == CLUSTER_SZ);
+ 		if (!g_use_extent_table) {
+ 			/* For legacy metadata, we should have written the io_unit for
+ 			 * the write I/O, plus the blob's primary metadata page
+ 			 */
+-			expected_bytes = CLUSTER_SZ + io_unit_size + spdk_bs_get_page_size(bs);
++			expected_bytes = io_unit_size + spdk_bs_get_page_size(bs);
+ 		} else {
+ 			/* For extent table metadata, we should have written the io_unit for
+ 			 * the write I/O, plus 2 metadata pages - the extent page and the
+ 			 * blob's primary metadata page
+ 			 */
+-			expected_bytes = CLUSTER_SZ + io_unit_size + 2 * spdk_bs_get_page_size(bs);
++			expected_bytes = io_unit_size + 2 * spdk_bs_get_page_size(bs);
+ 		}
+ 		CU_ASSERT((g_dev_write_bytes - write_bytes) == expected_bytes);
+ 
+@@ -5158,13 +5158,13 @@ blob_thin_prov_write_count_io(void)
+ 		CU_ASSERT(free_clusters - (2 * i + 2) == spdk_bs_free_cluster_count(bs));
+ 		CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 2 * i + 2);
+ 
+-		CU_ASSERT(g_dev_read_bytes == read_bytes);
++		CU_ASSERT(g_dev_read_bytes - read_bytes == CLUSTER_SZ);
+ 		/*
+ 		 * For legacy metadata, we should have written the I/O and the primary metadata page.
+ 		 * For extent table metadata, we should have written the I/O and the extent metadata page.
+-		 * Both clear the new cluster first.
++		 * Both find the new cluster clear first.
+ 		 */
+-		expected_bytes = CLUSTER_SZ + io_unit_size + spdk_bs_get_page_size(bs);
++		expected_bytes = io_unit_size + spdk_bs_get_page_size(bs);
+ 		CU_ASSERT((g_dev_write_bytes - write_bytes) == expected_bytes);
+ 
+ 		/* Send unmap aligned to the whole cluster - should free it up */
+@@ -5267,6 +5267,98 @@ blob_thin_prov_new_cluster_reads_zeroes(void)
+ 	g_blobid = 0;
+ }
+ 
++/* Writes one io_unit of a cluster the blob does not have yet: what it wrote and read on the device. */
++static void
++ut_write_new_cluster(struct spdk_blob *blob, struct spdk_io_channel *channel, uint64_t cluster,
++		     uint64_t *written, uint64_t *read)
++{
++	uint8_t payload[BLOCKLEN];
++
++	memset(payload, 0xE5, sizeof(payload));
++	*written = g_dev_write_bytes;
++	*read = g_dev_read_bytes;
++	spdk_blob_io_write(blob, channel, payload, bs_cluster_to_io_unit(blob->bs, cluster), 1,
++			   blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	*written = g_dev_write_bytes - *written;
++	*read = g_dev_read_bytes - *read;
++}
++
++/*
++ * Evariops 0307. A new cluster that reads as zeroes, as a trimmed one mostly does, is not cleared
++ * again: that would wear the drive as much as the data. One that holds anything is cleared, down to
++ * its last byte. And on a device where every new cluster holds something, the reads mostly stop,
++ * until one is found clear again.
++ */
++static void
++blob_thin_prov_clear_cluster_is_not_cleared_again(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob *blob;
++	struct spdk_io_channel *channel;
++	struct spdk_blob_opts opts;
++	uint64_t cluster_size = spdk_bs_get_cluster_size(bs);
++	uint64_t io_units_per_cluster = cluster_size / spdk_bs_get_io_unit_size(bs);
++	uint64_t written, read, cluster, looked;
++	uint8_t *payload, *zeroes, *device;
++
++	channel = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(channel != NULL);
++	payload = malloc(cluster_size);
++	zeroes = calloc(1, cluster_size);
++	SPDK_CU_ASSERT_FATAL(payload != NULL && zeroes != NULL);
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.thin_provision = true;
++	opts.num_clusters = 46;
++	blob = ut_blob_create_and_open(bs, &opts);
++
++	ut_fill_free_clusters(bs, 0);
++	ut_write_new_cluster(blob, channel, 0, &written, &read);
++	CU_ASSERT(written < cluster_size);
++	CU_ASSERT(read == cluster_size);
++
++	/* The last byte of every free cluster holds something, and nothing else does. */
++	device = g_dev_buffer;
++	for (cluster = 0; cluster < bs->total_clusters; cluster++) {
++		if (!spdk_bit_pool_is_allocated(bs->used_clusters, cluster)) {
++			device[(cluster + 1) * cluster_size - 1] = 0xAA;
++		}
++	}
++	for (cluster = 1, looked = 0; cluster <= 40; cluster++) {
++		ut_write_new_cluster(blob, channel, cluster, &written, &read);
++		CU_ASSERT(written > cluster_size);
++		CU_ASSERT(read == 0 || read == cluster_size);
++		looked += read != 0;
++
++		memset(payload, 0xFF, cluster_size);
++		spdk_blob_io_read(blob, channel, payload, bs_cluster_to_io_unit(bs, cluster),
++				  io_units_per_cluster, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		CU_ASSERT(memcmp(payload + spdk_bs_get_io_unit_size(bs), zeroes,
++				 cluster_size - spdk_bs_get_io_unit_size(bs)) == 0);
++	}
++	/* The eight first, then one in 32. */
++	CU_ASSERT(looked == 9);
++
++	/* One found clear, and the next ones are looked at again. */
++	bs->unclear_clusters = 64;
++	ut_fill_free_clusters(bs, 0);
++	for (cluster = 41; cluster < 46; cluster++) {
++		ut_write_new_cluster(blob, channel, cluster, &written, &read);
++		CU_ASSERT(written < cluster_size);
++		CU_ASSERT(read == cluster_size);
++	}
++
++	free(payload);
++	free(zeroes);
++	spdk_bs_free_io_channel(channel);
++	poll_threads();
++	ut_blob_close_and_delete(bs, blob);
++}
++
+ /*
+  * A write that covers the whole new cluster leaves nothing of the device's old content, so the
+  * cluster is not cleared first: a rebuild or a copy writes whole clusters, and clearing each of
+@@ -5777,15 +5869,15 @@ blob_thin_prov_rle(void)
+ 	poll_threads();
+ 	CU_ASSERT(g_bserrno == 0);
+ 	CU_ASSERT(free_clusters - 1 == spdk_bs_free_cluster_count(bs));
+-	/* For thin-provisioned blob we need to write 10 pages plus one page metadata and
+-	 * read 0 bytes, and clear the new cluster before the write lands in it. */
+-	expected_bytes = 10 * io_unit_size + spdk_bs_get_page_size(bs) + spdk_bs_get_cluster_size(bs);
++	/* For thin-provisioned blob we need to write 10 pages plus one page metadata, and find
++	 * the new cluster clear before the write lands in it. */
++	expected_bytes = 10 * io_unit_size + spdk_bs_get_page_size(bs);
+ 	if (g_use_extent_table) {
+ 		/* Add one more page for EXTENT_PAGE write */
+ 		expected_bytes += spdk_bs_get_page_size(bs);
+ 	}
+ 	CU_ASSERT(g_dev_write_bytes - write_bytes == expected_bytes);
+-	CU_ASSERT(g_dev_read_bytes - read_bytes == 0);
++	CU_ASSERT(g_dev_read_bytes - read_bytes == spdk_bs_get_cluster_size(bs));
+ 
+ 	spdk_blob_io_read(blob, channel, payload_read, io_unit, 10, blob_op_complete, NULL);
+ 	poll_threads();
+@@ -14994,6 +15086,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite, blob_thin_prov_write_count_io);
+ 		CU_ADD_TEST(suite_bs, blob_thin_prov_new_cluster_reads_zeroes);
+ 		CU_ADD_TEST(suite_bs, blob_thin_prov_full_cluster_write_is_not_cleared_first);
++		CU_ADD_TEST(suite_bs, blob_thin_prov_clear_cluster_is_not_cleared_again);
+ 		CU_ADD_TEST(suite_bs, blob_thin_prov_write_zeroes_on_unallocated_cluster_allocates_nothing);
+ 		CU_ADD_TEST(suite, blob_thin_prov_unmap_cluster);
+ 		CU_ADD_TEST(suite_bs, blob_thin_prov_rle);
