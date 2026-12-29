@@ -1,0 +1,127 @@
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index 9732f3f..d454b38 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -2732,10 +2732,14 @@ bdev_nvme_reconnect_ctrlr_poll(void *arg)
+ 	struct nvme_ctrlr *nvme_ctrlr = arg;
+ 	int rc = -ETIMEDOUT;
+ 
+-	if (bdev_nvme_check_ctrlr_loss_timeout(nvme_ctrlr)) {
++	if (bdev_nvme_check_ctrlr_loss_timeout(nvme_ctrlr) ||
++	    (nvme_ctrlr->destruct &&
++	     nvme_ctrlr->active_path_id->trid.trtype == SPDK_NVME_TRANSPORT_TCP)) {
+ 		/* Mark the ctrlr as failed. The next call to
+ 		 * spdk_nvme_ctrlr_reconnect_poll_async() will then
+ 		 * do the necessary cleanup and return failure.
++		 * Evariops 0250: so does a deleted one, whose target may never answer. Over TCP, as
++		 * in 0173: a PCIe drive has to be ready again to be shut down.
+ 		 */
+ 		spdk_nvme_ctrlr_fail(nvme_ctrlr->ctrlr);
+ 	}
+@@ -5546,6 +5550,13 @@ _nvme_ctrlr_populate_namespaces(struct nvme_ctrlr *nvme_ctrlr,
+ 		ctx->populates_in_progress = 1;
+ 	}
+ 
++	/* Evariops 0250: a deleted controller has let its namespaces go. One that is found now, by a
++	 * reconnection that was under way, would hold it for ever: nobody lets that one go. */
++	if (nvme_ctrlr->destruct) {
++		nvme_ctrlr_populate_namespaces_try_finish(nvme_ctrlr, &ctx);
++		return;
++	}
++
+ 	if (!changed_ns_list) {
+ 		/* Full scan: check all existing namespaces and look for new ones. */
+ 		RB_FOREACH_SAFE(nvme_ns, nvme_ns_tree, &nvme_ctrlr->namespaces, tmp) {
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index cd89780..b4fa664 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -369,6 +369,7 @@ struct spdk_nvme_ctrlr {
+ 	bool				attached;
+ 	bool				is_failed;
+ 	bool				fail_reset;
++	bool				reconnect_hangs;
+ 	bool				is_removed;
+ 	spdk_nvme_aer_cb		aer_cb_fn;
+ 	spdk_nvme_ns_attr_changed_cb	ns_attr_changed_cb_fn;
+@@ -955,7 +956,11 @@ spdk_nvme_ctrlr_free_io_qpair(struct spdk_nvme_qpair *qpair)
+ int
+ spdk_nvme_ctrlr_reconnect_poll_async(struct spdk_nvme_ctrlr *ctrlr)
+ {
+-	if (ctrlr->fail_reset) {
++	if (ctrlr->reconnect_hangs && !ctrlr->is_failed) {
++		return -EAGAIN;
++	}
++
++	if (ctrlr->fail_reset || ctrlr->reconnect_hangs) {
+ 		ctrlr->is_failed = true;
+ 		return -EIO;
+ 	}
+@@ -9002,6 +9007,59 @@ test_delete_ctrlr_whose_target_hangs(void)
+ 	g_opts.bdev_retry_count = 0;
+ }
+ 
++/* Evariops 0250: the controller is deleted while it is connected again. */
++static void
++test_delete_ctrlr_during_reconnection(void)
++{
++	struct spdk_bdev_nvme_ctrlr_opts bdev_opts = {};
++	struct spdk_nvme_ctrlr_opts opts = {.hostnqn = UT_HOSTNQN};
++	const char *attached_names[UT_ATTACHED_NAMES_MAX] = {};
++	struct spdk_nvme_transport_id trid = {};
++	struct spdk_nvme_ctrlr *ctrlr;
++	struct nvme_ctrlr *nvme_ctrlr;
++	enum { PCIE, TCP, TCP_HANGS, NEW_NAMESPACE, CASES } i;
++
++	set_thread(0);
++	spdk_bdev_nvme_get_default_ctrlr_opts(&bdev_opts);
++	ut_init_trid(&trid);
++	g_ut_attach_ctrlr_status = 0;
++	g_ut_attach_bdev_count = 1;
++
++	for (i = PCIE; i < CASES; i++) {
++		ctrlr = ut_attach_ctrlr(&trid, 2, false, false);
++		SPDK_CU_ASSERT_FATAL(ctrlr != NULL);
++		ctrlr->ns[1].is_active = false;
++		CU_ASSERT(spdk_bdev_nvme_create(&trid, "nvme0", attached_names,
++						UT_ATTACHED_NAMES_MAX, attach_ctrlr_done, NULL,
++						&opts, &bdev_opts) == 0);
++		ut_complete_async_attach();
++		nvme_ctrlr = nvme_ctrlr_get_by_name("nvme0");
++		SPDK_CU_ASSERT_FATAL(nvme_ctrlr != NULL);
++		CU_ASSERT(nvme_ctrlr_get_ns(nvme_ctrlr, 1) != NULL);
++		if (i == PCIE || i == NEW_NAMESPACE) {
++			nvme_ctrlr->active_path_id->trid.trtype = SPDK_NVME_TRANSPORT_PCIE;
++		}
++
++		CU_ASSERT(bdev_nvme_reset_ctrlr(nvme_ctrlr) == 0);
++		ctrlr->reconnect_hangs = true;
++		poll_thread_times(0, 20);
++		CU_ASSERT(nvme_ctrlr->resetting == true);
++
++		CU_ASSERT(bdev_nvme_start_ctrlr_destruct(nvme_ctrlr, true) == 0);
++		CU_ASSERT(nvme_ctrlr_get_ns(nvme_ctrlr, 1) == NULL);
++		ctrlr->ns[1].is_active = i == NEW_NAMESPACE;
++		if (i == TCP_HANGS) {
++			/* It goes whatever its target does. */
++			poll_thread_times(0, 20);
++			CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL || !nvme_ctrlr->resetting);
++		}
++		ctrlr->reconnect_hangs = false;
++		/* It takes no namespace back. */
++		ut_complete_async_delete();
++		SPDK_CU_ASSERT_FATAL(nvme_ctrlr_get_by_name("nvme0") == NULL);
++	}
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -9062,6 +9120,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_disable_enable_ctrlr);
+ 	CU_ADD_TEST(suite, test_delete_ctrlr_done);
+ 	CU_ADD_TEST(suite, test_delete_ctrlr_whose_target_hangs);
++	CU_ADD_TEST(suite, test_delete_ctrlr_during_reconnection);
+ 	CU_ADD_TEST(suite, test_ns_remove_during_reset);
+ 	CU_ADD_TEST(suite, test_io_path_is_current);
+ 	CU_ADD_TEST(suite, test_bdev_reset_abort_io);

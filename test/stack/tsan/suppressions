@@ -19,6 +19,16 @@ race_top:spdk_log_deprecated
 # "This controller failed", a bool set once under the lock of the controller, that the path of
 # the I/O reads without it: it is seen a poll later.
 race_top:nvme_ctrlr_fail
+# Whether a controller has failed, or its I/O waited long enough: flags that the app thread alone
+# changes, read by the thread of an I/O that waits to be sent again. It sees it at the next try.
+race_top:nvme_ctrlr_is_failed
+# The number of requests of an I/O queue, that each new queue writes back into the options: the
+# same one every time.
+race_top:bdev_nvme_create_qpair
+# The controller of a queue whose Connect is under way on the thread of the subsystem, as its host
+# goes. It is read to free the event requests of an admin queue, and this one is an I/O queue. It is
+# read again once the Connect has ended.
+race_top:nvmf_qpair_free_aer
 # The clusters of a blob, as an I/O reads them while the metadata thread gives a place to one that
 # had none. The I/O that finds no place yet asks for one: blob_insert_cluster_msg sees that there is
 # one, and it goes there.
@@ -44,3 +54,11 @@ race_top:raid_bdev_write_info_json
 # The lock of an NVMe controller is held all along its reset, that of the driver taken meanwhile,
 # and the reverse by a controller that is being attached: all of it by the app thread.
 deadlock:spdk_nvme_scan_attached
+# The same of a discovery, whose poller attaches what a log page names under the lock of its own
+# controller, and lets that one go while another is being reset. Only the app thread takes the lock
+# of the driver, and that of a discovery controller, which has no I/O queue.
+deadlock:discovery_poller
+# Those of two controllers that are being reset at the same time: each is held from one poll of its
+# reset to the next, and the other is polled in between, by the app thread. A thread of the I/O takes
+# one of them at a time.
+deadlock:bdev_nvme_reconnect_ctrlr_poll

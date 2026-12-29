@@ -1,0 +1,249 @@
+diff --git a/module/bdev/uring/bdev_uring.c b/module/bdev/uring/bdev_uring.c
+index 64ba3e5..c1044fb 100644
+--- a/module/bdev/uring/bdev_uring.c
++++ b/module/bdev/uring/bdev_uring.c
+@@ -62,8 +62,16 @@ struct bdev_uring_zoned_dev {
+ 	uint32_t		lba_shift;
+ };
+ 
++struct bdev_uring_task;
++
+ struct bdev_uring_io_channel {
+ 	struct bdev_uring_group_channel		*group_ch;
++	/* Evariops 0254: the write zeroes and the unmaps that wait for their turn, how many the
++	 * kernel has, and how many write zeroes went ahead of an unmap that waits. */
++	TAILQ_HEAD(, bdev_uring_task)		zeroes;
++	TAILQ_HEAD(, bdev_uring_task)		unmaps;
++	uint32_t				zeroing;
++	uint32_t				ahead;
+ };
+ 
+ struct bdev_uring_group_channel {
+@@ -113,6 +121,16 @@ static TAILQ_HEAD(, bdev_uring) g_uring_bdev_head = TAILQ_HEAD_INITIALIZER(g_uri
+ #define SPDK_URING_QUEUE_DEPTH 512
+ #define MAX_EVENTS_PER_POLL 32
+ 
++/* Evariops 0254: the kernel zeroes one range of a disk at a time, whole, and what comes meanwhile
++ * waits behind it: the first write to a cluster of any volume of that disk, and the flushes too once
++ * the kernel's workers all wait. So a large range goes in pieces of 8 MiB: 8 ms of a drive that
++ * writes 1 GiB/s, and 2 s more to clear 4 TB. The kernel has two at once, one to run and one to
++ * follow it. The zeroes of a first write go ahead of the unmaps of a volume that is deleted, up to
++ * 16 in a row. */
++#define URING_ZEROING_PIECE (8 * 1024 * 1024)
++#define URING_ZEROING_DEPTH 2
++#define URING_ZEROES_AHEAD 16
++
+ static int
+ bdev_uring_get_ctx_size(void)
+ {
+@@ -407,31 +425,67 @@ bdev_uring_detect_zeroing(struct bdev_uring *uring, uint64_t size)
+ 	}
+ }
+ 
+-static int
+-bdev_uring_zero(struct bdev_uring *uring, struct spdk_io_channel *ch, struct bdev_uring_task *uring_task,
+-		int mode, uint64_t offset, uint64_t nbytes)
++/* Evariops 0254: gives the kernel the next of the write zeroes and unmaps that wait. */
++static void
++bdev_uring_zero_next(struct bdev_uring_io_channel *uring_ch)
+ {
+-	struct bdev_uring_io_channel *uring_ch = spdk_io_channel_get_ctx(ch);
+ 	struct bdev_uring_group_channel *group_ch = uring_ch->group_ch;
++	struct bdev_uring_task *uring_task;
++	struct spdk_bdev_io *bdev_io;
+ 	struct io_uring_sqe *sqe;
++	struct bdev_uring *uring;
++	int mode;
++
++	while (uring_ch->zeroing < URING_ZEROING_DEPTH) {
++		uring_task = TAILQ_FIRST(&uring_ch->unmaps);
++		if (!TAILQ_EMPTY(&uring_ch->zeroes) &&
++		    (uring_task == NULL || uring_ch->ahead < URING_ZEROES_AHEAD)) {
++			uring_ch->ahead = uring_task == NULL ? 0 : uring_ch->ahead + 1;
++			uring_task = TAILQ_FIRST(&uring_ch->zeroes);
++			TAILQ_REMOVE(&uring_ch->zeroes, uring_task, link);
++		} else if (uring_task != NULL) {
++			uring_ch->ahead = 0;
++			TAILQ_REMOVE(&uring_ch->unmaps, uring_task, link);
++		} else {
++			return;
++		}
+ 
+-	sqe = io_uring_get_sqe(&group_ch->uring);
+-	if (!sqe) {
+-		URING_DEBUGLOG(uring, "get sqe failed as out of resource\n");
+-		return -ENOMEM;
+-	}
++		bdev_io = spdk_bdev_io_from_ctx(uring_task);
++		uring = uring_from_bdev(bdev_io->bdev);
++		mode = bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP ? URING_PUNCH_HOLE : URING_ZERO_RANGE;
++		if (__atomic_load_n(&uring->zeroing_refused, __ATOMIC_RELAXED) == mode) {
++			mode = mode == URING_ZERO_RANGE ? URING_PUNCH_HOLE : URING_ZERO_RANGE;
++		}
+ 
+-	if (__atomic_load_n(&uring->zeroing_refused, __ATOMIC_RELAXED) == mode) {
+-		mode = mode == URING_ZERO_RANGE ? URING_PUNCH_HOLE : URING_ZERO_RANGE;
++		sqe = io_uring_get_sqe(&group_ch->uring);
++		if (!sqe) {
++			URING_DEBUGLOG(uring, "get sqe failed as out of resource\n");
++			spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_NOMEM);
++			continue;
++		}
++		io_uring_prep_fallocate(sqe, uring->fd, mode,
++					bdev_io->u.bdev.offset_blocks * bdev_io->bdev->blocklen,
++					bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen);
++		io_uring_sqe_set_data(sqe, uring_task);
++		uring_task->len = 0;
++		uring_task->zeroing = mode;
++		uring_ch->zeroing++;
++		group_ch->io_pending++;
+ 	}
+-	io_uring_prep_fallocate(sqe, uring->fd, mode, offset, nbytes);
+-	io_uring_sqe_set_data(sqe, uring_task);
+-	uring_task->len = 0;
+-	uring_task->zeroing = mode;
+-	uring_task->ch = uring_ch;
++}
+ 
+-	group_ch->io_pending++;
+-	return 0;
++static void
++bdev_uring_zero(struct bdev_uring_io_channel *uring_ch, struct spdk_bdev_io *bdev_io)
++{
++	struct bdev_uring_task *uring_task = (struct bdev_uring_task *)bdev_io->driver_ctx;
++
++	uring_task->ch = uring_ch;
++	if (bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP) {
++		TAILQ_INSERT_TAIL(&uring_ch->unmaps, uring_task, link);
++	} else {
++		TAILQ_INSERT_TAIL(&uring_ch->zeroes, uring_task, link);
++	}
++	bdev_uring_zero_next(uring_ch);
+ }
+ 
+ /* The file or the device does not take the mode, or no more: tmpfs has no ZERO_RANGE, and a drive
+@@ -529,6 +583,11 @@ bdev_uring_reap(struct bdev_uring_group_channel *group_ch, int max)
+ 
+ 		uring_task->ch->group_ch->io_inflight--;
+ 		io_uring_cqe_seen(ring, cqe);
++		if (bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP ||
++		    bdev_io->type == SPDK_BDEV_IO_TYPE_WRITE_ZEROES) {
++			uring_task->ch->zeroing--;
++			bdev_uring_zero_next(uring_task->ch);
++		}
+ 		spdk_bdev_io_complete(bdev_io, status);
+ 		count++;
+ 	}
+@@ -995,14 +1054,7 @@ _bdev_uring_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev
+ 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
+ 	case SPDK_BDEV_IO_TYPE_UNMAP:
+ 		/* Evariops 0170 */
+-		if (bdev_uring_zero(uring_from_bdev(bdev_io->bdev), ch,
+-				    (struct bdev_uring_task *)bdev_io->driver_ctx,
+-				    bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP ? URING_PUNCH_HOLE :
+-				    URING_ZERO_RANGE,
+-				    bdev_io->u.bdev.offset_blocks * bdev_io->bdev->blocklen,
+-				    bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen) == -ENOMEM) {
+-			spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_NOMEM);
+-		}
++		bdev_uring_zero(spdk_io_channel_get_ctx(ch), bdev_io);
+ 		return 0;
+ 	default:
+ 		return -1;
+@@ -1051,6 +1103,8 @@ bdev_uring_create_cb(void *io_device, void *ctx_buf)
+ 		return -ENOMEM;
+ 	}
+ 	ch->group_ch = spdk_io_channel_get_ctx(group_ch);
++	TAILQ_INIT(&ch->zeroes);
++	TAILQ_INIT(&ch->unmaps);
+ 
+ 	return 0;
+ }
+@@ -1290,6 +1344,10 @@ create_uring_bdev(const struct bdev_uring_opts *opts)
+ 	uring->bdev.blockcnt = bdev_size / uring->bdev.blocklen;
+ 	uring->bdev.ctxt = uring;
+ 	bdev_uring_detect_zeroing(uring, bdev_size);
++	/* Evariops 0254: the bdev layer cuts what is larger */
++	uring->bdev.max_unmap = spdk_max(URING_ZEROING_PIECE / uring->bdev.blocklen, 1u);
++	uring->bdev.max_unmap_segments = 1;
++	uring->bdev.max_write_zeroes = uring->bdev.max_unmap;
+ 
+ 	uring->bdev.fn_table = &uring_fn_table;
+ 
+diff --git a/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c b/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
+index e666bf7..a55ef9e 100644
+--- a/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
++++ b/test/unit/lib/bdev/bdev_uring.c/bdev_uring_ut.c
+@@ -428,6 +428,64 @@ test_no_ring(void)
+ 	ut_stop();
+ }
+ 
++/* The kernel zeroes one range of a disk at a time, and has no more than the next one to wait. What
++ * a volume's first write zeroes goes ahead of a deletion's unmaps, which move on all the same, and
++ * neither holds a write back. */
++static void
++test_zeroing_order(void)
++{
++	struct ut_io *unmaps[4], *zeroes[40], *write;
++	int i, given;
++
++	ut_start();
++	CU_ASSERT(g_ut.bdev->max_unmap * g_ut.bdev->max_unmap_segments == 8 * 1024 * 1024 / UT_BLOCK);
++	CU_ASSERT(g_ut.bdev->max_write_zeroes == 8 * 1024 * 1024 / UT_BLOCK);
++
++	for (i = 0; i < 4; i++) {
++		unmaps[i] = ut_submit(SPDK_BDEV_IO_TYPE_UNMAP, 1, NULL);
++	}
++	poll_threads();
++	SPDK_CU_ASSERT_FATAL(g_ut.own.sq_head == 2);
++	write = ut_submit(SPDK_BDEV_IO_TYPE_WRITE, 1, NULL);
++	poll_threads();
++	CU_ASSERT(g_ut.own.sq_head == 3);
++	ut_own_done(write, UT_BLOCK);
++	ut_check(write, SPDK_BDEV_IO_STATUS_SUCCESS);
++
++	for (i = 0; i < 40; i++) {
++		zeroes[i] = ut_submit(SPDK_BDEV_IO_TYPE_WRITE_ZEROES, 1, NULL);
++	}
++	poll_threads();
++	CU_ASSERT(g_ut.own.sq_head == 3);
++	ut_own_done(unmaps[0], 0);
++	ut_check(unmaps[0], SPDK_BDEV_IO_STATUS_SUCCESS);
++	ut_own_done(unmaps[1], 0);
++	ut_check(unmaps[1], SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_ut.own.sq_head == 5);
++
++	/* in the order the kernel was given them: an unmap after 16 zeroes */
++	given = 0;
++	for (i = 0; i < 40; i++) {
++		if (i == 16 || i == 32) {
++			CU_ASSERT(unmaps[2 + given]->task.zeroing == URING_PUNCH_HOLE);
++			ut_own_done(unmaps[2 + given], 0);
++			ut_check(unmaps[2 + given], SPDK_BDEV_IO_STATUS_SUCCESS);
++			given++;
++		}
++		CU_ASSERT(zeroes[i]->task.zeroing == URING_ZERO_RANGE);
++		CU_ASSERT(i + 1 == 40 || i + 1 == 16 || i + 1 == 32 ||
++			  zeroes[i + 1]->task.zeroing == URING_ZERO_RANGE);
++		CU_ASSERT(i + 2 >= 40 || i + 2 == 16 || i + 2 == 32 ||
++			  zeroes[i + 2]->task.zeroing == 0);
++		ut_own_done(zeroes[i], 0);
++		ut_check(zeroes[i], SPDK_BDEV_IO_STATUS_SUCCESS);
++	}
++	CU_ASSERT(g_ut.own.sq_head == 3 + 2 + 40);
++	poll_threads();
++	CU_ASSERT(g_ut.own.sq_head == g_ut.own.r->sq.sqe_tail);
++	ut_stop();
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -440,6 +498,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_zero_copy_io);
+ 	CU_ADD_TEST(suite, test_partial_submission);
+ 	CU_ADD_TEST(suite, test_no_ring);
++	CU_ADD_TEST(suite, test_zeroing_order);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();

@@ -1,0 +1,88 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 58f70ed..ca7476c 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -3300,12 +3300,19 @@ blob_resize(struct spdk_blob *blob, uint64_t sz)
+ 		}
+ 	}
+ 
+-	/* If we are shrinking the blob, we must adjust num_allocated_clusters */
+-	for (i = sz; i < num_clusters; i++) {
++	/* If we are shrinking the blob, we must adjust num_allocated_clusters.
++	 * Evariops 0267: from the size that it had, whatever the array still holds. And growing again
++	 * before they are released, it has some back. */
++	for (i = sz; i < blob->active.num_clusters; i++) {
+ 		if (blob->active.clusters[i] != 0) {
+ 			blob->active.num_allocated_clusters--;
+ 		}
+ 	}
++	for (i = blob->active.num_clusters; i < num_clusters; i++) {
++		if (blob->active.clusters[i] != 0) {
++			blob->active.num_allocated_clusters++;
++		}
++	}
+ 
+ 	blob->active.num_clusters = sz;
+ 	blob->active.num_extent_pages = new_num_ep;
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 718b493..c7f2d8b 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -7201,6 +7201,7 @@ blob_shrink_during_a_shrink(void)
+ 	}
+ 	CU_ASSERT(second == 0);
+ 	CU_ASSERT(spdk_bs_free_cluster_count(bs) == FIRST - SECOND);
++	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob[0]) == SECOND);
+ 	CU_ASSERT(ut_count_clusters(blob[0], channel, SECOND, 0x5a) == SECOND);
+ 	CU_ASSERT(ut_count_clusters(blob[1], channel, CLUSTERS, 0x5a) == CLUSTERS);
+ 	dev->unmap = dev_unmap;
+@@ -7236,6 +7237,41 @@ blob_shrink_during_a_shrink(void)
+ 	g_bs = NULL;
+ }
+ 
++/* Evariops 0267: resized several times before its metadata is written, a volume counts the clusters
++ * that it has, as it does once loaded again. */
++static void
++blob_resizes_count_their_clusters(void)
++{
++	static const uint32_t sizes[] = { 20, 10, 30, 5, 45, 25 };
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	spdk_blob_id blobid;
++	uint32_t i;
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.num_clusters = 40;
++	blob = ut_blob_create_and_open(bs, &opts);
++	blobid = spdk_blob_get_id(blob);
++	for (i = 0; i < SPDK_COUNTOF(sizes); i++) {
++		spdk_blob_resize(blob, sizes[i], blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == sizes[i]);
++	}
++	spdk_blob_sync_md(blob, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++
++	ut_bs_dirty_load(&bs, NULL);
++	spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
++	CU_ASSERT(spdk_blob_get_num_allocated_clusters(g_blob) == sizes[SPDK_COUNTOF(sizes) - 1]);
++	ut_blob_close_and_delete(bs, g_blob);
++}
++
+ /*
+  * Evariops 0091: power is cut during a metadata sync, on a device that has kept, of the writes
+  * since its last flush, the root page alone, or all of them but the root page. The blob is found
+@@ -14286,6 +14322,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_delete_with_unmaps_that_fail);
+ 		CU_ADD_TEST(suite, blob_delete_scattered);
+ 		CU_ADD_TEST(suite, blob_shrink_during_a_shrink);
++		CU_ADD_TEST(suite_bs, blob_resizes_count_their_clusters);
+ 		CU_ADD_TEST(suite_bs, blob_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_resized_clone_outlives_its_snapshot);
+ 		CU_ADD_TEST(suite_bs, blob_resized_chain_outlives_its_snapshots);

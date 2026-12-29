@@ -1,0 +1,91 @@
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index 6e5e81c..e51e7b8 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -7875,8 +7875,11 @@ remove_discovery_entry(struct nvme_ctrlr *nvme_ctrlr)
+ 			DISCOVERY_INFOLOG(d_ctx, "Remove discovery entry: %s:%s:%s\n",
+ 					  trid.subnqn, trid.traddr, trid.trsvcid);
+ 
+-			/* Fail discovery ctrlr to force reattach attempt */
+-			spdk_nvme_ctrlr_fail(d_ctx->ctrlr);
++			/* Fail discovery ctrlr to force reattach attempt. Evariops 0264: one that is
++			 * lost as well, with its node, reads the log page once it is attached. */
++			if (d_ctx->ctrlr != NULL) {
++				spdk_nvme_ctrlr_fail(d_ctx->ctrlr);
++			}
+ 		}
+ 	}
+ }
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index ebebec1..604ddaf 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -8929,6 +8929,60 @@ test_add_secondary_trid_detaches_async(void)
+ 	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
+ }
+ 
++/* Evariops 0264: a node that is lost takes its discovery controller away, then the others at the end of
++ * their loss timeout. */
++static void
++test_discovered_ctrlr_is_lost(void)
++{
++	struct spdk_nvme_transport_id trid = {};
++	struct spdk_nvme_ctrlr ctrlr, discovery_ctrlr;
++	struct discovery_ctx d_ctx = {};
++	struct discovery_entry_ctx *entry_ctx;
++	struct nvme_ctrlr *nvme_ctrlr;
++	int i;
++
++	ut_init_trid(&trid);
++	set_thread(0);
++	TAILQ_INIT(&d_ctx.nvm_entry_ctxs);
++	TAILQ_INSERT_TAIL(&g_discovery_ctxs, &d_ctx, tailq);
++
++	for (i = 0; i < 2; i++) {
++		memset(&discovery_ctrlr, 0, sizeof(discovery_ctrlr));
++		d_ctx.ctrlr = i == 0 ? &discovery_ctrlr : NULL;
++		entry_ctx = calloc(1, sizeof(*entry_ctx));
++		SPDK_CU_ASSERT_FATAL(entry_ctx != NULL);
++		entry_ctx->entry.trtype = trid.trtype;
++		entry_ctx->entry.adrfam = trid.adrfam;
++		memcpy(entry_ctx->entry.traddr, trid.traddr, sizeof(entry_ctx->entry.traddr));
++		memcpy(entry_ctx->entry.trsvcid, trid.trsvcid, sizeof(entry_ctx->entry.trsvcid));
++		memcpy(entry_ctx->entry.subnqn, trid.subnqn, sizeof(trid.subnqn));
++		TAILQ_INSERT_TAIL(&d_ctx.nvm_entry_ctxs, entry_ctx, tailq);
++
++		memset(&ctrlr, 0, sizeof(ctrlr));
++		TAILQ_INIT(&ctrlr.active_io_qpairs);
++		CU_ASSERT(nvme_ctrlr_create(&ctrlr, "nvme0", &trid, NULL) == 0);
++		nvme_ctrlr = nvme_ctrlr_get_by_name("nvme0");
++		SPDK_CU_ASSERT_FATAL(nvme_ctrlr != NULL);
++		nvme_ctrlr->opts.ctrlr_loss_timeout_sec = 1;
++		nvme_ctrlr->opts.reconnect_delay_sec = 1;
++		ctrlr.fail_reset = true;
++		CU_ASSERT(bdev_nvme_reset_ctrlr(nvme_ctrlr) == 0);
++		poll_threads();
++		spdk_delay_us(SPDK_SEC_TO_USEC);
++		poll_threads();
++		spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
++		poll_threads();
++		ut_complete_async_delete();
++
++		CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
++		CU_ASSERT(TAILQ_EMPTY(&d_ctx.nvm_entry_ctxs));
++		/* one that is there is attached again, for its log page */
++		CU_ASSERT(discovery_ctrlr.is_failed == (i == 0));
++	}
++
++	TAILQ_REMOVE(&g_discovery_ctxs, &d_ctx, tailq);
++}
++
+ /* A discovery over LOCAL would wait, on this reactor, for a target that it runs on. */
+ static void
+ test_discovery_over_local_is_refused(void)
+@@ -9350,6 +9404,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_write_cache_gained);
+ 	CU_ADD_TEST(suite, test_add_secondary_trid_detaches_async);
+ 	CU_ADD_TEST(suite, test_discovery_over_local_is_refused);
++	CU_ADD_TEST(suite, test_discovered_ctrlr_is_lost);
+ 	CU_ADD_TEST(suite, test_io_timeout_over_fabrics_reads_no_register);
+ 
+ 	allocate_threads(3);

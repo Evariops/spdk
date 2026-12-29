@@ -1,0 +1,28 @@
+diff --git a/module/bdev/aio/bdev_aio.c b/module/bdev/aio/bdev_aio.c
+index 23a0dc6..2895071 100644
+--- a/module/bdev/aio/bdev_aio.c
++++ b/module/bdev/aio/bdev_aio.c
+@@ -121,6 +121,8 @@ static TAILQ_HEAD(, file_disk) g_aio_disk_head = TAILQ_HEAD_INITIALIZER(g_aio_di
+ 
+ #define SPDK_AIO_QUEUE_DEPTH 128
+ #define MAX_EVENTS_PER_POLL 32
++/* Evariops 0258: what one fallocate clears at most */
++#define AIO_FALLOCATE_PIECE (1024 * 1024)
+ 
+ static int
+ bdev_aio_get_ctx_size(void)
+@@ -1105,6 +1107,14 @@ create_aio_bdev(const char *name, const char *filename, uint32_t block_size, boo
+ 		spdk_uuid_copy(&fdisk->disk.uuid, uuid);
+ 	}
+ 
++	if (fdisk->fallocate) {
++		/* Evariops 0258: the reactor waits for each fallocate, and the kernel holds back what
++		 * would write to the disk meanwhile. The bdev layer cuts what is larger, 8 at a time. */
++		fdisk->disk.max_unmap = spdk_max(AIO_FALLOCATE_PIECE / fdisk->disk.blocklen, 1u);
++		fdisk->disk.max_unmap_segments = 1;
++		fdisk->disk.max_write_zeroes = fdisk->disk.max_unmap;
++	}
++
+ 	fdisk->disk.fn_table = &aio_fn_table;
+ 
+ 	spdk_io_device_register(fdisk, bdev_aio_create_cb, bdev_aio_destroy_cb,

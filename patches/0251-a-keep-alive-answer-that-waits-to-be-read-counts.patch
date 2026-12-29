@@ -1,0 +1,88 @@
+diff --git a/lib/nvme/nvme_ctrlr.c b/lib/nvme/nvme_ctrlr.c
+index 66aae8f..49a4339 100644
+--- a/lib/nvme/nvme_ctrlr.c
++++ b/lib/nvme/nvme_ctrlr.c
+@@ -5207,16 +5207,23 @@ nvme_ctrlr_keep_alive(struct spdk_nvme_ctrlr *ctrlr)
+ 	}
+ 
+ 	/* Evariops 0172: two in a row without an answer, a whole keep-alive timeout: the target
+-	 * hangs or has vanished, and its I/O would wait for ever. Counted, not timed: a thread that
+-	 * was late itself reads the answer before the next one is due. Not on PCIe, where processes
++	 * hangs or has vanished, and its I/O would wait for ever. Not on PCIe, where processes
+ 	 * share the queue, nor over LOCAL, whose target is this process: a reset waits for it. */
+ 	if (ctrlr->keep_alives_unanswered >= 2 && spdk_nvme_ctrlr_is_fabrics(ctrlr) &&
+ 	    ctrlr->trid.trtype != SPDK_NVME_TRANSPORT_CUSTOM_FABRICS) {
+-		NVME_CTRLR_ERRLOG(ctrlr, "no answer to Keep Alive in %u ms\n",
+-				  ctrlr->opts.keep_alive_timeout_ms);
+-		ctrlr->keep_alives_unanswered = 0;
+-		ctrlr->next_keep_alive_tick = now + ctrlr->keep_alive_interval_ticks;
+-		return -ENXIO;
++		/* Evariops 0251: they may have come while this thread was late itself: read, then judge. */
++		rc = spdk_nvme_qpair_process_completions(ctrlr->adminq, 0);
++		if (rc < 0) {
++			return rc;
++		}
++		if (ctrlr->keep_alives_unanswered >= 2) {
++			NVME_CTRLR_ERRLOG(ctrlr, "no answer to Keep Alive in %u ms\n",
++					  ctrlr->opts.keep_alive_timeout_ms);
++			ctrlr->keep_alives_unanswered = 0;
++			ctrlr->next_keep_alive_tick = now + ctrlr->keep_alive_interval_ticks;
++			return -ENXIO;
++		}
++		rc = 0;
+ 	}
+ 
+ 	req = nvme_allocate_request_null(ctrlr->adminq, nvme_keep_alive_completion, ctrlr);
+diff --git a/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c b/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
+index 2b328d9..1e287e5 100644
+--- a/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
++++ b/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
+@@ -375,10 +375,18 @@ nvme_qpair_submit_request(struct spdk_nvme_qpair *qpair, struct nvme_request *re
+ }
+ 
+ static int32_t g_wait_for_completion_return_val;
++static struct nvme_request *g_ut_answered;
+ 
+ int32_t
+ spdk_nvme_qpair_process_completions(struct spdk_nvme_qpair *qpair, uint32_t max_completions)
+ {
++	struct spdk_nvme_cpl cpl = {};
++	struct nvme_request *answered = g_ut_answered;
++
++	if (answered != NULL) {
++		g_ut_answered = NULL;
++		answered->cb_fn(answered->cb_arg, &cpl);
++	}
+ 	return g_wait_for_completion_return_val;
+ }
+ 
+@@ -2770,6 +2778,29 @@ test_nvme_ctrlr_keep_alive_unanswered(void)
+ 	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == -ENXIO);
+ 	/* Said once: who goes on polling finds a target that is back. */
+ 	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 0);
++	CU_ASSERT(ctrlr.keep_alives_unanswered == 0);
++
++	/* Evariops 0251: two are out. The target answers late, then this thread is late: the
++	 * answers wait to be read, and count. */
++	for (i = 0; i < 2; i++) {
++		spdk_delay_us(5000000);
++		CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 0);
++	}
++	CU_ASSERT(ctrlr.keep_alives_unanswered == 2);
++	g_ut_answered = &req;
++	g_wait_for_completion_return_val = 1;
++	spdk_delay_us(6000000);
++	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 1);
++	CU_ASSERT(ctrlr.keep_alives_unanswered == 1);
++	/* The connection turns out to be lost as they are read. */
++	spdk_delay_us(5000000);
++	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 1);
++	g_wait_for_completion_return_val = -ENXIO;
++	spdk_delay_us(5000000);
++	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == -ENXIO);
++	g_wait_for_completion_return_val = 0;
++	g_ut_answered = &req;
++	CU_ASSERT(spdk_nvme_ctrlr_process_admin_completions(&ctrlr) == 0);
+ 
+ 	/* Neither a queue that processes share, nor a target of this process. */
+ 	for (j = 0; j < SPDK_COUNTOF(spared); j++) {

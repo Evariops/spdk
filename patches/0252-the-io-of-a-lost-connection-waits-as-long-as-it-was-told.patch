@@ -1,0 +1,132 @@
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index d454b38..fbde119 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -2087,6 +2087,7 @@ bdev_nvme_change_adminq_poll_period(struct nvme_ctrlr *nvme_ctrlr, uint64_t new_
+ }
+ 
+ static void bdev_nvme_destruct_abort_io(struct nvme_ctrlr *nvme_ctrlr);
++static bool bdev_nvme_check_fast_io_fail_timeout(struct nvme_ctrlr *nvme_ctrlr);
+ 
+ static int
+ bdev_nvme_poll_adminq(void *arg)
+@@ -2101,6 +2102,12 @@ bdev_nvme_poll_adminq(void *arg)
+ 		bdev_nvme_destruct_abort_io(nvme_ctrlr);
+ 	}
+ 
++	/* Evariops 0252: a target that hangs keeps an attempt to reconnect waiting for many seconds.
++	 * The I/O does not wait for its end. */
++	if (spdk_unlikely(nvme_ctrlr->resetting) && bdev_nvme_check_fast_io_fail_timeout(nvme_ctrlr)) {
++		nvme_ctrlr->fast_io_fail_timedout = true;
++	}
++
+ 	rc = spdk_nvme_ctrlr_process_admin_completions(nvme_ctrlr->ctrlr);
+ 	if (rc < 0) {
+ 		disconnected_cb = nvme_ctrlr->disconnected_cb;
+@@ -2568,6 +2575,8 @@ bdev_nvme_reset_ctrlr_complete(struct nvme_ctrlr *nvme_ctrlr, bool success)
+ 	} else {
+ 		NVME_CTRLR_NOTICELOG(nvme_ctrlr, "Resetting controller successful.\n");
+ 		nvme_ctrlr->reset_start_tsc = 0;
++		/* Evariops 0252: the next loss of the connection has its time too. */
++		nvme_ctrlr->fast_io_fail_timedout = false;
+ 	}
+ 
+ 	nvme_ctrlr->resetting = false;
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index b4fa664..7b807ea 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -9060,6 +9060,85 @@ test_delete_ctrlr_during_reconnection(void)
+ 	}
+ }
+ 
++/* Evariops 0252: how long the I/O waits for the connection, whatever the attempts to reconnect do. */
++static void
++test_fast_io_fail_timeout_during_reconnection(void)
++{
++	struct spdk_bdev_nvme_ctrlr_opts bdev_opts = {};
++	struct spdk_nvme_ctrlr_opts opts = {.hostnqn = UT_HOSTNQN};
++	const char *attached_names[UT_ATTACHED_NAMES_MAX] = {};
++	struct spdk_nvme_transport_id trid = {};
++	struct spdk_nvme_ctrlr *ctrlr;
++	struct nvme_ctrlr *nvme_ctrlr;
++	struct nvme_bdev *nbdev;
++	struct spdk_bdev_io *write_io;
++	struct spdk_io_channel *ch;
++	int round;
++
++	set_thread(0);
++	spdk_bdev_nvme_get_default_ctrlr_opts(&bdev_opts);
++	bdev_opts.ctrlr_loss_timeout_sec = 30;
++	bdev_opts.reconnect_delay_sec = 1;
++	bdev_opts.fast_io_fail_timeout_sec = 3;
++	ut_init_trid(&trid);
++	g_ut_attach_ctrlr_status = 0;
++	g_ut_attach_bdev_count = 1;
++	g_opts.bdev_retry_count = 3;
++
++	ctrlr = ut_attach_ctrlr(&trid, 1, false, false);
++	SPDK_CU_ASSERT_FATAL(ctrlr != NULL);
++	CU_ASSERT(spdk_bdev_nvme_create(&trid, "nvme0", attached_names, UT_ATTACHED_NAMES_MAX,
++					attach_ctrlr_done, NULL, &opts, &bdev_opts) == 0);
++	ut_complete_async_attach();
++	nvme_ctrlr = nvme_ctrlr_get_by_name("nvme0");
++	SPDK_CU_ASSERT_FATAL(nvme_ctrlr != NULL);
++	nbdev = nvme_ctrlr_get_ns(nvme_ctrlr, 1)->bdev;
++	ch = spdk_get_io_channel(nbdev);
++	SPDK_CU_ASSERT_FATAL(ch != NULL);
++	write_io = ut_alloc_bdev_io(SPDK_BDEV_IO_TYPE_WRITE, nbdev, ch);
++	ut_bdev_io_set_buf(write_io);
++
++	/* The second loss of the connection is as the first. */
++	for (round = 0; round < 2; round++) {
++		/* The target takes the connection and says nothing. */
++		ctrlr->reconnect_hangs = true;
++		CU_ASSERT(bdev_nvme_failover_ctrlr(nvme_ctrlr) == 0);
++		poll_thread_times(0, 20);
++		write_io->internal.f.in_submit_request = true;
++		bdev_nvme_submit_request(ch, write_io);
++
++		spdk_delay_us(2 * SPDK_SEC_TO_USEC);
++		poll_thread_times(0, 20);
++		CU_ASSERT(write_io->internal.f.in_submit_request == true);
++
++		/* Out of time. An I/O that waits looks once a second. */
++		spdk_delay_us(SPDK_SEC_TO_USEC);
++		poll_thread_times(0, 20);
++		spdk_delay_us(SPDK_SEC_TO_USEC);
++		poll_thread_times(0, 20);
++		CU_ASSERT(nvme_ctrlr->resetting == true);
++		ctrlr->reconnect_hangs = false;
++		SPDK_CU_ASSERT_FATAL(write_io->internal.f.in_submit_request == false);
++		CU_ASSERT(write_io->internal.status == SPDK_BDEV_IO_STATUS_FAILED);
++
++		poll_threads();
++		CU_ASSERT(nvme_ctrlr->resetting == false);
++		write_io->internal.f.in_submit_request = true;
++		bdev_nvme_submit_request(ch, write_io);
++		poll_threads();
++		CU_ASSERT(write_io->internal.f.in_submit_request == false);
++		CU_ASSERT(write_io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
++	}
++
++	free(write_io);
++	spdk_put_io_channel(ch);
++	poll_threads();
++	CU_ASSERT(spdk_bdev_nvme_delete("nvme0", &g_any_path, NULL, NULL) == 0);
++	ut_complete_async_delete();
++	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
++	g_opts.bdev_retry_count = 0;
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -9121,6 +9200,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_delete_ctrlr_done);
+ 	CU_ADD_TEST(suite, test_delete_ctrlr_whose_target_hangs);
+ 	CU_ADD_TEST(suite, test_delete_ctrlr_during_reconnection);
++	CU_ADD_TEST(suite, test_fast_io_fail_timeout_during_reconnection);
+ 	CU_ADD_TEST(suite, test_ns_remove_during_reset);
+ 	CU_ADD_TEST(suite, test_io_path_is_current);
+ 	CU_ADD_TEST(suite, test_bdev_reset_abort_io);

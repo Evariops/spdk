@@ -1,0 +1,413 @@
+diff --git a/module/sock/posix/posix.c b/module/sock/posix/posix.c
+index 67f8a87..290fb7b 100644
+--- a/module/sock/posix/posix.c
++++ b/module/sock/posix/posix.c
+@@ -1458,6 +1458,14 @@ _sock_flush(struct spdk_sock *sock)
+ #endif
+ 
+ 	rc = posix_writev(psock, iovs, iovcnt, flags);
++#ifdef SPDK_ZEROCOPY
++	/* Evariops 0265: the memory that a user may lock is taken, and not by this connection: others
++	 * may keep it for ever. Sent by a copy, this once. */
++	if (rc == -EAGAIN && errno == ENOBUFS && is_zcopy && psock->zcopy_in_flight == 0) {
++		is_zcopy = false;
++		rc = posix_writev(psock, iovs, iovcnt, flags & ~MSG_ZEROCOPY);
++	}
++#endif
+ 	if (rc < 0) {
+ 		return rc;
+ 	}
+diff --git a/module/sock/uring/uring.c b/module/sock/uring/uring.c
+index 63cce1e..dc98215 100644
+--- a/module/sock/uring/uring.c
++++ b/module/sock/uring/uring.c
+@@ -81,10 +81,11 @@ struct spdk_uring_sock {
+ 	bool					pending_recv;
+ 	bool					pending_group_remove;
+ 	bool					is_listener;
++	/* Evariops 0265: the next send is a copy */
++	bool					zcopy_refused;
+ 	int					zcopy_send_flags;
+ 	int					connection_status;
+ 	int					placement_id;
+-	uint8_t                                 reserved[4];
+ 	uint8_t					buf[SPDK_SOCK_CMG_INFO_SIZE];
+ 	TAILQ_ENTRY(spdk_uring_sock)		link;
+ 	char					interface_name[IFNAMSIZ];
+@@ -869,6 +870,19 @@ uring_sock_recv(struct spdk_sock *sock, void *buf, size_t len)
+ 	return uring_sock_readv(sock, iov, 1);
+ }
+ 
++#ifdef SPDK_ZEROCOPY
++/* Evariops 0265: the memory that a user may lock is taken, and not by this connection: others may keep
++ * it for ever. What it has to send goes by a copy, once. */
++static bool
++uring_sock_must_copy(struct spdk_uring_sock *sock)
++{
++	struct spdk_sock_request *req = TAILQ_FIRST(&sock->base.queued_reqs);
++
++	/* A request is pending behind a zero-copy send, or is one */
++	return TAILQ_EMPTY(&sock->base.pending_reqs) && (req == NULL || !req->internal.pending_zcopy);
++}
++#endif
++
+ static int
+ uring_writev(struct spdk_uring_sock *sock, struct iovec *iov, int iovcnt, int flags)
+ {
+@@ -1140,13 +1154,14 @@ _sock_flush(struct spdk_sock *_sock)
+ 	}
+ 
+ #ifdef SPDK_ZEROCOPY
+-	if (sock->zcopy) {
++	if (sock->zcopy && !sock->zcopy_refused) {
+ 		flags = MSG_DONTWAIT | sock->zcopy_send_flags;
+ 	} else
+ #endif
+ 	{
+ 		flags = MSG_DONTWAIT;
+ 	}
++	sock->zcopy_refused = false;
+ 
+ 	iovcnt = spdk_sock_prep_reqs(&sock->base, task->iovs, task->iov_cnt, &task->last_req, &flags);
+ 	if (!iovcnt) {
+@@ -1312,6 +1327,9 @@ sock_uring_group_reap(struct spdk_uring_sock_group_impl *group, int max, int max
+ 			if (status == -EAGAIN || status == -EWOULDBLOCK ||
+ 			    (status == -ENOBUFS && sock->zcopy) ||
+ 			    status == -ECANCELED) {
++#ifdef SPDK_ZEROCOPY
++				sock->zcopy_refused = status == -ENOBUFS && uring_sock_must_copy(sock);
++#endif
+ 				continue;
+ 			} else if (spdk_unlikely(status) < 0) {
+ 				uring_sock_fail(sock, status);
+@@ -1945,6 +1963,12 @@ uring_sock_flush(struct spdk_sock *_sock)
+ 	}
+ 
+ 	rc = uring_writev(sock, iovs, iovcnt, flags);
++#ifdef SPDK_ZEROCOPY
++	if (rc == -EAGAIN && errno == ENOBUFS && (flags & MSG_ZEROCOPY) && uring_sock_must_copy(sock)) {
++		flags &= ~MSG_ZEROCOPY;
++		rc = uring_writev(sock, iovs, iovcnt, flags);
++	}
++#endif
+ 	if (rc < 0) {
+ 		return rc;
+ 	}
+diff --git a/test/unit/lib/sock/posix.c/posix_ut.c b/test/unit/lib/sock/posix.c/posix_ut.c
+index 96c44f5..57174bc 100644
+--- a/test/unit/lib/sock/posix.c/posix_ut.c
++++ b/test/unit/lib/sock/posix.c/posix_ut.c
+@@ -11,7 +11,26 @@
+ #include "spdk_internal/cunit.h"
+ 
+ #include "common/lib/test_env.c"
++
++/* The kernel, once the user has locked all the memory that it may. */
++static bool g_ut_no_memory_to_lock;
++static int g_ut_sends, g_ut_copies;
++
++static ssize_t
++ut_kernel_sendmsg(int fd, const struct msghdr *msg, int flags)
++{
++	if (g_ut_no_memory_to_lock && (flags & MSG_ZEROCOPY)) {
++		errno = ENOBUFS;
++		return -1;
++	}
++	g_ut_sends++;
++	g_ut_copies += (flags & MSG_ZEROCOPY) == 0;
++	return sendmsg(fd, msg, flags);
++}
++
++#define sendmsg ut_kernel_sendmsg
+ #include "sock/posix/posix.c"
++#undef sendmsg
+ 
+ DEFINE_STUB(spdk_sock_map_insert, int, (struct spdk_sock_map *map, int placement_id,
+ 					struct spdk_sock_group_impl *group), 0);
+@@ -378,6 +397,80 @@ zero_copy_is_for_data(void)
+ 	free(req);
+ }
+ 
++/* Evariops 0265: others have the memory that the user may lock. A connection with nothing under way
++ * would wait for them; one that has something waits for that. */
++static void
++zero_copy_without_memory_to_lock(void)
++{
++	struct spdk_posix_sock_group_impl group = {};
++	struct spdk_posix_sock psock = {.ready = true, .zcopy = true, .sendmsg_idx = UINT32_MAX};
++	struct spdk_sock *sock = &psock.base;
++	struct spdk_sock_request *req[2];
++	bool done[2] = {};
++	uint32_t i;
++
++	sock->group_impl = &group.base;
++	TAILQ_INIT(&sock->queued_reqs);
++	TAILQ_INIT(&sock->pending_reqs);
++	for (i = 0; i < SPDK_COUNTOF(req); i++) {
++		req[i] = calloc(1, sizeof(struct spdk_sock_request) + sizeof(struct iovec));
++		SPDK_CU_ASSERT_FATAL(req[i] != NULL);
++		SPDK_SOCK_REQUEST_IOV(req[i], 0)->iov_base = (void *)100;
++		SPDK_SOCK_REQUEST_IOV(req[i], 0)->iov_len = 100;
++		req[i]->iovcnt = 1;
++		req[i]->cb_fn = _req_cb;
++		req[i]->cb_arg = &done[i];
++	}
++	MOCK_SET(sendmsg, 100);
++	MOCK_SET(recvmsg, -EAGAIN);
++
++	g_ut_no_memory_to_lock = true;
++	g_ut_sends = g_ut_copies = 0;
++	spdk_sock_request_queue(sock, req[0]);
++	CU_ASSERT(posix_sock_flush(sock) == 0);
++	CU_ASSERT(g_ut_sends == 1 && g_ut_copies == 1);
++	CU_ASSERT(done[0] == true);
++	CU_ASSERT(psock.zcopy_in_flight == 0);
++
++	/* There is some again, and it is used */
++	g_ut_no_memory_to_lock = false;
++	g_ut_sends = g_ut_copies = 0;
++	done[0] = false;
++	if (TAILQ_EMPTY(&sock->queued_reqs)) {
++		spdk_sock_request_queue(sock, req[0]);
++	}
++	CU_ASSERT(posix_sock_flush(sock) == 0);
++	CU_ASSERT(g_ut_sends == 1 && g_ut_copies == 0);
++	CU_ASSERT(done[0] == false);
++	CU_ASSERT(psock.zcopy_in_flight == 1);
++
++	/* None left, and this connection has some: its peer gives it back */
++	g_ut_no_memory_to_lock = true;
++	g_ut_sends = 0;
++	spdk_sock_request_queue(sock, req[1]);
++	CU_ASSERT(posix_sock_flush(sock) == -EAGAIN);
++	CU_ASSERT(posix_sock_flush(sock) == -EAGAIN);
++	CU_ASSERT(g_ut_sends == 0);
++	CU_ASSERT(done[0] == false && done[1] == false);
++	CU_ASSERT(TAILQ_FIRST(&sock->queued_reqs) == req[1]);
++	MOCK_ENQUEUE(recvmsg, 1);
++	MOCK_ENQUEUE(recvmsg, 0);
++	MOCK_ENQUEUE(recvmsg, 0);
++	MOCK_ENQUEUE(recvmsg, -EAGAIN);
++	CU_ASSERT(_sock_check_zcopy(sock) == 0);
++	CU_ASSERT(done[0] == true && done[1] == false);
++	CU_ASSERT(psock.zcopy_in_flight == 0);
++	CU_ASSERT(posix_sock_flush(sock) == 0);
++	CU_ASSERT(g_ut_sends == 1 && g_ut_copies == 1);
++	CU_ASSERT(done[1] == true);
++
++	g_ut_no_memory_to_lock = false;
++	MOCK_CLEAR(sendmsg);
++	MOCK_CLEAR(recvmsg);
++	free(req[0]);
++	free(req[1]);
++}
++
+ static void
+ flush_two_reqs_chunks_with_zero_copy_threshold(void)
+ {
+@@ -560,6 +653,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, flush);
+ 	CU_ADD_TEST(suite, flush_req_chunks_with_zero_copy_threshold);
+ 	CU_ADD_TEST(suite, zero_copy_is_for_data);
++	CU_ADD_TEST(suite, zero_copy_without_memory_to_lock);
+ 	CU_ADD_TEST(suite, flush_two_reqs_chunks_with_zero_copy_threshold);
+ 	CU_ADD_TEST(suite, abort_with_zero_copy_in_flight);
+ 	CU_ADD_TEST(suite, test_posix_sock_is_connected);
+diff --git a/test/unit/lib/sock/uring.c/uring_ut.c b/test/unit/lib/sock/uring.c/uring_ut.c
+index 774da7b..f00faae 100644
+--- a/test/unit/lib/sock/uring.c/uring_ut.c
++++ b/test/unit/lib/sock/uring.c/uring_ut.c
+@@ -11,7 +11,47 @@
+ #include "spdk_internal/cunit.h"
+ 
+ #include "common/lib/test_env.c"
++
++#include <liburing.h>
++
++/* The kernel, once the user has locked all the memory that it may. */
++static bool g_ut_no_memory_to_lock;
++static int g_ut_sends, g_ut_copies;
++static struct io_uring_sqe g_ut_sqe;
++static struct io_uring_cqe g_ut_cqe, *g_ut_next_cqe;
++
++static ssize_t
++ut_kernel_sendmsg(int fd, const struct msghdr *msg, int flags)
++{
++	if (g_ut_no_memory_to_lock && (flags & MSG_ZEROCOPY)) {
++		errno = ENOBUFS;
++		return -1;
++	}
++	g_ut_sends++;
++	g_ut_copies += (flags & MSG_ZEROCOPY) == 0;
++	return sendmsg(fd, msg, flags);
++}
++
++static struct io_uring_sqe *
++ut_get_sqe(struct io_uring *ring)
++{
++	return &g_ut_sqe;
++}
++
++static int
++ut_peek_cqe(struct io_uring *ring, struct io_uring_cqe **cqe)
++{
++	*cqe = g_ut_next_cqe;
++	g_ut_next_cqe = NULL;
++	return *cqe != NULL ? 0 : -EAGAIN;
++}
++
++#define sendmsg ut_kernel_sendmsg
++#define io_uring_get_sqe ut_get_sqe
++#define io_uring_peek_cqe ut_peek_cqe
++#define io_uring_cqe_seen(ring, cqe)
+ #include "sock/uring/uring.c"
++#undef sendmsg
+ 
+ DEFINE_STUB(spdk_sock_map_insert, int, (struct spdk_sock_map *map, int placement_id,
+ 					struct spdk_sock_group_impl *group), 0);
+@@ -253,6 +293,137 @@ flush_server(void)
+ 	free(req2);
+ }
+ 
++static struct spdk_sock_request *
++ut_queue_req(struct spdk_sock *sock, bool *done)
++{
++	struct spdk_sock_request *req;
++
++	*done = false;
++	req = calloc(1, sizeof(struct spdk_sock_request) + sizeof(struct iovec));
++	SPDK_CU_ASSERT_FATAL(req != NULL);
++	SPDK_SOCK_REQUEST_IOV(req, 0)->iov_base = (void *)100;
++	SPDK_SOCK_REQUEST_IOV(req, 0)->iov_len = 100;
++	req->iovcnt = 1;
++	req->cb_fn = _req_cb;
++	req->cb_arg = done;
++	spdk_sock_request_queue(sock, req);
++
++	return req;
++}
++
++static void
++ut_forget_reqs(struct spdk_uring_sock *usock)
++{
++	TAILQ_INIT(&usock->base.queued_reqs);
++	TAILQ_INIT(&usock->base.pending_reqs);
++	usock->base.queued_iovcnt = 0;
++	usock->write_task.iov_cnt = 0;
++	usock->write_task.last_req = NULL;
++}
++
++/* The ring does what a flush asked it to. */
++static void
++ut_send_by_the_ring(struct spdk_uring_sock *usock)
++{
++	struct spdk_sock *socks[1];
++
++	_sock_flush(&usock->base);
++	SPDK_CU_ASSERT_FATAL(usock->write_task.status == SPDK_URING_SOCK_TASK_IN_PROCESS);
++	g_ut_cqe.user_data = (uintptr_t)&usock->write_task;
++	g_ut_cqe.res = ut_kernel_sendmsg(usock->fd, (void *)(uintptr_t)g_ut_sqe.addr, g_ut_sqe.msg_flags);
++	g_ut_cqe.res = g_ut_cqe.res < 0 ? -errno : g_ut_cqe.res;
++	g_ut_next_cqe = &g_ut_cqe;
++	sock_uring_group_reap(usock->group, 1, 0, socks);
++}
++
++/* Evariops 0265: others have the memory that the user may lock. A connection with nothing under way
++ * would wait for them; one that has something waits for that. */
++static void
++zero_copy_without_memory_to_lock(void)
++{
++	struct spdk_uring_sock_group_impl group = {};
++	struct spdk_uring_sock usock = {.zcopy = true, .zcopy_send_flags = MSG_ZEROCOPY,
++		       .sendmsg_idx = UINT32_MAX
++	};
++	struct spdk_sock *sock = &usock.base;
++	struct spdk_sock_request *req[2];
++	bool done[2];
++	int ring, i;
++
++	TAILQ_INIT(&sock->queued_reqs);
++	TAILQ_INIT(&sock->pending_reqs);
++	TAILQ_INIT(&group.pending_recv);
++	sock->group_impl = &group.base;
++	usock.write_task.sock = &usock;
++	usock.write_task.type = URING_TASK_WRITE;
++	usock.group = &group;
++	MOCK_SET(sendmsg, 100);
++
++	/* In a group the ring sends, else the caller does */
++	for (ring = 0; ring < 2; ring++) {
++		g_ut_no_memory_to_lock = true;
++		g_ut_sends = g_ut_copies = 0;
++		req[0] = ut_queue_req(sock, &done[0]);
++		for (i = 0; i <= ring; i++) {
++			if (ring) {
++				ut_send_by_the_ring(&usock);
++			} else {
++				CU_ASSERT(uring_sock_flush(sock) == 0);
++			}
++		}
++		CU_ASSERT(g_ut_sends == 1 && g_ut_copies == 1);
++		CU_ASSERT(done[0] == true);
++		ut_forget_reqs(&usock);
++		free(req[0]);
++
++		/* There is some again, and it is used */
++		g_ut_no_memory_to_lock = false;
++		g_ut_sends = g_ut_copies = 0;
++		req[0] = ut_queue_req(sock, &done[0]);
++		MOCK_SET(recvmsg, -EAGAIN);
++		if (ring) {
++			ut_send_by_the_ring(&usock);
++		} else {
++			CU_ASSERT(uring_sock_flush(sock) == 0);
++		}
++		CU_ASSERT(g_ut_sends == 1 && g_ut_copies == 0);
++		CU_ASSERT(done[0] == false);
++
++		/* None left, and this connection has some: its peer gives it back */
++		g_ut_no_memory_to_lock = true;
++		g_ut_sends = 0;
++		req[1] = ut_queue_req(sock, &done[1]);
++		for (i = 0; i < 3; i++) {
++			if (ring) {
++				ut_send_by_the_ring(&usock);
++			} else {
++				CU_ASSERT(uring_sock_flush(sock) == -EAGAIN);
++			}
++		}
++		CU_ASSERT(g_ut_sends == 0);
++		CU_ASSERT(done[0] == false && done[1] == false);
++		req[0]->internal.pending_zcopy = false;
++		CU_ASSERT(spdk_sock_request_put(sock, req[0], 0) == 0);
++		CU_ASSERT(done[0] == true);
++		for (i = 0; i <= ring; i++) {
++			if (ring) {
++				ut_send_by_the_ring(&usock);
++			} else {
++				CU_ASSERT(uring_sock_flush(sock) == 0);
++			}
++		}
++		CU_ASSERT(g_ut_sends == 1);
++		CU_ASSERT(done[1] == true);
++		ut_forget_reqs(&usock);
++		free(req[0]);
++		free(req[1]);
++	}
++
++	g_ut_no_memory_to_lock = false;
++	MOCK_CLEAR(sendmsg);
++	MOCK_CLEAR(recvmsg);
++}
++
+ static int g_ut_poll_rc;
+ static short g_ut_poll_revents;
+ static ssize_t g_ut_recv_rc;
+@@ -413,6 +584,7 @@ main(int argc, char **argv)
+ 
+ 	CU_ADD_TEST(suite, flush_client);
+ 	CU_ADD_TEST(suite, flush_server);
++	CU_ADD_TEST(suite, zero_copy_without_memory_to_lock);
+ 	CU_ADD_TEST(suite, test_uring_sock_is_connected);
+ 	CU_ADD_TEST(suite, test_uring_sock_connect_cb);
+ 	CU_ADD_TEST(suite, test_uring_sock_connect_cb_is_connected);

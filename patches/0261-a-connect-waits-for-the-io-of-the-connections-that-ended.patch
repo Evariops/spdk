@@ -1,0 +1,415 @@
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index e811be0..9ad271b 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -981,6 +981,130 @@ nvmf_qpair_access_allowed(struct spdk_nvmf_qpair *qpair, struct spdk_nvmf_subsys
+ 	return true;
+ }
+ 
++#define NVMF_CONNECT_WAIT_PERIOD_US 10000
++
++/* Evariops 0261: an admin Connect that waits for the I/O of connections that are over. */
++struct nvmf_connect_wait {
++	struct spdk_nvmf_request	*req;
++	struct spdk_poller		*poller;
++	/* Compared, never read: it may go meanwhile. */
++	struct spdk_nvmf_subsystem	*subsystem;
++	uint32_t			num_closing;
++};
++
++/* Until the Connect of a qpair has ended, other threads set its controller, and it has no I/O. */
++static struct spdk_nvmf_ctrlr *
++nvmf_connected_ctrlr(struct spdk_nvmf_qpair *qpair)
++{
++	struct spdk_nvmf_request *req = TAILQ_FIRST(&qpair->outstanding);
++
++	return req != NULL && nvmf_request_is_fabric_connect(req) ? NULL : qpair->ctrlr;
++}
++
++static void
++nvmf_connect_count_closing_on_pg(struct spdk_io_channel_iter *i)
++{
++	struct nvmf_connect_wait *wait = spdk_io_channel_iter_get_ctx(i);
++	struct spdk_nvmf_poll_group *group = spdk_io_channel_get_ctx(spdk_io_channel_iter_get_channel(i));
++	struct spdk_nvmf_qpair *qpair;
++	struct spdk_nvmf_ctrlr *ctrlr;
++
++	/* A qpair that is closing stays in its group until the last of its requests has ended. */
++	TAILQ_FOREACH(qpair, &group->qpairs, link) {
++		ctrlr = nvmf_connected_ctrlr(qpair);
++		if (ctrlr != NULL && ctrlr->subsys == wait->subsystem &&
++		    !spdk_nvmf_qpair_is_active(qpair)) {
++			wait->num_closing++;
++		}
++	}
++
++	spdk_for_each_channel_continue(i, 0);
++}
++
++static void nvmf_connect_count_closing_done(struct spdk_io_channel_iter *i, int status);
++
++static int
++nvmf_connect_count_closing(void *ctx)
++{
++	struct nvmf_connect_wait *wait = ctx;
++
++	spdk_poller_unregister(&wait->poller);
++	wait->num_closing = 0;
++	spdk_for_each_channel(wait->req->qpair->transport->tgt, nvmf_connect_count_closing_on_pg, wait,
++			      nvmf_connect_count_closing_done);
++
++	return SPDK_POLLER_BUSY;
++}
++
++static void
++nvmf_connect_count_closing_done(struct spdk_io_channel_iter *i, int status)
++{
++	struct nvmf_connect_wait *wait = spdk_io_channel_iter_get_ctx(i);
++	struct spdk_nvmf_request *req = wait->req;
++	struct spdk_nvmf_fabric_connect_data *data = req->iov[0].iov_base;
++	struct spdk_nvmf_fabric_connect_rsp *rsp = &req->rsp->connect_rsp;
++	enum spdk_nvmf_subsystem_state state = req->connect_sgroup->state;
++	struct spdk_nvmf_subsystem *subsystem;
++
++	if (!spdk_nvmf_qpair_is_active(req->qpair)) {
++		rsp->status.sc = SPDK_NVME_SC_ABORTED_SQ_DELETION;
++		goto complete;
++	}
++
++	if (wait->num_closing > 0 && state == SPDK_NVMF_SUBSYSTEM_ACTIVE) {
++		SPDK_DEBUGLOG(nvmf, "Connect to '%s' waits for %u qpairs that are closing\n",
++			      data->subnqn, wait->num_closing);
++		wait->poller = SPDK_POLLER_REGISTER(nvmf_connect_count_closing, wait,
++						    NVMF_CONNECT_WAIT_PERIOD_US);
++		return;
++	}
++
++	/* A pause waits for this request: it ends now, and the host tries again. */
++	subsystem = spdk_nvmf_tgt_find_subsystem(req->qpair->transport->tgt, data->subnqn);
++	if (wait->num_closing > 0 || subsystem != wait->subsystem ||
++	    (state != SPDK_NVMF_SUBSYSTEM_ACTIVE && state != SPDK_NVMF_SUBSYSTEM_PAUSING)) {
++		rsp->status.sct = SPDK_NVME_SCT_COMMAND_SPECIFIC;
++		rsp->status.sc = SPDK_NVMF_FABRIC_SC_CONTROLLER_BUSY;
++		goto complete;
++	}
++
++	/* Establish a new ctrlr */
++	if (nvmf_ctrlr_create(subsystem, req, &req->cmd->connect_cmd, data) == NULL) {
++		SPDK_ERRLOG("nvmf_ctrlr_create() failed\n");
++		rsp->status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++		goto complete;
++	}
++
++	free(wait);
++	return;
++
++complete:
++	free(wait);
++	spdk_nvmf_request_complete(req);
++}
++
++/* Evariops 0261: a write of a connection that is over may still be at the disk. Its host has given it
++ * up, and writes or rebuilds the same blocks as soon as it is connected again: the old write would
++ * land on the new data. The new connection is accepted once that write has ended. */
++static int
++nvmf_ctrlr_create_after_closing(struct spdk_nvmf_subsystem *subsystem, struct spdk_nvmf_request *req)
++{
++	struct nvmf_connect_wait *wait;
++
++	wait = calloc(1, sizeof(*wait));
++	if (wait == NULL) {
++		SPDK_ERRLOG("Memory allocation failed\n");
++		req->rsp->connect_rsp.status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++		return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
++	}
++
++	wait->req = req;
++	wait->subsystem = subsystem;
++	nvmf_connect_count_closing(wait);
++
++	return SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
++}
++
+ static int
+ _nvmf_ctrlr_connect(struct spdk_nvmf_request *req)
+ {
+@@ -989,7 +1113,6 @@ _nvmf_ctrlr_connect(struct spdk_nvmf_request *req)
+ 	struct spdk_nvmf_fabric_connect_rsp *rsp = &req->rsp->connect_rsp;
+ 	struct spdk_nvmf_qpair *qpair = req->qpair;
+ 	struct spdk_nvmf_transport *transport = qpair->transport;
+-	struct spdk_nvmf_ctrlr *ctrlr;
+ 	struct spdk_nvmf_subsystem *subsystem;
+ 
+ 	SPDK_DEBUGLOG(nvmf, "recfmt 0x%x qid %u sqsize %u\n",
+@@ -1072,15 +1195,7 @@ _nvmf_ctrlr_connect(struct spdk_nvmf_request *req)
+ 			return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
+ 		}
+ 
+-		/* Establish a new ctrlr */
+-		ctrlr = nvmf_ctrlr_create(subsystem, req, cmd, data);
+-		if (!ctrlr) {
+-			SPDK_ERRLOG("nvmf_ctrlr_create() failed\n");
+-			rsp->status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
+-			return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
+-		} else {
+-			return SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
+-		}
++		return nvmf_ctrlr_create_after_closing(subsystem, req);
+ 	} else {
+ 		spdk_thread_send_msg(subsystem->thread, _nvmf_ctrlr_add_io_qpair, req);
+ 		return SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
+diff --git a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+index f4d991d..41e6b7c 100644
+--- a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
++++ b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+@@ -479,6 +479,21 @@ nvme_status_success(const struct spdk_nvme_status *status)
+ 	return status->sct == SPDK_NVME_SCT_GENERIC && status->sc == SPDK_NVME_SC_SUCCESS;
+ }
+ 
++static int
++ut_poll_group_create(void *io_device, void *ctx)
++{
++	struct spdk_nvmf_poll_group *group = ctx;
++
++	group->thread = spdk_get_thread();
++	TAILQ_INIT(&group->qpairs);
++	return 0;
++}
++
++static void
++ut_poll_group_destroy(void *io_device, void *ctx)
++{
++}
++
+ static void
+ test_connect(void)
+ {
+@@ -528,6 +543,8 @@ test_connect(void)
+ 	transport.opts.kas = NVMF_DEFAULT_KAS;
+ 	transport.opts.min_kato = NVMF_DEFAULT_MIN_KATO;
+ 	transport.tgt = &tgt;
++	spdk_io_device_register(&tgt, ut_poll_group_create, ut_poll_group_destroy,
++				sizeof(struct spdk_nvmf_poll_group), "ut_tgt");
+ 
+ 	memset(&qpair, 0, sizeof(qpair));
+ 	qpair.transport = &transport;
+@@ -553,6 +570,7 @@ test_connect(void)
+ 	subsystem.max_nsid = 1;
+ 
+ 	sgroups = calloc(subsystem.id + 1, sizeof(struct spdk_nvmf_subsystem_poll_group));
++	sgroups[subsystem.id].state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
+ 	group.sgroups = sgroups;
+ 
+ 	memset(&cmd, 0, sizeof(cmd));
+@@ -1058,6 +1076,194 @@ test_connect(void)
+ 
+ 	spdk_bit_array_free(&ctrlr.qpair_mask);
+ 	free(sgroups);
++	spdk_io_device_unregister(&tgt, NULL);
++	poll_threads();
++}
++
++#define UT_CONNECT_WAIT_US 10000
++
++static bool g_ut_paused;
++
++static void
++ut_paused(void *ctx, int status)
++{
++	CU_ASSERT(status == 0);
++	g_ut_paused = true;
++}
++
++/* Evariops 0261 */
++static void
++test_connect_after_closing(void)
++{
++	struct spdk_nvmf_tgt tgt = {};
++	struct spdk_nvmf_transport_ops tops = { .type = SPDK_NVME_TRANSPORT_TCP };
++	struct spdk_nvmf_transport transport = { .ops = &tops, .tgt = &tgt };
++	struct spdk_nvmf_ns *ns_arr[1] = { NULL };
++	struct spdk_nvmf_subsystem subsystem = {}, other_subsystem = {};
++	struct spdk_nvmf_ctrlr old_ctrlr = { .subsys = &subsystem };
++	struct spdk_nvmf_ctrlr other_ctrlr = { .subsys = &other_subsystem };
++	struct spdk_nvmf_qpair old = { .ctrlr = &old_ctrlr, .qid = 1 };
++	struct spdk_nvmf_qpair other = { .ctrlr = &other_ctrlr, .qid = 1 };
++	struct spdk_nvmf_qpair qpair = { .transport = &transport };
++	struct spdk_nvmf_subsystem_poll_group sgroups[2] = {}, *sgroup = &sgroups[1];
++	struct spdk_nvmf_poll_group *group, *other_group;
++	struct spdk_io_channel *ch, *other_ch;
++	struct spdk_nvmf_fabric_connect_data data = { .cntlid = 0xFFFF };
++	union nvmf_h2c_msg cmd = {};
++	union nvmf_c2h_msg rsp = {};
++	union nvmf_h2c_msg old_cmd = {};
++	struct spdk_nvmf_request old_req = { .qpair = &old, .cmd = &old_cmd };
++	struct spdk_nvmf_request req = { .qpair = &qpair, .cmd = &cmd, .rsp = &rsp };
++
++	/* The connections that end are on another thread than the one that begins. */
++	spdk_io_device_register(&tgt, ut_poll_group_create, ut_poll_group_destroy,
++				sizeof(struct spdk_nvmf_poll_group), "ut_tgt");
++	set_thread(1);
++	other_ch = spdk_get_io_channel(&tgt);
++	other_group = spdk_io_channel_get_ctx(other_ch);
++	set_thread(0);
++	ch = spdk_get_io_channel(&tgt);
++	group = spdk_io_channel_get_ctx(ch);
++	group->sgroups = sgroups;
++
++	transport.opts.max_aq_depth = 32;
++	transport.opts.max_queue_depth = 64;
++	transport.opts.max_qpairs_per_ctrlr = 3;
++	subsystem.thread = spdk_get_thread();
++	subsystem.id = 1;
++	subsystem.tgt = &tgt;
++	subsystem.opts.type = SPDK_NVMF_SUBTYPE_NVME;
++	subsystem.state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
++	subsystem.ns = ns_arr;
++	subsystem.max_nsid = 1;
++	TAILQ_INIT(&subsystem.ctrlrs);
++	sgroup->state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
++	TAILQ_INIT(&sgroup->queued);
++
++	qpair.group = group;
++	TAILQ_INIT(&qpair.outstanding);
++	cmd.connect_cmd.opcode = SPDK_NVME_OPC_FABRIC;
++	cmd.connect_cmd.fctype = SPDK_NVMF_FABRIC_COMMAND_CONNECT;
++	cmd.connect_cmd.sqsize = 31;
++	req.xfer = SPDK_NVME_DATA_HOST_TO_CONTROLLER;
++	req.length = sizeof(data);
++	SPDK_IOV_ONE(req.iov, &req.iovcnt, &data, req.length);
++	MOCK_SET(spdk_nvmf_tgt_find_subsystem, &subsystem);
++
++#define UT_CONNECT() do { \
++	memset(&rsp, 0xff, sizeof(rsp)); \
++	memset(&rsp.connect_rsp.status, 0, sizeof(rsp.connect_rsp.status)); \
++	qpair.state = SPDK_NVMF_QPAIR_CONNECTING; \
++	qpair.ctrlr = NULL; \
++	group->current_unassociated_qpairs = 1; \
++	spdk_nvmf_request_exec(&req); \
++	poll_threads(); \
++	spdk_delay_us(20 * UT_CONNECT_WAIT_US); \
++	poll_threads(); \
++} while (0)
++#define UT_CONNECT_WAITS() (!TAILQ_EMPTY(&qpair.outstanding) && qpair.ctrlr == NULL)
++
++	/* The one of another subsystem, and one that lives, hold nobody back */
++	other.state = SPDK_NVMF_QPAIR_DEACTIVATING;
++	TAILQ_INSERT_TAIL(&other_group->qpairs, &other, link);
++	old.state = SPDK_NVMF_QPAIR_ENABLED;
++	TAILQ_INSERT_TAIL(&other_group->qpairs, &old, link);
++	UT_CONNECT();
++	CU_ASSERT(TAILQ_EMPTY(&qpair.outstanding));
++	CU_ASSERT(nvme_status_success(&rsp.nvme_cpl.status));
++	SPDK_CU_ASSERT_FATAL(qpair.ctrlr != NULL);
++	nvmf_ctrlr_cleanup(qpair.ctrlr);
++
++	/* No memory to look at them: refused, and nothing of it is left */
++	MOCK_SET(calloc, NULL);
++	UT_CONNECT();
++	MOCK_CLEAR(calloc);
++	CU_ASSERT(TAILQ_EMPTY(&qpair.outstanding));
++	CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_INTERNAL_DEVICE_ERROR);
++	CU_ASSERT(sgroup->mgmt_io_outstanding == 0);
++	CU_ASSERT(qpair.ctrlr == NULL);
++
++	/* One whose own Connect is under way has no I/O, and its controller is not read: others set it */
++	old.state = SPDK_NVMF_QPAIR_DEACTIVATING;
++	old.ctrlr = (void *)0x1;
++	TAILQ_INIT(&old.outstanding);
++	old_cmd.connect_cmd = cmd.connect_cmd;
++	TAILQ_INSERT_TAIL(&old.outstanding, &old_req, link);
++	UT_CONNECT();
++	CU_ASSERT(TAILQ_EMPTY(&qpair.outstanding));
++	CU_ASSERT(nvme_status_success(&rsp.nvme_cpl.status));
++	SPDK_CU_ASSERT_FATAL(qpair.ctrlr != NULL);
++	nvmf_ctrlr_cleanup(qpair.ctrlr);
++	TAILQ_REMOVE(&old.outstanding, &old_req, link);
++	old.ctrlr = &old_ctrlr;
++
++	/* One that closes and has a write at the disk: until that write has ended */
++	UT_CONNECT();
++	CU_ASSERT(UT_CONNECT_WAITS());
++	CU_ASSERT(sgroup->mgmt_io_outstanding == 1);
++	TAILQ_REMOVE(&other_group->qpairs, &old, link);
++	spdk_delay_us(UT_CONNECT_WAIT_US);
++	poll_threads();
++	CU_ASSERT(TAILQ_EMPTY(&qpair.outstanding));
++	CU_ASSERT(nvme_status_success(&rsp.nvme_cpl.status));
++	CU_ASSERT(sgroup->mgmt_io_outstanding == 0);
++	SPDK_CU_ASSERT_FATAL(qpair.ctrlr != NULL);
++	nvmf_ctrlr_cleanup(qpair.ctrlr);
++	TAILQ_INSERT_TAIL(&other_group->qpairs, &old, link);
++
++	/* The host gave up meanwhile */
++	UT_CONNECT();
++	CU_ASSERT(UT_CONNECT_WAITS());
++	qpair.state = SPDK_NVMF_QPAIR_DEACTIVATING;
++	qpair.state_cb = ut_paused;
++	g_ut_paused = false;
++	spdk_delay_us(UT_CONNECT_WAIT_US);
++	poll_threads();
++	CU_ASSERT(TAILQ_EMPTY(&qpair.outstanding));
++	CU_ASSERT(g_ut_paused == true);
++	CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_ABORTED_SQ_DELETION);
++	CU_ASSERT(qpair.ctrlr == NULL);
++
++	/* A pause does not last as long as the old write */
++	UT_CONNECT();
++	CU_ASSERT(UT_CONNECT_WAITS());
++	g_ut_paused = false;
++	sgroup->state = SPDK_NVMF_SUBSYSTEM_PAUSING;
++	sgroup->cb_fn = ut_paused;
++	spdk_delay_us(UT_CONNECT_WAIT_US);
++	poll_threads();
++	CU_ASSERT(TAILQ_EMPTY(&qpair.outstanding));
++	CU_ASSERT(g_ut_paused == true);
++	CU_ASSERT(sgroup->state == SPDK_NVMF_SUBSYSTEM_PAUSED);
++	CU_ASSERT(rsp.nvme_cpl.status.sct == SPDK_NVME_SCT_COMMAND_SPECIFIC);
++	CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVMF_FABRIC_SC_CONTROLLER_BUSY);
++	CU_ASSERT(qpair.ctrlr == NULL);
++	sgroup->state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
++
++	/* The subsystem went away */
++	UT_CONNECT();
++	CU_ASSERT(UT_CONNECT_WAITS());
++	sgroup->state = SPDK_NVMF_SUBSYSTEM_INACTIVE;
++	MOCK_SET(spdk_nvmf_tgt_find_subsystem, NULL);
++	TAILQ_REMOVE(&other_group->qpairs, &old, link);
++	spdk_delay_us(UT_CONNECT_WAIT_US);
++	poll_threads();
++	CU_ASSERT(TAILQ_EMPTY(&qpair.outstanding));
++	CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVMF_FABRIC_SC_CONTROLLER_BUSY);
++	CU_ASSERT(qpair.ctrlr == NULL);
++	sgroup->state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
++
++#undef UT_CONNECT_WAITS
++#undef UT_CONNECT
++
++	MOCK_CLEAR(spdk_nvmf_tgt_find_subsystem);
++	TAILQ_REMOVE(&other_group->qpairs, &other, link);
++	spdk_put_io_channel(ch);
++	set_thread(1);
++	spdk_put_io_channel(other_ch);
++	set_thread(0);
++	spdk_io_device_unregister(&tgt, NULL);
++	poll_threads();
+ }
+ 
+ static void
+@@ -4314,6 +4520,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_get_log_page);
+ 	CU_ADD_TEST(suite, test_process_fabrics_cmd);
+ 	CU_ADD_TEST(suite, test_connect);
++	CU_ADD_TEST(suite, test_connect_after_closing);
+ 	CU_ADD_TEST(suite, test_get_ns_id_desc_list);
+ 	CU_ADD_TEST(suite, test_identify_ns);
+ 	CU_ADD_TEST(suite, test_identify_ns_iocs_specific);
+@@ -4353,7 +4560,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_error_log_page);
+ 	CU_ADD_TEST(suite, test_error_information_entry_compatibility);
+ 
+-	allocate_threads(1);
++	allocate_threads(2);
+ 	set_thread(0);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);

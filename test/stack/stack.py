@@ -11,6 +11,7 @@ check too: clean exit, no report, no leak.
 import contextlib
 import ctypes
 import errno
+import glob
 import itertools
 import json
 import os
@@ -180,10 +181,20 @@ class Target:
     def hung(self):
         """Its connections are up, and nobody answers."""
         self.proc.send_signal(signal.SIGSTOP)
+        while not self._stopped():
+            time.sleep(0.001)
         try:
             yield
         finally:
             self.proc.send_signal(signal.SIGCONT)
+
+    def _stopped(self):
+        """Every thread of it: a reactor goes on until the thread that has the signal is run."""
+        for task in glob.glob(f"/proc/{self.proc.pid}/task/*/stat"):
+            with open(task, encoding="ascii") as f:
+                if f.read().rpartition(")")[2].split()[0] != "T":
+                    return False
+        return True
 
     def stop(self):
         """An orderly stop. The sanitizers have their say on the way out."""
@@ -251,10 +262,16 @@ def io_uring():
     return ctypes.get_errno() not in (errno.EPERM, errno.ENOSYS)
 
 
+# Below those that the kernel gives to connections: a test run side by side would have one of these
+# before the target listens, or while it is restarted.
+PORTS = itertools.count(10000 + 100 * SLOT)
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    for port in PORTS:
+        with socket.socket() as s, contextlib.suppress(OSError):
+            s.bind(("127.0.0.1", port))
+            return port
 
 
 class StackTest(unittest.TestCase):

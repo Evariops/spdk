@@ -1,0 +1,184 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index c685f51..a5378cb 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -2584,6 +2584,8 @@ struct spdk_blob_persist_ctx {
+ 	spdk_bs_sequence_cpl		cb_fn;
+ 	void				*cb_arg;
+ 	int				bserrno;
++	/* Evariops 0257: the next of the dropped clusters to clear */
++	size_t				next_to_clear;
+ 	TAILQ_ENTRY(spdk_blob_persist_ctx) link;
+ };
+ 
+@@ -2788,6 +2790,13 @@ blob_persist_clear_extents(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx
+ 	bs_batch_close(batch);
+ }
+ 
++/* Evariops 0257: the clusters of a thin volume are scattered. The ranges of a large one, all asked for at
++ * once, took every bdev_io of the process: the I/O of the other volumes waited for the device to clear
++ * them. */
++#define BLOB_CLEARS_AT_ONCE 64
++
++static void blob_persist_clear_clusters(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx *ctx);
++
+ static void
+ blob_persist_clear_clusters_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+@@ -2803,6 +2812,10 @@ blob_persist_clear_clusters_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserr
+ 		blob_persist_complete(seq, ctx, bserrno);
+ 		return;
+ 	}
++	if (ctx->next_to_clear < blob->active.cluster_array_size) {
++		blob_persist_clear_clusters(seq, ctx);
++		return;
++	}
+ 
+ 	spdk_spin_lock(&bs->used_lock);
+ 	blob_lost_persist_committed(blob);	/* Evariops 0092 */
+@@ -2860,11 +2873,15 @@ blob_persist_clear_clusters(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ct
+ 	lba = 0;
+ 	lba_count = 0;
+ 
+-	if (blob->active.cluster_array_size > blob->active.num_clusters) {
++	if (ctx->next_to_clear == 0 && blob->active.cluster_array_size > blob->active.num_clusters) {
+ 		qsort(&blob->active.clusters[blob->active.num_clusters],
+ 		      blob->active.cluster_array_size - blob->active.num_clusters, sizeof(uint64_t), lba_cmp);
+ 	}
+-	for (i = blob->active.num_clusters; i < blob->active.cluster_array_size; i++) {
++	/* The blob may have been given back some that wait, by a resize. Those of a device that has
++	 * nothing to do are done at once: they do not count. */
++	for (i = spdk_max(ctx->next_to_clear, blob->active.num_clusters);
++	     i < blob->active.cluster_array_size && batch->u.batch.outstanding_ops < BLOB_CLEARS_AT_ONCE;
++	     i++) {
+ 		uint64_t next_lba = blob->active.clusters[i];
+ 		uint64_t next_lba_count = bs_cluster_to_lba(bs, 1);
+ 
+@@ -2896,6 +2913,7 @@ blob_persist_clear_clusters(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ct
+ 	if (lba_count > 0) {
+ 		bs_batch_clear_dev(ctx->blob, batch, lba, lba_count);
+ 	}
++	ctx->next_to_clear = i;
+ 
+ 	bs_batch_close(batch);
+ }
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 4716f00..2d6e790 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -6930,6 +6930,107 @@ blob_delete_with_unmaps_that_fail(void)
+ 	bs->dev->write_zeroes = dev_write_zeroes;
+ }
+ 
++static struct {
++	/* Answers in the call, as a device without unmap */
++	bool		at_once;
++	uint32_t	asked;
++	uint32_t	now;
++	uint32_t	most;
++} g_ut_unmaps;
++
++static void
++ut_dev_unmap_done(void *arg)
++{
++	struct spdk_bs_dev_cb_args *cb_args = arg;
++
++	g_ut_unmaps.now--;
++	cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, 0);
++}
++
++static void
++ut_dev_unmap_counted(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, uint64_t lba,
++		     uint64_t lba_count, struct spdk_bs_dev_cb_args *cb_args)
++{
++	memset(&g_dev_buffer[lba * dev->blocklen], 0, lba_count * dev->blocklen);
++	g_ut_unmaps.asked++;
++	g_ut_unmaps.now++;
++	g_ut_unmaps.most = spdk_max(g_ut_unmaps.most, g_ut_unmaps.now);
++	if (g_ut_unmaps.at_once) {
++		ut_dev_unmap_done(cb_args);
++	} else {
++		spdk_thread_send_msg(spdk_get_thread(), ut_dev_unmap_done, cb_args);
++	}
++}
++
++/* Evariops 0257: the clusters of a volume deleted are cleared by rounds, each of them once, and those
++ * of its neighbour stay. */
++static void
++blob_delete_scattered(void)
++{
++	enum { CLUSTERS = 300 };
++	struct spdk_blob_store *bs;
++	struct spdk_bs_dev *dev;
++	struct spdk_bs_opts bs_opts;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob[2];
++	struct spdk_io_channel *channel;
++	uint8_t page[BLOCKLEN], read[BLOCKLEN];
++	uint64_t free_clusters;
++	int round, i, b;
++
++	for (round = 0; round < 2; round++) {
++		dev = init_dev();
++		spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
++		bs_opts.cluster_sz = 64 * 1024;
++		spdk_bs_init(dev, &bs_opts, bs_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		SPDK_CU_ASSERT_FATAL(g_bs != NULL);
++		bs = g_bs;
++		channel = spdk_bs_alloc_io_channel(bs);
++		SPDK_CU_ASSERT_FATAL(channel != NULL);
++
++		ut_spdk_blob_opts_init(&opts);
++		opts.num_clusters = CLUSTERS;
++		opts.thin_provision = true;
++		blob[0] = ut_blob_create_and_open(bs, &opts);
++		blob[1] = ut_blob_create_and_open(bs, &opts);
++		free_clusters = spdk_bs_free_cluster_count(bs);
++		memset(page, 0x5a, sizeof(page));
++		for (i = 0; i < CLUSTERS; i++) {
++			for (b = 0; b < 2; b++) {
++				spdk_blob_io_write(blob[b], channel, page, bs_cluster_to_io_unit(bs, i), 1,
++						   blob_op_complete, NULL);
++				poll_threads();
++				CU_ASSERT(g_bserrno == 0);
++			}
++		}
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 2 * CLUSTERS);
++
++		memset(&g_ut_unmaps, 0, sizeof(g_ut_unmaps));
++		g_ut_unmaps.at_once = round == 1;
++		dev->unmap = ut_dev_unmap_counted;
++		ut_blob_close_and_delete(bs, blob[0]);
++		CU_ASSERT(g_ut_unmaps.asked == CLUSTERS);
++		CU_ASSERT(g_ut_unmaps.most <= 65);
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - CLUSTERS);
++		for (i = 0; i < CLUSTERS; i++) {
++			spdk_blob_io_read(blob[1], channel, read, bs_cluster_to_io_unit(bs, i), 1,
++					  blob_op_complete, NULL);
++			poll_threads();
++			CU_ASSERT(g_bserrno == 0 && memcmp(read, page, sizeof(page)) == 0);
++		}
++		ut_blob_close_and_delete(bs, blob[1]);
++
++		spdk_bs_free_io_channel(channel);
++		poll_threads();
++		spdk_bs_unload(bs, bs_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		g_bs = NULL;
++	}
++}
++
+ /*
+  * Evariops 0091: power is cut during a metadata sync, on a device that has kept, of the writes
+  * since its last flush, the root page alone, or all of them but the root page. The blob is found
+@@ -13978,6 +14079,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_blob, blob_md_chain_survives_a_power_cut);
+ 		CU_ADD_TEST(suite_blob, blob_md_page_not_written_fails_the_sync);
+ 		CU_ADD_TEST(suite_bs, blob_delete_with_unmaps_that_fail);
++		CU_ADD_TEST(suite, blob_delete_scattered);
+ 		CU_ADD_TEST(suite_bs, blob_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_resized_clone_outlives_its_snapshot);
+ 		CU_ADD_TEST(suite_bs, blob_resized_chain_outlives_its_snapshots);
