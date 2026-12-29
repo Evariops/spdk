@@ -15,6 +15,8 @@ A suite `unit/<name>_faults/` takes a piece of the code that the fork wrote and 
 
 The other suites of `unit/` cover code that no upstream suite compiles.
 
+`unit/raid_random/` draws its sequences: I/O, RPCs, disks that go, come back or fail, a target that stops, in an order that nobody chose. It runs the same 400 each time and one more, whose seed it prints. A sequence that failed is run again, told step by step, by `RAID_RANDOM_SEED=<n>`; `RAID_RANDOM_FROM` and `RAID_RANDOM_COUNT` run others.
+
 ## `stack/`: the whole target
 
 Real `spdk_tgt` processes, on files, driven over their RPC socket by [`stack/stack.py`](stack/stack.py), with an NVMe/TCP host written in Python ([`stack/nvmf_tcp.py`](stack/nvmf_tcp.py)). Neither hugepages, nor a privilege, nor a kernel module.
@@ -23,9 +25,13 @@ Real `spdk_tgt` processes, on files, driven over their RPC socket by [`stack/sta
 |:-----|:-------------|
 | `test_replicated_volume.py` | the volume of the product: two nodes, a tier and an lvol on each, a raid1 over LOCAL and TCP, a cbt, a host. Loses a node, a disk, the bytes of a disk, has a node that hangs, dies with writes on their way, and stops during a rebuild. |
 | `test_tier_lvol.py` | moves under load, quiesce, retirement of a disk, crashes, a metadata disk that leaves and comes back |
+| `test_lvol_resized.py` | volumes grown between two snapshots, then without the snapshots, across stops and crashes |
 | `test_parity.py` | raid5f: corruption on data and on parity, a missing member, a crash with writes on their way |
+| `test_thin_members.py` | a raid1 over thin volumes whose stores are full after a snapshot |
 | `test_reactors.py` | several hosts that write on every reactor while members leave, clusters move, snapshots are taken |
-| `test_zero_copy.py` | a host disconnected with reads under way receives its own data or nothing. Goes by the address of a real interface: SPDK copies what it sends to the loopback. A read is answered with its data, without waiting for the host's TCP to acknowledge them |
+| `test_zero_copy.py` | a host disconnected with reads under way receives its own data or nothing. Goes by the address of a real interface: SPDK copies what it sends to the loopback. A read is answered with its data, without waiting for the host's TCP to acknowledge them. A target that may lock no more memory sends copies |
+| `test_connections.py` | what a connection that ended leaves behind: a detach during a reconnection, a write that the network delivers late, one still at the disk, a node that rebooted, a discovered node that dies, sixty hosts |
+| `test_interruptions.py` | two remote legs attached with the timeouts of the contract. One or both hang, for 7 s, then for longer than the timeouts. One loses its network, or its target restarts, for longer than `fast_io_fail_timeout_sec`, then for less. The Keep Alive of the host is answered meanwhile. The network is cut with a socket filter, which some kernels keep for `CAP_NET_ADMIN`: skipped there |
 | `test_rpc_*.py` | the contract of each RPC of the fork ([`stack/contract.py`](stack/contract.py)) |
 
 The host remembers each write it was acknowledged, and reads them all back: `Volume.check()`.
