@@ -183,7 +183,8 @@ jobs:
   # 2. Compute image tag (single source of truth)
   # ────────────────────────────────────────────────────────────────
   compute-tag:
-    needs: [authorize, lint, unit-tests, stack-races]
+    # Not the tests: the images are built and tried beside them. Nothing is published without them.
+    needs: [authorize, lint]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -305,7 +306,7 @@ jobs:
   # 4a. PR publish — multi-arch manifest (no signing)
   # ────────────────────────────────────────────────────────────────
   publish-pr:
-    needs: [compute-tag, build]
+    needs: [compute-tag, build, unit-tests, stack-races]
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -473,7 +474,7 @@ jobs:
   # 4b. Release publish — multi-arch manifest + Sign + SBOM + Attest
   # ────────────────────────────────────────────────────────────────
   publish:
-    needs: [compute-tag, build, ublk-functional, local-functional]
+    needs: [compute-tag, build, unit-tests, stack-races, ublk-functional, local-functional]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
