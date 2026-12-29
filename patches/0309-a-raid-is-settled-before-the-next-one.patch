@@ -1,0 +1,231 @@
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 03857f3..a009671 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -1061,6 +1061,9 @@ void *raid_bdev_wib_get_join_map(struct raid_bdev *raid_bdev, uint64_t *num_bloc
+ /* Once the raid has no channel any more; cb is always told 0. */
+ void raid_bdev_wib_stop(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb);
+ void raid_bdev_wib_free(struct raid_bdev *raid_bdev);
++/* Evariops 0309: nothing is left on the maps of the members but what is suspect; -EBUSY with writes
++ * under way. cb is not called if this fails. */
++int raid_bdev_wib_settle(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *ctx);
+ void raid_bdev_wib_open_channel(struct raid_bdev *raid_bdev, struct raid_wib_channel *ch);
+ /* Whether the write waits for the map; it is submitted once that is on the members. */
+ bool raid_bdev_wib_hold_write(struct raid_wib_channel *ch, struct raid_bdev_io *raid_io);
+diff --git a/module/bdev/raid/bdev_raid_rpc.c b/module/bdev/raid/bdev_raid_rpc.c
+index cbb2a52..983d9b8 100644
+--- a/module/bdev/raid/bdev_raid_rpc.c
++++ b/module/bdev/raid/bdev_raid_rpc.c
+@@ -598,6 +598,56 @@ cleanup:
+ }
+ SPDK_RPC_REGISTER("bdev_raid_set_read_preference", rpc_bdev_raid_set_read_preference, SPDK_RPC_RUNTIME)
+ 
++/* Evariops 0309: bdev_raid_settle {name} — before a raid is assembled elsewhere over the members of
++ * one that is drained: the write-intent map of the members says that nothing is under way. */
++static const struct spdk_json_object_decoder rpc_bdev_raid_settle_decoders[] = {
++	{"name", 0, spdk_json_decode_string},
++};
++
++static void
++rpc_bdev_raid_settled(int status, struct raid_bdev *raid_bdev, void *ctx)
++{
++	struct spdk_jsonrpc_request *request = ctx;
++
++	if (status != 0) {
++		spdk_jsonrpc_send_error_response_fmt(request, status,
++						     "raid bdev %s: its write-intent map is not settled: %s",
++						     raid_bdev->bdev.name, spdk_strerror(-status));
++		return;
++	}
++
++	spdk_jsonrpc_send_bool_response(request, true);
++}
++
++static void
++rpc_bdev_raid_settle(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
++{
++	struct raid_bdev *raid_bdev;
++	char *name = NULL;
++	int rc;
++
++	if (spdk_json_decode_object(params, rpc_bdev_raid_settle_decoders,
++				    SPDK_COUNTOF(rpc_bdev_raid_settle_decoders), &name)) {
++		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
++						 "Invalid parameters");
++		goto cleanup;
++	}
++
++	raid_bdev = raid_bdev_find_by_name(name);
++	if (raid_bdev == NULL) {
++		spdk_jsonrpc_send_error_response_fmt(request, -ENODEV, "No such raid bdev: %s", name);
++		goto cleanup;
++	}
++
++	rc = raid_bdev_wib_settle(raid_bdev, rpc_bdev_raid_settled, request);
++	if (rc != 0) {
++		rpc_bdev_raid_settled(rc, raid_bdev, request);
++	}
++cleanup:
++	free(name);
++}
++SPDK_RPC_REGISTER("bdev_raid_settle", rpc_bdev_raid_settle, SPDK_RPC_RUNTIME)
++
+ /*
+  * brief:
+  * params:
+diff --git a/module/bdev/raid/bdev_raid_wib.c b/module/bdev/raid/bdev_raid_wib.c
+index f8ad36d..3d28d4e 100644
+--- a/module/bdev/raid/bdev_raid_wib.c
++++ b/module/bdev/raid/bdev_raid_wib.c
+@@ -119,6 +119,11 @@ struct raid_bdev_wib {
+ 	void			*loaded;
+ 	struct spdk_poller	*poller;
+ 	raid_bdev_write_sb_cb	stopped_cb;
++	/* Evariops 0309: whom to tell that nothing is on the map any more, and the periods that may
++	 * still be ended for it */
++	raid_bdev_write_sb_cb	settled_cb;
++	void			*settled_ctx;
++	uint32_t		settle_periods;
+ 	uint64_t		bitmaps[];
+ };
+ 
+@@ -263,6 +268,7 @@ raid_wib_release_writes(struct spdk_io_channel_iter *i)
+ /* ── The map ───────────────────────────────────────────────────────── */
+ 
+ static void raid_wib_close(struct raid_bdev_wib *wib);
++static void raid_wib_settle(struct raid_bdev_wib *wib);
+ static void raid_wib_write(struct raid_bdev_wib *wib);
+ 
+ static void
+@@ -273,6 +279,8 @@ raid_wib_idle(struct raid_bdev_wib *wib)
+ 		raid_wib_close(wib);
+ 	} else if (wib->again) {
+ 		raid_wib_write(wib);
++	} else if (wib->settled_cb != NULL) {
++		raid_wib_settle(wib);
+ 	}
+ }
+ 
+@@ -477,7 +485,9 @@ raid_wib_end_period(struct raid_bdev_wib *wib)
+ 	}
+ 	/* a raid that joined a view */
+ 	wib->stale |= wib->map->flags != raid_wib_flags(wib);
+-	raid_wib_set_period(wib);
++	if (wib->settled_cb == NULL) {
++		raid_wib_set_period(wib);
++	}
+ 	/* before the channels are told, for one that is created meanwhile */
+ 	__atomic_store_n(&wib->period, period, __ATOMIC_RELEASE);
+ 	spdk_for_each_channel(wib->raid_bdev, raid_wib_channel_period_ended, wib,
+@@ -615,6 +625,66 @@ raid_wib_at_rest(const struct raid_bdev_wib *wib)
+ 	return bits == 0 && !wib->stale;
+ }
+ 
++/* Every write of the period before is answered: this one ends. */
++static void
++raid_wib_try_end_period(struct raid_bdev_wib *wib)
++{
++	wib->busy = true;
++	spdk_for_each_channel(wib->raid_bdev, raid_wib_channel_drained, wib, raid_wib_drained);
++}
++
++static void
++raid_wib_tell_settled(struct raid_bdev_wib *wib, int status)
++{
++	raid_bdev_write_sb_cb settled_cb = wib->settled_cb;
++
++	wib->settled_cb = NULL;
++	settled_cb(status, wib->raid_bdev, wib->settled_ctx);
++}
++
++/* Evariops 0309: a region goes from the map as it does with time, two periods after its last write,
++ * without the wait: nothing is taken off that a write under way needs. */
++static void
++raid_wib_settle(struct raid_bdev_wib *wib)
++{
++	if (raid_wib_at_rest(wib)) {
++		raid_wib_tell_settled(wib, 0);
++	} else if (wib->settle_periods == 0) {
++		raid_wib_tell_settled(wib, wib->refused != 0 ? wib->refused : -EBUSY);
++	} else {
++		wib->settle_periods--;
++		raid_wib_try_end_period(wib);
++	}
++}
++
++/* The regions that nothing is written to go from the maps of the members now, for a raid that is
++ * about to be assembled over them elsewhere: it would take them for suspect, and compare them all.
++ * Those that are suspect stay. */
++int
++raid_bdev_wib_settle(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *ctx)
++{
++	struct raid_bdev_wib *wib = raid_bdev->wib;
++
++	if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
++		return -ENODEV;
++	}
++	if (wib == NULL) {
++		cb(0, raid_bdev, ctx);
++		return 0;
++	}
++	if (wib->settled_cb != NULL || wib->stopped_cb != NULL) {
++		return -EBUSY;
++	}
++
++	wib->settled_cb = cb;
++	wib->settled_ctx = ctx;
++	wib->settle_periods = 2;
++	if (!wib->busy) {
++		raid_wib_settle(wib);
++	}
++	return 0;
++}
++
+ static int
+ raid_wib_poll(void *ctx)
+ {
+@@ -634,8 +704,7 @@ raid_wib_poll(void *ctx)
+ 		return SPDK_POLLER_IDLE;
+ 	}
+ 
+-	wib->busy = true;
+-	spdk_for_each_channel(raid_bdev, raid_wib_channel_drained, wib, raid_wib_drained);
++	raid_wib_try_end_period(wib);
+ 	return SPDK_POLLER_BUSY;
+ }
+ 
+@@ -648,6 +717,9 @@ raid_wib_close(struct raid_bdev_wib *wib)
+ 	raid_bdev_write_sb_cb stopped_cb = wib->stopped_cb;
+ 	struct raid_bdev *raid_bdev = wib->raid_bdev;
+ 
++	if (wib->settled_cb != NULL) {
++		raid_wib_tell_settled(wib, -ENODEV);
++	}
+ 	raid_wib_suspect_failed(wib);
+ 	if (wib->closing || raid_wib_at_rest(wib) || raid_bdev->num_unrecorded_misses != 0) {
+ 		wib->stopped_cb = NULL;
+diff --git a/scripts/genrpc.py b/scripts/genrpc.py
+index 7c1df97..4e52bc5 100755
+--- a/scripts/genrpc.py
++++ b/scripts/genrpc.py
+@@ -127,6 +127,7 @@ def lint_c_code(schema: Dict[str, Any]) -> None:
+         "bdev_raid_restamp_copied_member",
+         "bdev_raid_set_envelopes",
+         "bdev_raid_set_read_preference",
++        "bdev_raid_settle",
+         "bdev_raid_start_seeded_rebuild",
+         "bdev_raid_start_seeded_rebuild_from_epoch",
+         "ublk_get_target",
+diff --git a/test/unit/lib/bdev/raid/wib_stubs.h b/test/unit/lib/bdev/raid/wib_stubs.h
+index c37acde..19b118e 100644
+--- a/test/unit/lib/bdev/raid/wib_stubs.h
++++ b/test/unit/lib/bdev/raid/wib_stubs.h
+@@ -11,6 +11,8 @@ DEFINE_STUB(raid_bdev_wib_get_join_map, void *, (struct raid_bdev *raid_bdev, ui
+ 	    NULL);
+ DEFINE_STUB_V(raid_bdev_wib_loaded, (struct raid_bdev *raid_bdev, int status));
+ DEFINE_STUB_V(raid_bdev_wib_free, (struct raid_bdev *raid_bdev));
++DEFINE_STUB(raid_bdev_wib_settle, int, (struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb,
++		void *ctx), -EBUSY);
+ DEFINE_STUB_V(raid_bdev_wib_open_channel, (struct raid_bdev *raid_bdev,
+ 		struct raid_wib_channel *ch));
+ DEFINE_STUB(raid_bdev_wib_hold_write, bool, (struct raid_wib_channel *ch,
