@@ -317,7 +317,7 @@ What the control plane attaches the legs of a raid with, and what each value doe
 | `tcp_connect_timeout_ms` (`bdev_nvme_set_options`) | 1800 | an attempt to connect to a network that says nothing ends there, and the next one can find it back |
 | `fabrics_connect_timeout_us` | 3000000 | how long the Connect of a controller waits for the target, held by a pause of the subsystem or by the writes of the last connections (0261). The default of a release build is half a second. The Connect of an I/O queue has no such limit: it waits as long as its connection holds |
 | `reconnect_delay_sec` | 1 | a node that is back is used again within a second. 0 means no second attempt |
-| `fast_io_fail_timeout_sec` | 1 | how long the writes of the host wait after the loss. Then they fail on that leg, and **the raid ejects it**. 0 has them wait for the whole of the next value. See below |
+| `fast_io_fail_timeout_sec` | 1 | how long the writes of the host wait after the loss. Then they fail on that leg, and **the raid ejects it**. 0 has them wait for the whole of the next value. A target that stops waits no more, whatever the value (0308). See below |
 | `ctrlr_loss_timeout_sec` | 30 | then the controller and its bdev are deleted, and the raid ejects the leg even if nobody writes. Never -1: a raid that is not written to would count a dead leg as healthy. A node that hangs may take 10 s more, the length of an attempt |
 | `multipath` | `"disable"` | one leg, one address |
 

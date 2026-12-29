@@ -1,0 +1,46 @@
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index 22b369c..4642986 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -408,10 +408,13 @@ bdev_nvme_get_ctx_size(void)
+ 	return sizeof(struct nvme_bdev_io);
+ }
+ 
++static void bdev_nvme_fini_start(void);
++
+ static struct spdk_bdev_module nvme_if = {
+ 	.name = "nvme",
+ 	.async_fini = true,
+ 	.module_init = bdev_nvme_init,
++	.fini_start = bdev_nvme_fini_start,
+ 	.module_fini = bdev_nvme_fini,
+ 	.config_json = bdev_nvme_config_json,
+ 	.get_ctx_size = bdev_nvme_get_ctx_size,
+@@ -421,6 +424,14 @@ SPDK_BDEV_MODULE_REGISTER(nvme, &nvme_if)
+ 
+ struct nvme_bdev_ctrlrs g_nvme_bdev_ctrlrs = TAILQ_HEAD_INITIALIZER(g_nvme_bdev_ctrlrs);
+ bool g_bdev_nvme_module_finish;
++/* Evariops 0308: the process stops. */
++static bool g_bdev_nvme_stopping;
++
++static void
++bdev_nvme_fini_start(void)
++{
++	g_bdev_nvme_stopping = true;
++}
+ 
+ struct nvme_bdev_ctrlr *
+ nvme_bdev_ctrlr_get_by_name(const char *name)
+@@ -2349,6 +2360,12 @@ bdev_nvme_check_fast_io_fail_timeout(struct nvme_ctrlr *nvme_ctrlr)
+ {
+ 	uint32_t elapsed;
+ 
++	/* Evariops 0308: a controller that is lost while the process stops is not waited for. The
++	 * targets of this process do not come back, and SPDK gives its threads 5 s to end. */
++	if (g_bdev_nvme_stopping) {
++		return true;
++	}
++
+ 	if (nvme_ctrlr->opts.fast_io_fail_timeout_sec == 0) {
+ 		return false;
+ 	}
