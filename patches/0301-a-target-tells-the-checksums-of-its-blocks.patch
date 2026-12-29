@@ -1,0 +1,583 @@
+diff --git a/include/spdk_internal/nvmf_instance.h b/include/spdk_internal/nvmf_instance.h
+index fd61278..e4aafe4 100644
+--- a/include/spdk_internal/nvmf_instance.h
++++ b/include/spdk_internal/nvmf_instance.h
+@@ -6,6 +6,7 @@
+ #define SPDK_INTERNAL_NVMF_INSTANCE_H
+ 
+ #include "spdk/stdinc.h"
++#include "spdk/crc64.h"
+ #include "spdk/nvme_spec.h"
+ #include "spdk/nvmf_spec.h"
+ #include "spdk/util.h"
+@@ -21,6 +22,9 @@ struct nvmf_ctrlr_instance {
+ 	struct spdk_uuid	id;
+ 	/* Evariops 0263: the boot of the machine that the target runs on. Null: it does not know. */
+ 	struct spdk_uuid	boot_id;
++	/* Evariops 0301: NVMF_CTRLR_INSTANCE_F_*, what the target can do. 0 before that. A byte, like the
++	 * rest: those of a Connect are not aligned. */
++	uint8_t			features;
+ };
+ 
+ SPDK_STATIC_ASSERT(sizeof(struct nvmf_ctrlr_instance) <=
+@@ -39,4 +43,25 @@ nvmf_ctrlr_instance_get(const uint8_t *bytes)
+ 	       instance : NULL;
+ }
+ 
++/* Evariops 0301: an I/O command that reads blocks and answers their checksums alone. A host compares
++ * the copies that several targets have without having them sent. SLBA and NLB are those of a read, CDW13
++ * is how many blocks each checksum is of, a power of two. The opcode is vendor specific, and says that
++ * the data comes from the controller: a disk may mean anything by it, so it only goes to a target
++ * that has told NVMF_CTRLR_INSTANCE_F_CHECKSUMS. */
++#define NVMF_OPC_CHECKSUMS		0xC2
++#define NVMF_CTRLR_INSTANCE_F_CHECKSUMS	0x1
++/* The most that one command reads */
++#define NVMF_CHECKSUMS_MAX_SIZE		(1024 * 1024)
++
++/* Of each unit bytes of buf, the last ones may be fewer. The checksums may take the place of the data. */
++static inline void
++nvmf_checksum_blocks(uint64_t *sums, const void *buf, size_t len, size_t unit)
++{
++	size_t offset;
++
++	for (offset = 0; offset < len; offset += unit) {
++		*sums++ = spdk_crc64_nvme((const char *)buf + offset, spdk_min(unit, len - offset), 0);
++	}
++}
++
+ #endif /* SPDK_INTERNAL_NVMF_INSTANCE_H */
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index cd0b7d5..c2be42e 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -686,6 +686,8 @@ nvmf_ctrlr_create(struct spdk_nvmf_subsystem *subsystem,
+ 	spdk_uuid_generate(&ctrlr->instance.id);
+ 	pthread_once(&boot_id_once, nvmf_read_boot_id);
+ 	ctrlr->instance.boot_id = g_nvmf_boot_id;
++	/* A subsystem that passes its commands through gives this one to its disk as well */
++	ctrlr->instance.features = subsystem->opts.passthrough ? 0 : NVMF_CTRLR_INSTANCE_F_CHECKSUMS;
+ 
+ 	ctrlr->visible_ns = spdk_bit_array_create(subsystem->max_nsid);
+ 	if (!ctrlr->visible_ns) {
+@@ -5175,6 +5177,7 @@ nvmf_ns_reservation_request_check(struct spdk_nvmf_subsystem_pg_ns_info *ns_info
+ 	switch (cmd->opc) {
+ 	case SPDK_NVME_OPC_READ:
+ 	case SPDK_NVME_OPC_COMPARE:
++	case NVMF_OPC_CHECKSUMS:
+ 		if (rtype == SPDK_NVME_RESERVE_EXCLUSIVE_ACCESS) {
+ 			status = SPDK_NVME_SC_RESERVATION_CONFLICT;
+ 			goto exit;
+@@ -5505,6 +5508,8 @@ nvmf_ctrlr_process_io_cmd(struct spdk_nvmf_request *req)
+ 				goto invalid_opcode;
+ 			}
+ 			return nvmf_bdev_ctrlr_copy_cmd(bdev, desc, ch, req);
++		case NVMF_OPC_CHECKSUMS:
++			return nvmf_bdev_ctrlr_checksums_cmd(bdev, desc, ch, req);
+ 		default:
+ 			break;
+ 		}
+diff --git a/lib/nvmf/ctrlr_bdev.c b/lib/nvmf/ctrlr_bdev.c
+index bcc2b1a..6825a75 100644
+--- a/lib/nvmf/ctrlr_bdev.c
++++ b/lib/nvmf/ctrlr_bdev.c
+@@ -555,6 +555,142 @@ nvmf_bdev_ctrlr_read_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 	return SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
+ }
+ 
++/* Evariops 0301: NVMF_OPC_CHECKSUMS, in reads that take their buffer from the bdev layer */
++#define NVMF_CHECKSUMS_READ_SIZE	SPDK_BDEV_LARGE_BUF_MAX_SIZE
++
++struct nvmf_checksums_read {
++	struct nvmf_bdev_ctrlr_checksums	*ctx;
++	uint64_t				*sums;
++};
++
++struct nvmf_bdev_ctrlr_checksums {
++	struct spdk_nvmf_request	*req;
++	struct spdk_bdev_desc		*desc;
++	struct spdk_bdev		*bdev;
++	struct spdk_io_channel		*ch;
++	uint64_t			lba;		/* of what is left to read */
++	uint64_t			num_blocks;
++	uint32_t			read_blocks;
++	uint32_t			unit_len;
++	uint32_t			num_reads;
++	uint32_t			count;		/* under way, and one until all are submitted */
++	struct nvmf_checksums_read	reads[NVMF_CHECKSUMS_MAX_SIZE / NVMF_CHECKSUMS_READ_SIZE];
++};
++
++static void
++nvmf_bdev_ctrlr_checksums_put(struct nvmf_bdev_ctrlr_checksums *ctx)
++{
++	if (--ctx->count == 0) {
++		spdk_nvmf_request_complete(ctx->req);
++		free(ctx);
++	}
++}
++
++static void
++nvmf_bdev_ctrlr_checksums_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	struct nvmf_checksums_read *read = cb_arg;
++	struct nvmf_bdev_ctrlr_checksums *ctx = read->ctx;
++	struct spdk_nvme_cpl *rsp = &ctx->req->rsp->nvme_cpl;
++	struct iovec *iovs;
++	uint32_t cdw0;
++	int iovcnt, sct, sc;
++
++	if (success) {
++		spdk_bdev_io_get_iovec(bdev_io, &iovs, &iovcnt);
++		assert(iovcnt == 1);
++		nvmf_checksum_blocks(read->sums, iovs[0].iov_base, iovs[0].iov_len, ctx->unit_len);
++	} else {
++		spdk_bdev_io_get_nvme_status(bdev_io, &cdw0, &sct, &sc);
++		rsp->status.sct = sct;
++		rsp->status.sc = sc;
++	}
++	spdk_bdev_free_io(bdev_io);
++	nvmf_bdev_ctrlr_checksums_put(ctx);
++}
++
++static void
++nvmf_bdev_ctrlr_checksums_submit(void *arg)
++{
++	struct nvmf_bdev_ctrlr_checksums *ctx = arg;
++	struct spdk_nvme_cpl *rsp = &ctx->req->rsp->nvme_cpl;
++	uint32_t num_blocks;
++	int rc;
++
++	while (ctx->num_blocks > 0) {
++		num_blocks = spdk_min(ctx->num_blocks, ctx->read_blocks);
++		ctx->count++;
++		rc = spdk_bdev_read_blocks(ctx->desc, ctx->ch, NULL, ctx->lba, num_blocks,
++					   nvmf_bdev_ctrlr_checksums_read_done, &ctx->reads[ctx->num_reads]);
++		if (rc != 0) {
++			ctx->count--;
++			if (rc == -ENOMEM) {
++				nvmf_bdev_ctrl_queue_io(ctx->req, ctx->bdev, ctx->ch,
++							nvmf_bdev_ctrlr_checksums_submit, ctx);
++				return;
++			}
++			rsp->status.sct = SPDK_NVME_SCT_GENERIC;
++			rsp->status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++			break;
++		}
++		ctx->num_reads++;
++		ctx->lba += num_blocks;
++		ctx->num_blocks -= num_blocks;
++	}
++	nvmf_bdev_ctrlr_checksums_put(ctx);
++}
++
++int
++nvmf_bdev_ctrlr_checksums_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
++			      struct spdk_io_channel *ch, struct spdk_nvmf_request *req)
++{
++	struct spdk_nvme_cmd *cmd = &req->cmd->nvme_cmd;
++	struct spdk_nvme_cpl *rsp = &req->rsp->nvme_cpl;
++	uint32_t blocklen = spdk_bdev_get_block_size(bdev);
++	uint64_t unit_len = (uint64_t)from_le32(&cmd->cdw13) * blocklen;
++	struct nvmf_bdev_ctrlr_checksums *ctx;
++	uint64_t lba, num_blocks, i;
++
++	nvmf_bdev_ctrlr_get_rw_params(cmd, &lba, &num_blocks);
++	rsp->status.sct = SPDK_NVME_SCT_GENERIC;
++	if (!nvmf_bdev_ctrlr_lba_in_range(spdk_bdev_get_num_blocks(bdev), lba, num_blocks)) {
++		rsp->status.sc = SPDK_NVME_SC_LBA_OUT_OF_RANGE;
++		return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
++	}
++	if (unit_len == 0 || NVMF_CHECKSUMS_READ_SIZE % unit_len != 0 ||
++	    num_blocks * blocklen > NVMF_CHECKSUMS_MAX_SIZE || spdk_bdev_get_md_size(bdev) != 0) {
++		rsp->status.sc = SPDK_NVME_SC_INVALID_FIELD;
++		return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
++	}
++	if (req->iovcnt != 1 || req->iov[0].iov_len <
++	    spdk_divide_round_up(num_blocks * blocklen, unit_len) * sizeof(uint64_t)) {
++		rsp->status.sc = SPDK_NVME_SC_DATA_SGL_LENGTH_INVALID;
++		return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
++	}
++
++	ctx = calloc(1, sizeof(*ctx));
++	if (ctx == NULL) {
++		rsp->status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++		return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
++	}
++	ctx->req = req;
++	ctx->desc = desc;
++	ctx->bdev = bdev;
++	ctx->ch = ch;
++	ctx->lba = lba;
++	ctx->num_blocks = num_blocks;
++	ctx->read_blocks = NVMF_CHECKSUMS_READ_SIZE / blocklen;
++	ctx->unit_len = unit_len;
++	ctx->count = 1;
++	for (i = 0; i < SPDK_COUNTOF(ctx->reads); i++) {
++		ctx->reads[i].ctx = ctx;
++		ctx->reads[i].sums = (uint64_t *)req->iov[0].iov_base + i * (NVMF_CHECKSUMS_READ_SIZE / unit_len);
++	}
++	nvmf_bdev_ctrlr_checksums_submit(ctx);
++
++	return SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
++}
++
+ int
+ nvmf_bdev_ctrlr_write_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 			  struct spdk_io_channel *ch, struct spdk_nvmf_request *req)
+diff --git a/lib/nvmf/nvmf_internal.h b/lib/nvmf/nvmf_internal.h
+index 84b23d3..0d1b6dc 100644
+--- a/lib/nvmf/nvmf_internal.h
++++ b/lib/nvmf/nvmf_internal.h
+@@ -558,6 +558,8 @@ void nvmf_bdev_ctrlr_identify_iocs_nvm(struct spdk_nvmf_ns *ns,
+ 				       struct spdk_nvme_nvm_ns_data *nsdata_nvm);
+ int nvmf_bdev_ctrlr_read_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 			     struct spdk_io_channel *ch, struct spdk_nvmf_request *req);
++int nvmf_bdev_ctrlr_checksums_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
++			     struct spdk_io_channel *ch, struct spdk_nvmf_request *req);
+ int nvmf_bdev_ctrlr_write_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 			      struct spdk_io_channel *ch, struct spdk_nvmf_request *req);
+ int nvmf_bdev_ctrlr_compare_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index e51e7b8..22b369c 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -9271,12 +9271,21 @@ bdev_nvme_io_passthru(struct nvme_bdev_io *bio, struct spdk_nvme_cmd *cmd,
+ 	struct spdk_nvme_qpair *qpair = bio->io_path->qpair->qpair;
+ 	uint32_t max_xfer_size = spdk_nvme_ns_get_max_io_xfer_size(ns);
+ 	struct spdk_nvme_ctrlr *ctrlr = spdk_nvme_ns_get_ctrlr(ns);
++	const struct nvmf_ctrlr_instance *instance;
+ 
+ 	if (nbytes > max_xfer_size) {
+ 		NVME_QPAIR_ERRLOG(bio->io_path->qpair, "nbytes is greater than MDTS %" PRIu32 ".\n", max_xfer_size);
+ 		return -EINVAL;
+ 	}
+ 
++	/* Evariops 0301 */
++	if (cmd->opc == NVMF_OPC_CHECKSUMS) {
++		instance = nvmf_ctrlr_instance_get(spdk_nvme_ctrlr_get_data(ctrlr)->vs);
++		if (instance == NULL || !(instance->features & NVMF_CTRLR_INSTANCE_F_CHECKSUMS)) {
++			return -ENOTSUP;
++		}
++	}
++
+ 	/*
+ 	 * Each NVMe bdev is a specific namespace, and all NVMe I/O commands require a nsid,
+ 	 * so fill it out automatically.
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index 604ddaf..f29a4fe 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -2607,6 +2607,9 @@ test_submit_nvme_cmd(void)
+ 	struct nvme_bdev *nbdev;
+ 	struct spdk_bdev_io *bdev_io;
+ 	struct spdk_io_channel *ch;
++	struct nvme_bdev_io *nbdev_io;
++	struct nvmf_ctrlr_instance *instance;
++	struct spdk_nvme_cmd cmd = {};
+ 	int rc;
+ 	struct spdk_bdev_nvme_ctrlr_opts bdev_opts = {0};
+ 
+@@ -2672,6 +2675,24 @@ test_submit_nvme_cmd(void)
+ 
+ 	ut_test_submit_admin_cmd(ch, bdev_io, ctrlr);
+ 
++	/* Evariops 0301: NVMF_OPC_CHECKSUMS goes to a target that says it knows it, and to no other */
++	nbdev_io = (struct nvme_bdev_io *)bdev_io->driver_ctx;
++	nbdev_io->io_path = bdev_nvme_find_io_path(spdk_io_channel_get_ctx(ch));
++	SPDK_CU_ASSERT_FATAL(nbdev_io->io_path != NULL);
++	instance = (struct nvmf_ctrlr_instance *)ctrlr->cdata.vs;
++	MOCK_SET(spdk_nvme_ctrlr_cmd_io_raw, -EXDEV);	/* sent */
++	cmd.opc = NVMF_OPC_CHECKSUMS;
++	CU_ASSERT(bdev_nvme_io_passthru(nbdev_io, &cmd, NULL, 0) == -ENOTSUP);
++	instance->features = NVMF_CTRLR_INSTANCE_F_CHECKSUMS;	/* another vendor may have any bytes */
++	CU_ASSERT(bdev_nvme_io_passthru(nbdev_io, &cmd, NULL, 0) == -ENOTSUP);
++	memcpy(instance->magic, NVMF_CTRLR_INSTANCE_MAGIC, sizeof(instance->magic));
++	CU_ASSERT(bdev_nvme_io_passthru(nbdev_io, &cmd, NULL, 0) == -EXDEV);
++	instance->features = 0;
++	CU_ASSERT(bdev_nvme_io_passthru(nbdev_io, &cmd, NULL, 0) == -ENOTSUP);
++	cmd.opc = NVMF_OPC_CHECKSUMS + 4;
++	CU_ASSERT(bdev_nvme_io_passthru(nbdev_io, &cmd, NULL, 0) == -EXDEV);
++	MOCK_CLEAR(spdk_nvme_ctrlr_cmd_io_raw);
++
+ 	free(bdev_io);
+ 
+ 	spdk_put_io_channel(ch);
+diff --git a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+index 09d68b0..0ad387f 100644
+--- a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
++++ b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+@@ -172,6 +172,12 @@ DEFINE_STUB(nvmf_bdev_ctrlr_copy_cmd,
+ 	     struct spdk_nvmf_request *req),
+ 	    0);
+ 
++DEFINE_STUB(nvmf_bdev_ctrlr_checksums_cmd,
++	    int,
++	    (struct spdk_bdev *bdev, struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++	     struct spdk_nvmf_request *req),
++	    0);
++
+ DEFINE_STUB(nvmf_bdev_ctrlr_nvme_passthru_io,
+ 	    int,
+ 	    (struct spdk_bdev *bdev, struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+@@ -1280,6 +1286,14 @@ test_connect_after_closing(void)
+ 	CU_ASSERT_STRING_EQUAL(told, boot_id);
+ 	memcpy(&old_ctrlr.instance, cdata.vs, sizeof(old_ctrlr.instance));
+ 	nvmf_ctrlr_cleanup(qpair.ctrlr);
++	/* Evariops 0301: it knows NVMF_OPC_CHECKSUMS, unless its commands go to the disk as they are */
++	CU_ASSERT(old_ctrlr.instance.features == NVMF_CTRLR_INSTANCE_F_CHECKSUMS);
++	subsystem.opts.passthrough = true;
++	UT_CONNECT();
++	SPDK_CU_ASSERT_FATAL(qpair.ctrlr != NULL);
++	CU_ASSERT(qpair.ctrlr->instance.features == 0);
++	nvmf_ctrlr_cleanup(qpair.ctrlr);
++	subsystem.opts.passthrough = false;
+ 	old.state = SPDK_NVMF_QPAIR_ENABLED;
+ 	TAILQ_INSERT_TAIL(&other_group->qpairs, &old, link);
+ 	g_ut_disconnect_waits = true;
+diff --git a/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c b/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
+index 3f54d58..cee18ad 100644
+--- a/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
++++ b/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
+@@ -166,8 +166,13 @@ DEFINE_STUB(spdk_bdev_abort, int,
+ 	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+ 	     void *bio_cb_arg, spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
+ 
+-DEFINE_STUB_V(spdk_bdev_io_get_iovec,
+-	      (struct spdk_bdev_io *bdev_io, struct iovec **iovp, int *iovcntp));
++/* Evariops 0301: a read that takes its buffer from the bdev layer finds it there */
++void
++spdk_bdev_io_get_iovec(struct spdk_bdev_io *bdev_io, struct iovec **iovp, int *iovcntp)
++{
++	*iovp = bdev_io->u.bdev.iovs;
++	*iovcntp = bdev_io->u.bdev.iovcnt;
++}
+ DEFINE_STUB(spdk_bdev_get_write_unit_size, uint32_t, (const struct spdk_bdev *bdev), 1);
+ 
+ struct spdk_bdev_desc {
+@@ -383,11 +388,35 @@ DEFINE_STUB(spdk_bdev_writev_blocks, int,
+ 	     spdk_bdev_io_completion_cb cb, void *cb_arg),
+ 	    0);
+ 
+-DEFINE_STUB(spdk_bdev_read_blocks, int,
+-	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, void *buf,
+-	     uint64_t offset_blocks, uint64_t num_blocks,
+-	     spdk_bdev_io_completion_cb cb, void *cb_arg),
+-	    0);
++static struct {
++	void				*buf;
++	uint64_t			lba;
++	uint64_t			num_blocks;
++	spdk_bdev_io_completion_cb	cb;
++	void				*cb_arg;
++} g_ut_reads[32];
++static uint32_t g_ut_num_reads;
++/* The one that is not taken, and why */
++static uint32_t g_ut_refused_read = UINT32_MAX;
++static int g_ut_refused_rc;
++
++int
++spdk_bdev_read_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch, void *buf,
++		      uint64_t offset_blocks, uint64_t num_blocks,
++		      spdk_bdev_io_completion_cb cb, void *cb_arg)
++{
++	SPDK_CU_ASSERT_FATAL(g_ut_num_reads < SPDK_COUNTOF(g_ut_reads));
++	if (g_ut_num_reads == g_ut_refused_read) {
++		g_ut_refused_read = UINT32_MAX;
++		return g_ut_refused_rc;
++	}
++	g_ut_reads[g_ut_num_reads].buf = buf;
++	g_ut_reads[g_ut_num_reads].lba = offset_blocks;
++	g_ut_reads[g_ut_num_reads].num_blocks = num_blocks;
++	g_ut_reads[g_ut_num_reads].cb = cb;
++	g_ut_reads[g_ut_num_reads++].cb_arg = cb_arg;
++	return 0;
++}
+ 
+ DEFINE_STUB(spdk_bdev_readv_blocks, int,
+ 	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+@@ -1520,6 +1549,149 @@ test_nvmf_bdev_ctrlr_write_cache_gained(void)
+ 	MOCK_CLEAR(spdk_bdev_io_type_supported);
+ }
+ 
++/* Evariops 0301 */
++#define UT_SUMS_BLOCKLEN	512
++#define UT_SUMS_UNIT		8
++
++static uint8_t g_ut_sums_data[NVMF_CHECKSUMS_MAX_SIZE + 64 * 1024];
++
++static void
++ut_sums_read_done(uint32_t i, bool success)
++{
++	struct iovec iov = {
++		.iov_base = g_ut_sums_data + g_ut_reads[i].lba * UT_SUMS_BLOCKLEN,
++		.iov_len = g_ut_reads[i].num_blocks * UT_SUMS_BLOCKLEN,
++	};
++	struct spdk_bdev_io bdev_io = { .u.bdev = { .iovs = &iov, .iovcnt = 1 } };
++
++	g_ut_reads[i].cb(&bdev_io, success, g_ut_reads[i].cb_arg);
++}
++
++static void
++test_nvmf_bdev_ctrlr_checksums(void)
++{
++	static uint64_t sums[NVMF_CHECKSUMS_MAX_SIZE / 4096 + 1], expected[SPDK_COUNTOF(sums)];
++	struct spdk_bdev bdev = {
++		.blockcnt = sizeof(g_ut_sums_data) / UT_SUMS_BLOCKLEN, .blocklen = UT_SUMS_BLOCKLEN
++	};
++	struct spdk_bdev_desc desc = { .bdev = &bdev };
++	struct spdk_nvmf_poll_group group = {};
++	struct spdk_nvmf_qpair qpair = { .group = &group };
++	union nvmf_h2c_msg cmd = {};
++	union nvmf_c2h_msg rsp = {};
++	struct spdk_nvmf_request req = { .qpair = &qpair, .cmd = &cmd, .rsp = &rsp };
++	const uint64_t lba = 5;
++	uint32_t num_blocks, i, last, sc;
++	size_t len;
++
++	for (i = 0; i < sizeof(g_ut_sums_data) / 4; i++) {
++		((uint32_t *)g_ut_sums_data)[i] = i * 2654435761u;
++	}
++
++#define UT_CHECKSUMS() (memset(&rsp, 0, sizeof(rsp)), memset(sums, 0xa5, sizeof(sums)), \
++	g_ut_num_reads = 0, g_nvmf_request_complete_count = 0, \
++	nvmf_bdev_ctrlr_checksums_cmd(&bdev, &desc, NULL, &req))
++#define UT_SUMS_REFUSED(_sc) (UT_CHECKSUMS() == SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE && \
++	rsp.nvme_cpl.status.sct == SPDK_NVME_SCT_GENERIC && rsp.nvme_cpl.status.sc == (_sc) && \
++	g_ut_num_reads == 0)
++
++	SPDK_IOV_ONE(req.iov, &req.iovcnt, sums, sizeof(sums));
++	to_le64(&cmd.nvme_cmd.cdw10, lba);
++	cmd.nvme_cmd.cdw13 = UT_SUMS_UNIT;
++
++	/* All that a command reads at most, and what does not fill a read, nor a checksum. The reads end in any
++	 * order, and the command with the last one. */
++	for (num_blocks = NVMF_CHECKSUMS_MAX_SIZE / UT_SUMS_BLOCKLEN; num_blocks > 0;
++	     num_blocks = num_blocks > 131 ? 131 : num_blocks > 3 ? 3 : 0) {
++		cmd.nvme_cmd.cdw12 = num_blocks - 1;
++		len = num_blocks * UT_SUMS_BLOCKLEN;
++		memset(expected, 0xa5, sizeof(expected));
++		nvmf_checksum_blocks(expected, g_ut_sums_data + lba * UT_SUMS_BLOCKLEN, len, 4096);
++		CU_ASSERT(UT_CHECKSUMS() == SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS);
++		SPDK_CU_ASSERT_FATAL(g_ut_num_reads == spdk_divide_round_up(len, 64 * 1024));
++		for (i = g_ut_num_reads; i-- > 0;) {
++			CU_ASSERT(g_nvmf_request_complete_count == 0 && g_ut_reads[i].buf == NULL);
++			ut_sums_read_done(i, true);
++		}
++		CU_ASSERT(g_nvmf_request_complete_count == 1);
++		CU_ASSERT(!spdk_nvme_cpl_is_error(&rsp.nvme_cpl));
++		CU_ASSERT(memcmp(sums, expected, sizeof(sums)) == 0);
++	}
++
++	/* The checksum is that of NVMe, of the data alone */
++	CU_ASSERT(sums[0] == spdk_crc64_nvme(g_ut_sums_data + lba * UT_SUMS_BLOCKLEN, 3 * UT_SUMS_BLOCKLEN, 0));
++	CU_ASSERT(sums[0] != spdk_crc64_nvme(g_ut_sums_data, 3 * UT_SUMS_BLOCKLEN, 0));
++
++	/* A read that fails, one that is not taken, and one that waits for memory */
++	cmd.nvme_cmd.cdw12 = 4 * 128 - 1;
++	CU_ASSERT(UT_CHECKSUMS() == SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS && g_ut_num_reads == 4);
++	g_bdev_nvme_status_sct = SPDK_NVME_SCT_MEDIA_ERROR;
++	g_bdev_nvme_status_sc = SPDK_NVME_SC_UNRECOVERED_READ_ERROR;
++	for (i = 0; i < 4; i++) {
++		CU_ASSERT(g_nvmf_request_complete_count == 0);
++		ut_sums_read_done(i, i != 1);
++	}
++	CU_ASSERT(g_nvmf_request_complete_count == 1);
++	CU_ASSERT(rsp.nvme_cpl.status.sct == SPDK_NVME_SCT_MEDIA_ERROR);
++	CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_UNRECOVERED_READ_ERROR);
++	g_bdev_nvme_status_sct = 0;
++	g_bdev_nvme_status_sc = 0;
++
++	g_ut_refused_rc = -EINVAL;
++	for (last = 0; last < 4; last += 3) {
++		g_ut_refused_read = last;
++		CU_ASSERT(UT_CHECKSUMS() == SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS && g_ut_num_reads == last);
++		for (i = 0; i < last; i++) {
++			CU_ASSERT(g_nvmf_request_complete_count == 0);
++			ut_sums_read_done(i, true);
++		}
++		CU_ASSERT(g_nvmf_request_complete_count == 1);
++		CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_INTERNAL_DEVICE_ERROR);
++	}
++
++	g_ut_refused_rc = -ENOMEM;
++	g_ut_refused_read = 2;
++	CU_ASSERT(UT_CHECKSUMS() == SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS && g_ut_num_reads == 2);
++	ut_sums_read_done(0, true);
++	ut_sums_read_done(1, true);
++	CU_ASSERT(g_nvmf_request_complete_count == 0);
++	req.bdev_io_wait.cb_fn(req.bdev_io_wait.cb_arg);
++	SPDK_CU_ASSERT_FATAL(g_ut_num_reads == 4);
++	ut_sums_read_done(3, true);
++	CU_ASSERT(g_nvmf_request_complete_count == 0);
++	ut_sums_read_done(2, true);
++	CU_ASSERT(g_nvmf_request_complete_count == 1 && !spdk_nvme_cpl_is_error(&rsp.nvme_cpl));
++	nvmf_checksum_blocks(expected, g_ut_sums_data + lba * UT_SUMS_BLOCKLEN, 256 * 1024, 4096);
++	CU_ASSERT(memcmp(sums, expected, 64 * sizeof(uint64_t)) == 0 && sums[64] == 0xa5a5a5a5a5a5a5a5);
++
++	/* What it does not do */
++	MOCK_SET(calloc, NULL);
++	sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++	CU_ASSERT(UT_SUMS_REFUSED(sc));
++	MOCK_CLEAR(calloc);
++	cmd.nvme_cmd.cdw12 = NVMF_CHECKSUMS_MAX_SIZE / UT_SUMS_BLOCKLEN;
++	CU_ASSERT(UT_SUMS_REFUSED(SPDK_NVME_SC_INVALID_FIELD));
++	cmd.nvme_cmd.cdw12 = 0;
++	to_le64(&cmd.nvme_cmd.cdw10, bdev.blockcnt);
++	CU_ASSERT(UT_SUMS_REFUSED(SPDK_NVME_SC_LBA_OUT_OF_RANGE));
++	to_le64(&cmd.nvme_cmd.cdw10, lba);
++	for (i = 0; i <= 256; i += 3) {
++		cmd.nvme_cmd.cdw13 = i;	/* 0, then what is no power of two */
++		CU_ASSERT(UT_SUMS_REFUSED(SPDK_NVME_SC_INVALID_FIELD));
++	}
++	cmd.nvme_cmd.cdw13 = 256;	/* more than a read */
++	CU_ASSERT(UT_SUMS_REFUSED(SPDK_NVME_SC_INVALID_FIELD));
++	cmd.nvme_cmd.cdw13 = UT_SUMS_UNIT;
++	req.iov[0].iov_len = sizeof(uint64_t) - 1;
++	CU_ASSERT(UT_SUMS_REFUSED(SPDK_NVME_SC_DATA_SGL_LENGTH_INVALID));
++	req.iov[0].iov_len = sizeof(uint64_t);
++	req.iovcnt = 2;
++	CU_ASSERT(UT_SUMS_REFUSED(SPDK_NVME_SC_DATA_SGL_LENGTH_INVALID));
++	req.iovcnt = 1;
++	bdev.md_len = 8;
++	CU_ASSERT(UT_SUMS_REFUSED(SPDK_NVME_SC_INVALID_FIELD));
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -1545,6 +1717,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_unmap_resubmit_complete);
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_fua);
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_write_cache_gained);
++	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_checksums);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();
+diff --git a/test/unit/lib/nvmf/nvmf_pause_rpc.c/nvmf_pause_rpc_ut.c b/test/unit/lib/nvmf/nvmf_pause_rpc.c/nvmf_pause_rpc_ut.c
+index f8c39a7..353c4b4 100644
+--- a/test/unit/lib/nvmf/nvmf_pause_rpc.c/nvmf_pause_rpc_ut.c
++++ b/test/unit/lib/nvmf/nvmf_pause_rpc.c/nvmf_pause_rpc_ut.c
+@@ -313,6 +313,7 @@ DEFINE_STUB(nvmf_bdev_ctrlr_write_zeroes_cmd, int, UT_BDEV_CMD_ARGS, 0);
+ DEFINE_STUB(nvmf_bdev_ctrlr_flush_cmd, int, UT_BDEV_CMD_ARGS, 0);
+ DEFINE_STUB(nvmf_bdev_ctrlr_dsm_cmd, int, UT_BDEV_CMD_ARGS, 0);
+ DEFINE_STUB(nvmf_bdev_ctrlr_copy_cmd, int, UT_BDEV_CMD_ARGS, 0);
++DEFINE_STUB(nvmf_bdev_ctrlr_checksums_cmd, int, UT_BDEV_CMD_ARGS, 0);
+ DEFINE_STUB(nvmf_bdev_ctrlr_nvme_passthru_io, int, UT_BDEV_CMD_ARGS, 0);
+ DEFINE_STUB(nvmf_bdev_ctrlr_zcopy_start, int, UT_BDEV_CMD_ARGS, 0);
+ DEFINE_STUB(nvmf_bdev_ctrlr_compare_and_write_cmd, int, (struct spdk_bdev *bdev,
+diff --git a/test/unit/lib/nvmf/tcp.c/tcp_ut.c b/test/unit/lib/nvmf/tcp.c/tcp_ut.c
+index 0256940..03d1432 100644
+--- a/test/unit/lib/nvmf/tcp.c/tcp_ut.c
++++ b/test/unit/lib/nvmf/tcp.c/tcp_ut.c
+@@ -162,6 +162,12 @@ DEFINE_STUB(nvmf_bdev_ctrlr_copy_cmd,
+ 	     struct spdk_nvmf_request *req),
+ 	    0);
+ 
++DEFINE_STUB(nvmf_bdev_ctrlr_checksums_cmd,
++	    int,
++	    (struct spdk_bdev *bdev, struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++	     struct spdk_nvmf_request *req),
++	    0);
++
+ DEFINE_STUB(nvmf_bdev_ctrlr_nvme_passthru_io,
+ 	    int,
+ 	    (struct spdk_bdev *bdev, struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,

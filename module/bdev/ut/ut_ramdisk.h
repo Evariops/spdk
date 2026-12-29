@@ -57,6 +57,9 @@ struct ut_disk {
 	bool			no_flush;
 	/* I/Os wait for ut_disk_release() instead of completing. */
 	bool			hold;
+	/* Of an NVMe disk: does a command it is passed, and says if it could. */
+	bool			(*nvme)(struct ut_disk *d, const struct spdk_nvme_cmd *cmd, void *buf,
+					size_t nbytes);
 
 	uint64_t		count[SPDK_BDEV_NUM_IO_TYPES];
 	uint64_t		written_blocks;
@@ -128,6 +131,8 @@ ut_disk_io_type_supported(void *ctx, enum spdk_bdev_io_type type)
 		return true;
 	case SPDK_BDEV_IO_TYPE_FLUSH:
 		return !d->no_flush;
+	case SPDK_BDEV_IO_TYPE_NVME_IO:
+		return d->nvme != NULL;
 	default:
 		return false;
 	}
@@ -142,6 +147,12 @@ ut_disk_execute(struct ut_disk *d, struct spdk_bdev_io *io)
 
 	if (d->fail[io->type]) {
 		spdk_bdev_io_complete(io, SPDK_BDEV_IO_STATUS_FAILED);
+		return;
+	}
+	if (io->type == SPDK_BDEV_IO_TYPE_NVME_IO) {
+		spdk_bdev_io_complete(io, d->nvme(d, &io->u.nvme_passthru.cmd, io->u.nvme_passthru.buf,
+						  io->u.nvme_passthru.nbytes) ?
+				      SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_FAILED);
 		return;
 	}
 	if (io->type == SPDK_BDEV_IO_TYPE_RESET) {

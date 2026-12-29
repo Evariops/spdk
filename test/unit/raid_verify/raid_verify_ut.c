@@ -728,6 +728,106 @@ test_copies_read_at_once(void)
 	raid_teardown();
 }
 
+/* What a target of ours does with NVMF_OPC_CHECKSUMS (0301) */
+static bool
+tell_checksums(struct ut_disk *d, const struct spdk_nvme_cmd *cmd, void *buf, size_t nbytes)
+{
+	uint64_t lba = from_le64(&cmd->cdw10), num_blocks = (uint64_t)from_le32(&cmd->cdw12) + 1;
+
+	CU_ASSERT(cmd->opc == NVMF_OPC_CHECKSUMS && cmd->cdw13 == 4096 / UT_BLOCKLEN);
+	CU_ASSERT_FATAL(lba + num_blocks <= d->bdev.blockcnt);
+	CU_ASSERT_FATAL(nbytes == num_blocks * UT_BLOCKLEN / 4096 * sizeof(uint64_t));
+	nvmf_checksum_blocks(buf, d->data + lba * UT_BLOCKLEN, num_blocks * UT_BLOCKLEN, 4096);
+	return true;
+}
+
+/* One that says it knows the command, and does not do it */
+static bool
+fail_checksums(struct ut_disk *d, const struct spdk_nvme_cmd *cmd, void *buf, size_t nbytes)
+{
+	return false;
+}
+
+static void
+leg_is_nvme(uint8_t leg, bool (*nvme)(struct ut_disk *, const struct spdk_nvme_cmd *, void *, size_t))
+{
+	g_legs[leg]->nvme = nvme;
+	/* the bdev layer asked as it was plugged */
+	g_legs[leg]->bdev.io_type_supported |= 1u << SPDK_BDEV_IO_TYPE_NVME_IO;
+}
+
+/* The copies are compared by their checksums, and those of a target that does not tell them are read.
+ * Whichever do, one wrong byte is told on any leg, up to the last blocks, which do not fill a chunk. */
+static void
+test_copies_compared_by_checksums(void)
+{
+	const uint64_t size = 4096 + 3, chunks = 4096 * UT_BLOCKLEN / RAID_BDEV_LOCKED_CHUNK_SIZE + 1;
+	const uint64_t wrong[] = { 0, 4095 * UT_BLOCKLEN, size * UT_BLOCKLEN - 1 };
+	uint8_t leg, telling, i;
+	bool tells;
+
+	/* telling: the legs that know the command, a bit for each */
+	for (telling = 0; telling < 8; telling++) {
+		legs_setup(3, size + RAID_BDEV_MIN_DATA_OFFSET_SIZE / UT_BLOCKLEN);
+		SPDK_CU_ASSERT_FATAL(raid_create(SPDK_BDEV_RAID_LEVEL_RAID1, 0, true) == 0);
+		CU_ASSERT_FATAL(g_raid->bdev.blockcnt == size);
+		host_open();
+		host_fill('g');
+		for (leg = 0; leg < 3; leg++) {
+			leg_is_nvme(leg, (telling & 1u << leg) != 0 ? tell_checksums : fail_checksums);
+			g_legs[leg]->count[SPDK_BDEV_IO_TYPE_READ] = 0;
+		}
+		CU_ASSERT(verify() == 0 && rpc_told(&g_rpc, "'divergent_blocks':0,'complete':true"));
+		for (leg = 0; leg < 3; leg++) {
+			tells = (telling & 1u << leg) != 0;
+			CU_ASSERT(g_legs[leg]->count[SPDK_BDEV_IO_TYPE_READ] == (tells ? 0 : chunks));
+			/* one that did not once is not asked again */
+			CU_ASSERT(g_legs[leg]->count[SPDK_BDEV_IO_TYPE_NVME_IO] == (tells ? chunks : 1));
+		}
+		for (leg = 0; leg < 3; leg++) {
+			for (i = 0; i < SPDK_COUNTOF(wrong); i++) {
+				*leg_byte(leg, 0, wrong[i]) ^= 1;
+				CU_ASSERT(verify() == 0 && !rpc_told(&g_rpc, "'divergent_blocks':0,"));
+				*leg_byte(leg, 0, wrong[i]) ^= 1;
+			}
+		}
+		/* the disk of a leg fails: neither its checksums nor its blocks */
+		g_legs[1]->fail[SPDK_BDEV_IO_TYPE_READ] = true;
+		g_legs[1]->fail[SPDK_BDEV_IO_TYPE_NVME_IO] = true;
+		CU_ASSERT(verify() == -EIO);
+		g_legs[1]->fail[SPDK_BDEV_IO_TYPE_READ] = false;
+		g_legs[1]->fail[SPDK_BDEV_IO_TYPE_NVME_IO] = false;
+		CU_ASSERT(verify() == 0 && rpc_told(&g_rpc, "'divergent_blocks':0,'complete':true"));
+		raid_teardown();
+	}
+}
+
+/* A leg leaves while it is asked for its checksums, and they do not come: it is not read. */
+static void
+test_leg_leaves_as_it_tells(void)
+{
+	static struct spdk_jsonrpc_request r;
+
+	legs_setup(3, 4096);
+	SPDK_CU_ASSERT_FATAL(raid_create(SPDK_BDEV_RAID_LEVEL_RAID1, 0, false) == 0);
+	host_open();
+	host_fill('g');
+	leg_is_nvme(2, fail_checksums);
+	g_legs[2]->hold = true;
+	rpc_start(&r, rpc_bdev_raid_verify_ranges, "{'name':'r','token':'v'}");
+	settle();
+	CU_ASSERT(r.answers == 0 && g_legs[2]->held == 1);
+	g_raid->base_bdev_info[2].is_failed = true;
+	g_legs[2]->count[SPDK_BDEV_IO_TYPE_READ] = 0;
+	g_legs[2]->hold = false;
+	leg_release(g_legs[2]);
+	settle();
+	CU_ASSERT(r.answers == 1 && r.rc == -EAGAIN);
+	CU_ASSERT(g_legs[2]->count[SPDK_BDEV_IO_TYPE_READ] == 0);
+	g_raid->base_bdev_info[2].is_failed = false;
+	raid_teardown();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -751,6 +851,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_scan_in_steps);
 	CU_ADD_TEST(suite, test_member_caught_up_during_the_verify);
 	CU_ADD_TEST(suite, test_copies_read_at_once);
+	CU_ADD_TEST(suite, test_copies_compared_by_checksums);
+	CU_ADD_TEST(suite, test_leg_leaves_as_it_tells);
 
 	failures = spdk_ut_run_tests(argc, argv, NULL);
 	CU_cleanup_registry();
