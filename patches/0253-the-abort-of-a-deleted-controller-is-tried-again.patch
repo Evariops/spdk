@@ -1,0 +1,104 @@
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index fbde119..705b4b1 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -6421,6 +6421,19 @@ attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+ static void
+ bdev_nvme_destruct_abort_io_done(struct nvme_ctrlr *nvme_ctrlr, void *ctx, int status)
+ {
++	nvme_ctrlr->abort_io_tsc = 0;
++}
++
++static void
++bdev_nvme_destruct_abort_qpair(struct nvme_ctrlr_channel_iter *i, struct nvme_ctrlr *nvme_ctrlr,
++			       struct nvme_ctrlr_channel *ctrlr_ch, void *ctx)
++{
++	if (ctrlr_ch->reset_iter != NULL) {
++		/* the pass before this one has not ended */
++		nvme_ctrlr_for_each_channel_continue(i, 0);
++		return;
++	}
++	bdev_nvme_reset_destroy_qpair(i, nvme_ctrlr, ctrlr_ch, ctx);
+ }
+ 
+ /* Evariops 0173: the bdevs of a deleted controller go once their I/O has ended. A target that
+@@ -6435,9 +6448,10 @@ bdev_nvme_destruct_abort_io(struct nvme_ctrlr *nvme_ctrlr)
+ 	}
+ 
+ 	NVME_CTRLR_WARNLOG(nvme_ctrlr, "deleted, and its I/O does not end: aborted\n");
+-	nvme_ctrlr->abort_io_tsc = 0;
++	/* Evariops 0253: again later, until a pass has ended: it takes memory. */
++	nvme_ctrlr->abort_io_tsc = spdk_get_ticks() + 3 * spdk_get_ticks_hz();
+ 	spdk_nvme_ctrlr_fail(nvme_ctrlr->ctrlr);
+-	nvme_ctrlr_for_each_channel(nvme_ctrlr, bdev_nvme_reset_destroy_qpair, NULL,
++	nvme_ctrlr_for_each_channel(nvme_ctrlr, bdev_nvme_destruct_abort_qpair, NULL,
+ 				    bdev_nvme_destruct_abort_io_done);
+ }
+ 
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index 7b807ea..111b61d 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -11,8 +11,25 @@
+ 
+ #include "common/lib/ut_multithread.c"
+ 
++/* A pass over the channels that finds no memory, in a build without asserts: nobody is told. */
++static bool g_ut_for_each_channel_lost;
++
++static void
++ut_for_each_channel(void *io_device, spdk_channel_msg fn, void *ctx, spdk_channel_for_each_cpl cpl)
++{
++	if (g_ut_for_each_channel_lost) {
++		g_ut_for_each_channel_lost = false;
++		free(ctx);
++		return;
++	}
++	spdk_for_each_channel(io_device, fn, ctx, cpl);
++}
++#define spdk_for_each_channel ut_for_each_channel
++
+ #include "bdev/nvme/bdev_nvme.c"
+ 
++#undef spdk_for_each_channel
++
+ #include "unit/lib/json_mock.c"
+ 
+ /* nvme_rpc.c is compiled in so its I/O passthrough can be driven against a real controller
+@@ -8899,7 +8916,7 @@ test_delete_ctrlr_whose_target_hangs(void)
+ 	struct spdk_io_channel *ch;
+ 	struct spdk_uuid uuid = { .u.raw = { 0x1 } };
+ 	const char *attached_names[UT_ATTACHED_NAMES_MAX] = {};
+-	enum { TCP, LOCAL, RESETTING, MULTIPATH, CASES } i;
++	enum { TCP, LOCAL, RESETTING, NO_MEMORY, MULTIPATH, CASES } i;
+ 
+ 	spdk_bdev_nvme_get_default_ctrlr_opts(&bdev_opts);
+ 	bdev_opts.multipath = true;
+@@ -8962,10 +8979,18 @@ test_delete_ctrlr_whose_target_hangs(void)
+ 			CU_ASSERT(write_io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
+ 		} else {
+ 			CU_ASSERT(write_io->internal.f.in_submit_request == true);
++			g_ut_for_each_channel_lost = i == NO_MEMORY;
+ 			spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
+ 			poll_threads();
+ 		}
+ 		switch (i) {
++		case NO_MEMORY:
++			/* Evariops 0253: tried again */
++			CU_ASSERT(write_io->internal.f.in_submit_request == true);
++			spdk_delay_us(3 * SPDK_SEC_TO_USEC + g_opts.nvme_adminq_poll_period_us);
++			poll_threads();
++			CU_ASSERT(write_io->internal.status == SPDK_BDEV_IO_STATUS_NVME_ERROR);
++			break;
+ 		case LOCAL:
+ 			/* its target has the buffer: as long as it takes */
+ 			CU_ASSERT(write_io->internal.f.in_submit_request == true);
+@@ -8988,7 +9013,7 @@ test_delete_ctrlr_whose_target_hangs(void)
+ 		default:
+ 			break;
+ 		}
+-		CU_ASSERT(write_io->internal.f.in_submit_request == false);
++		SPDK_CU_ASSERT_FATAL(write_io->internal.f.in_submit_request == false);
+ 
+ 		set_thread(1);
+ 		spdk_put_io_channel(ch);

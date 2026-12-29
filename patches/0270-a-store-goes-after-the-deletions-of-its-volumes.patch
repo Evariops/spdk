@@ -1,0 +1,203 @@
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index 8c6f290..829ed7b 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -577,13 +577,42 @@ _vbdev_lvs_remove_bdev_unregistered_cb(void *cb_arg, int bdeverrno)
+ 	}
+ }
+ 
++/* What a deletion has under way is not to be freed under it: no volume is being deleted here. */
++static void
++_vbdev_lvs_remove_start(struct lvol_store_bdev *lvs_bdev)
++{
++	struct spdk_lvol_store *lvs = lvs_bdev->lvs;
++	struct spdk_lvol *lvol, *tmp;
++
++	if (_vbdev_lvs_are_lvols_closed(lvs)) {
++		if (lvs_bdev->destroy) {
++			spdk_lvs_destroy(lvs, _vbdev_lvs_remove_cb, lvs_bdev);
++			return;
++		}
++		spdk_lvs_unload(lvs, _vbdev_lvs_remove_cb, lvs_bdev);
++		return;
++	}
++	if (lvs_bdev->destroy) {
++		_vbdev_lvs_remove_lvol_cb(lvs_bdev, 0);
++		return;
++	}
++	/* Evariops 0246: the store may go with the last one that was open. */
++	for (lvol = _vbdev_lvs_open_lvol(TAILQ_FIRST(&lvs->lvols)); lvol != NULL; lvol = tmp) {
++		tmp = _vbdev_lvs_open_lvol(TAILQ_NEXT(lvol, link));
++		if (lvol->bdev == NULL) {
++			spdk_lvol_close(lvol, _vbdev_lvs_remove_bdev_unregistered_cb, lvs_bdev);
++			continue;
++		}
++		spdk_bdev_unregister(lvol->bdev, _vbdev_lvs_remove_bdev_unregistered_cb, lvs_bdev);
++	}
++}
++
+ static void
+ _vbdev_lvs_remove(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg,
+ 		  bool destroy)
+ {
+ 	struct spdk_lvs_req *req;
+ 	struct lvol_store_bdev *lvs_bdev;
+-	struct spdk_lvol *lvol, *tmp;
+ 
+ 	lvs_bdev = vbdev_get_lvs_bdev_by_lvs(lvs);
+ 	if (!lvs_bdev) {
+@@ -612,27 +641,10 @@ _vbdev_lvs_remove(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void
+ 	req->cb_fn = cb_fn;
+ 	req->cb_arg = cb_arg;
+ 	lvs_bdev->req = req;
++	lvs_bdev->destroy = destroy;
+ 
+-	if (_vbdev_lvs_are_lvols_closed(lvs)) {
+-		if (destroy) {
+-			spdk_lvs_destroy(lvs, _vbdev_lvs_remove_cb, lvs_bdev);
+-			return;
+-		}
+-		spdk_lvs_unload(lvs, _vbdev_lvs_remove_cb, lvs_bdev);
+-		return;
+-	}
+-	if (destroy) {
+-		_vbdev_lvs_remove_lvol_cb(lvs_bdev, 0);
+-		return;
+-	}
+-	/* Evariops 0246: the store may go with the last one that was open. */
+-	for (lvol = _vbdev_lvs_open_lvol(TAILQ_FIRST(&lvs->lvols)); lvol != NULL; lvol = tmp) {
+-		tmp = _vbdev_lvs_open_lvol(TAILQ_NEXT(lvol, link));
+-		if (lvol->bdev == NULL) {
+-			spdk_lvol_close(lvol, _vbdev_lvs_remove_bdev_unregistered_cb, lvs_bdev);
+-			continue;
+-		}
+-		spdk_bdev_unregister(lvol->bdev, _vbdev_lvs_remove_bdev_unregistered_cb, lvs_bdev);
++	if (lvs_bdev->num_deletions == 0) {
++		_vbdev_lvs_remove_start(lvs_bdev);
+ 	}
+ }
+ 
+@@ -725,10 +737,20 @@ vbdev_get_lvol_store_by_name(const char *name)
+ 
+ struct vbdev_lvol_destroy_ctx {
+ 	struct spdk_lvol *lvol;
++	struct lvol_store_bdev *lvs_bdev;
+ 	spdk_lvol_op_complete cb_fn;
+ 	void *cb_arg;
+ };
+ 
++/* Evariops 0270: whether the shutdown unloads the store. Not under a deletion, which does it once
++ * it is over, nor beside a removal. */
++static bool
++_vbdev_lvs_is_idle(const struct lvol_store_bdev *lvs_bdev)
++{
++	return !lvs_bdev->removal_in_progress && lvs_bdev->num_deletions == 0 &&
++	       _vbdev_lvs_are_lvols_closed(lvs_bdev->lvs);
++}
++
+ static void
+ _vbdev_lvol_unregister_unload_lvs(void *cb_arg, int lvserrno)
+ {
+@@ -762,7 +784,8 @@ _vbdev_lvol_unregister_cb(void *ctx, int lvolerrno)
+ 	/* Evariops 0229: the volume may outlive its bdev, as its blob is deleted */
+ 	lvol_bdev->lvol->bdev = NULL;
+ 
+-	if (g_shutdown_started && _vbdev_lvs_are_lvols_closed(lvs_bdev->lvs)) {
++	if (g_shutdown_started && _vbdev_lvs_is_idle(lvs_bdev)) {
++		lvs_bdev->removal_in_progress = true;
+ 		/* Teardown initiation (see vbdev_lvs_tier_usage_unregister). */
+ 		vbdev_lvs_tier_usage_unregister(lvs_bdev);
+ 		spdk_lvs_unload(lvs_bdev->lvs, _vbdev_lvol_unregister_unload_lvs, lvol_bdev);
+@@ -860,9 +883,40 @@ _vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *c
+ 	spdk_bdev_unregister(lvol->bdev, _vbdev_lvol_destroy_cb, ctx);
+ }
+ 
++static void
++_vbdev_lvs_shutdown_unload_cb(void *cb_arg, int lvserrno)
++{
++	if (lvserrno != 0) {
++		SPDK_NOTICELOG("shutdown: lvolstore unload FAILED err=%d "
++			       "(superblock left dirty; next load will recover)\n", lvserrno);
++	} else {
++		SPDK_NOTICELOG("shutdown: lvolstore unloaded clean (deletion path)\n");
++	}
++}
++
++static void
++_vbdev_lvol_deletion_done(void *cb_arg, int lvolerrno)
++{
++	struct vbdev_lvol_destroy_ctx *ctx = cb_arg;
++	struct lvol_store_bdev *lvs_bdev = ctx->lvs_bdev;
++
++	ctx->cb_fn(ctx->cb_arg, lvolerrno);
++	free(ctx);
++
++	if (--lvs_bdev->num_deletions != 0) {
++		return;
++	}
++	if (lvs_bdev->removal_in_progress) {
++		_vbdev_lvs_remove_start(lvs_bdev);
++	} else if (g_shutdown_started && _vbdev_lvs_is_idle(lvs_bdev)) {
++		_vbdev_lvs_remove(lvs_bdev->lvs, _vbdev_lvs_shutdown_unload_cb, NULL, false);
++	}
++}
++
+ void
+ vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_arg)
+ {
++	struct vbdev_lvol_destroy_ctx *ctx;
+ 	struct lvol_store_bdev *lvs_bdev;
+ 
+ 	/*
+@@ -887,7 +941,17 @@ vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb
+ 		return;
+ 	}
+ 
+-	_vbdev_lvol_destroy(lvol, cb_fn, cb_arg);
++	ctx = calloc(1, sizeof(*ctx));
++	if (!ctx) {
++		cb_fn(cb_arg, -ENOMEM);
++		return;
++	}
++	ctx->lvs_bdev = lvs_bdev;
++	ctx->cb_fn = cb_fn;
++	ctx->cb_arg = cb_arg;
++
++	lvs_bdev->num_deletions++;
++	_vbdev_lvol_destroy(lvol, _vbdev_lvol_deletion_done, ctx);
+ }
+ 
+ static char *
+@@ -1828,7 +1892,8 @@ vbdev_lvs_fini_start_iter(struct lvol_store_bdev *lvs_bdev)
+ 	while (lvs_bdev != NULL) {
+ 		lvs = lvs_bdev->lvs;
+ 
+-		if (_vbdev_lvs_are_lvols_closed(lvs)) {
++		if (_vbdev_lvs_is_idle(lvs_bdev)) {
++			lvs_bdev->removal_in_progress = true;
+ 			/* Teardown initiation (see vbdev_lvs_tier_usage_unregister). */
+ 			vbdev_lvs_tier_usage_unregister(lvs_bdev);
+ 			spdk_lvs_unload(lvs, vbdev_lvs_fini_start_unload_cb, lvs_bdev);
+@@ -1838,7 +1903,7 @@ vbdev_lvs_fini_start_iter(struct lvol_store_bdev *lvs_bdev)
+ 		 * to unload later; if THAT never fires, the superblock stays dirty and
+ 		 * the next boot pays a full md recovery. Make the skip visible. */
+ 		SPDK_NOTICELOG("shutdown: lvolstore NOT unloaded at fini_start "
+-			       "(lvols still open) — deferring to unregister path\n");
++			       "(lvols still open, or deleted) — deferring to unregister path\n");
+ 		lvs_bdev = vbdev_lvol_store_next(lvs_bdev);
+ 	}
+ 
+diff --git a/module/bdev/lvol/vbdev_lvol.h b/module/bdev/lvol/vbdev_lvol.h
+index 4154501..a1d7cd5 100644
+--- a/module/bdev/lvol/vbdev_lvol.h
++++ b/module/bdev/lvol/vbdev_lvol.h
+@@ -18,6 +18,9 @@ struct lvol_store_bdev {
+ 	struct spdk_bdev	*bdev;
+ 	struct spdk_lvs_req	*req;
+ 	bool			removal_in_progress;
++	/* Evariops 0270: the volumes being deleted. A removal waits for the last, and what it is */
++	uint32_t		num_deletions;
++	bool			destroy;
+ 
+ 	TAILQ_ENTRY(lvol_store_bdev)	lvol_stores;
+ };

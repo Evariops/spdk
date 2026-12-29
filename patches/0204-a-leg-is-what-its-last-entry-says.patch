@@ -1,0 +1,228 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index a3d4ecc..08d2627 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3688,6 +3688,36 @@ raid_bdev_sb_max_content_generation(const struct raid_bdev_superblock *sb)
+ 	return max_gen;
+ }
+ 
++/* Evariops 0204: the member in the slot of this entry holds the raid's data from now on, at that
++ * generation and epoch (Evariops 0016): this is its only entry. The slot that it had before is then
++ * as one that no leg ever held. The caller writes the superblock. */
++static void
++raid_bdev_sb_promote(struct raid_bdev *raid_bdev, uint8_t idx, uint64_t content_generation,
++		     uint64_t view_epoch)
++{
++	struct raid_bdev_superblock *sb = raid_bdev->sb;
++	struct raid_bdev_sb_base_bdev *entry = &sb->base_bdevs[idx];
++	struct raid_base_bdev_info *base_info = &raid_bdev->base_bdev_info[entry->slot];
++	uint8_t i;
++
++	for (i = 0; i < sb->base_bdevs_size; i++) {
++		if (i != idx && spdk_uuid_compare(&sb->base_bdevs[i].uuid, &base_info->uuid) == 0) {
++			spdk_uuid_generate(&sb->base_bdevs[i].uuid);
++			sb->base_bdevs[i].state = RAID_SB_BASE_BDEV_MISSING;
++			sb->base_bdevs[i].content_generation = 0;
++			sb->base_bdevs[i].view_epoch = 0;
++		}
++	}
++
++	entry->state = RAID_SB_BASE_BDEV_CONFIGURED;
++	entry->data_offset = base_info->data_offset;
++	spdk_uuid_copy(&entry->uuid, &base_info->uuid);
++	entry->content_generation = content_generation;
++	base_info->content_generation = content_generation;
++	entry->view_epoch = view_epoch;
++	base_info->view_epoch = view_epoch;
++}
++
+ /* Evariops 0095: the epoch the members last served in, which a member that joins
+  * them adopts with their generation: a later create orders the legs by it. */
+ static uint64_t
+@@ -3729,15 +3759,9 @@ raid_bdev_process_finish_write_sb(void *ctx)
+ 			 * target still: its attach failed, and it could not be removed. */
+ 			if (base_info->is_configured && !base_info->write_only_pending &&
+ 			    !base_info->is_process_target && !base_info->missed_write) {
+-				sb_base_bdev->state = RAID_SB_BASE_BDEV_CONFIGURED;
+-				sb_base_bdev->data_offset = base_info->data_offset;
+-				spdk_uuid_copy(&sb_base_bdev->uuid, &base_info->uuid);
+ 				/* Evariops 0016: adopt the survivors' generation in
+ 				 * the SAME transaction as the CONFIGURED flip. */
+-				sb_base_bdev->content_generation = adopted_gen;
+-				base_info->content_generation = adopted_gen;
+-				sb_base_bdev->view_epoch = adopted_epoch;
+-				base_info->view_epoch = adopted_epoch;
++				raid_bdev_sb_promote(raid_bdev, i, adopted_gen, adopted_epoch);
+ 			}
+ 		}
+ 	}
+@@ -5521,19 +5545,9 @@ raid_bdev_skip_rebuild_unquiesced(void *ctx, int status)
+ 		for (i = 0; i < sb->base_bdevs_size; i++) {
+ 			sb_base_bdev = &sb->base_bdevs[i];
+ 			if (sb_base_bdev->slot == raid_bdev_base_bdev_slot(base_info)) {
+-				/* Evariops 0016: compute the adopted generation BEFORE
+-				 * flipping this slot, or this slot's stale generation
+-				 * could win the max. */
+-				uint64_t adopted_gen = raid_bdev_sb_max_content_generation(sb);
+-				uint64_t adopted_epoch = raid_bdev_sb_max_view_epoch(sb);
+-
+-				sb_base_bdev->state = RAID_SB_BASE_BDEV_CONFIGURED;
+-				sb_base_bdev->data_offset = base_info->data_offset;
+-				spdk_uuid_copy(&sb_base_bdev->uuid, &base_info->uuid);
+-				sb_base_bdev->content_generation = adopted_gen;
+-				base_info->content_generation = adopted_gen;
+-				sb_base_bdev->view_epoch = adopted_epoch;
+-				base_info->view_epoch = adopted_epoch;
++				raid_bdev_sb_promote(raid_bdev, i,
++						     raid_bdev_sb_max_content_generation(sb),
++						     raid_bdev_sb_max_view_epoch(sb));
+ 				break;
+ 			}
+ 		}
+@@ -5853,8 +5867,7 @@ raid_bdev_sb_stamped(const struct raid_bdev_superblock *sb)
+ }
+ 
+ /* Evariops 0053: reads into stamp what sb says of the leg member: the stamp of
+- * the raid that wrote it, and the leg's own slot, the first entry naming it as
+- * examine finds it. */
++ * the raid that wrote it, and the leg's own slot. */
+ static void
+ raid_bdev_read_stamp(const struct raid_bdev_superblock *sb, const struct spdk_uuid *member,
+ 		     struct raid_bdev_stamp *stamp)
+@@ -5869,15 +5882,11 @@ raid_bdev_read_stamp(const struct raid_bdev_superblock *sb, const struct spdk_uu
+ 		stamp->epoch = sb->view_epoch;
+ 	}
+ 
+-	for (i = 0; i < sb->base_bdevs_size; i++) {
+-		const struct raid_bdev_sb_base_bdev *sb_base_bdev = &sb->base_bdevs[i];
+-
+-		if (spdk_uuid_compare(&sb_base_bdev->uuid, member) == 0) {
+-			stamp->own_configured = sb_base_bdev->state == RAID_SB_BASE_BDEV_CONFIGURED;
+-			stamp->own_generation = sb_base_bdev->content_generation;
+-			stamp->own_view_epoch = sb_base_bdev->view_epoch;
+-			return;
+-		}
++	i = raid_bdev_sb_entry_of(sb, member);
++	if (i < sb->base_bdevs_size) {
++		stamp->own_configured = sb->base_bdevs[i].state == RAID_SB_BASE_BDEV_CONFIGURED;
++		stamp->own_generation = sb->base_bdevs[i].content_generation;
++		stamp->own_view_epoch = sb->base_bdevs[i].view_epoch;
+ 	}
+ }
+ 
+@@ -7037,21 +7046,13 @@ raid_bdev_examine_sb(const struct raid_bdev_superblock *sb, struct spdk_bdev *bd
+ 		}
+ 	}
+ 
+-	for (i = 0; i < sb->base_bdevs_size; i++) {
+-		sb_base_bdev = &sb->base_bdevs[i];
+-
+-		assert(spdk_uuid_is_null(&sb_base_bdev->uuid) == false);
+-
+-		if (spdk_uuid_compare(&sb_base_bdev->uuid, spdk_bdev_get_uuid(bdev)) == 0) {
+-			break;
+-		}
+-	}
+-
++	i = raid_bdev_sb_entry_of(sb, spdk_bdev_get_uuid(bdev));
+ 	if (i == sb->base_bdevs_size) {
+ 		SPDK_DEBUGLOG(bdev_raid, "raid superblock does not contain this bdev's uuid\n");
+ 		rc = -EINVAL;
+ 		goto out;
+ 	}
++	sb_base_bdev = &sb->base_bdevs[i];
+ 
+ 	if (!raid_bdev) {
+ 		struct raid_bdev_examine_others_ctx *ctx;
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 4885b96..466cb36 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -1022,6 +1022,35 @@ void raid_bdev_resync(struct raid_bdev *raid_bdev);
+ int raid_bdev_load_base_bdev_superblock(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+ 					raid_bdev_load_sb_cb cb, void *cb_ctx);
+ 
++/* Evariops 0204: the entry a superblock knows a member by, base_bdevs_size for none. A leg that
++ * comes back to another slot is named twice, until a member is promoted in the one it left: it is
++ * what the CONFIGURED entry says, or else the last one that it served under. The first one used to
++ * do, and a create could leave out the only leg with every write. */
++static inline uint8_t
++raid_bdev_sb_entry_of(const struct raid_bdev_superblock *sb, const struct spdk_uuid *uuid)
++{
++	const struct raid_bdev_sb_base_bdev *entry, *found = NULL;
++	uint8_t i, idx = sb->base_bdevs_size;
++
++	for (i = 0; i < sb->base_bdevs_size; i++) {
++		entry = &sb->base_bdevs[i];
++		if (spdk_uuid_compare(&entry->uuid, uuid) != 0) {
++			continue;
++		}
++		if (entry->state == RAID_SB_BASE_BDEV_CONFIGURED) {
++			return i;
++		}
++		if (found == NULL || entry->view_epoch > found->view_epoch ||
++		    (entry->view_epoch == found->view_epoch &&
++		     entry->content_generation > found->content_generation)) {
++			found = entry;
++			idx = i;
++		}
++	}
++
++	return idx;
++}
++
+ /* Evariops 0055: a member copied from another member of its raid while no raid
+  * was assembled (a cold repair) carries the source's superblock, where its own
+  * entry says what the source knew of it: MISSING, when it was behind. It holds
+diff --git a/module/bdev/raid/bdev_raid_sb.c b/module/bdev/raid/bdev_raid_sb.c
+index fad9a94..2c65372 100644
+--- a/module/bdev/raid/bdev_raid_sb.c
++++ b/module/bdev/raid/bdev_raid_sb.c
+@@ -224,28 +224,13 @@ raid_bdev_sb_check_crc(struct raid_bdev_superblock *sb)
+ 	return crc == prev;
+ }
+ 
+-/* Evariops 0055: the entry a raid of this superblock knows a member by — the
+- * first one naming it, as examine reads it. */
+-static struct raid_bdev_sb_base_bdev *
+-raid_bdev_sb_entry_of(struct raid_bdev_superblock *sb, const struct spdk_uuid *uuid)
+-{
+-	uint8_t i;
+-
+-	for (i = 0; i < sb->base_bdevs_size; i++) {
+-		if (spdk_uuid_compare(&sb->base_bdevs[i].uuid, uuid) == 0) {
+-			return &sb->base_bdevs[i];
+-		}
+-	}
+-
+-	return NULL;
+-}
+-
+ int
+ raid_bdev_sb_restamp_copied_member(struct raid_bdev_superblock *sb, const struct spdk_uuid *lineage,
+ 				   const struct spdk_uuid *member, const struct spdk_uuid *source,
+ 				   uint64_t *content_generation)
+ {
+ 	struct raid_bdev_sb_base_bdev *own, *from;
++	uint8_t own_idx, from_idx;
+ 
+ 	if (sb->version.minor < 2 || spdk_uuid_is_null(&sb->lineage)) {
+ 		return -EINVAL;
+@@ -255,11 +240,14 @@ raid_bdev_sb_restamp_copied_member(struct raid_bdev_superblock *sb, const struct
+ 		return -EEXIST;
+ 	}
+ 
+-	own = raid_bdev_sb_entry_of(sb, member);
+-	from = raid_bdev_sb_entry_of(sb, source);
+-	if (own == NULL || from == NULL || own == from) {
++	own_idx = raid_bdev_sb_entry_of(sb, member);
++	from_idx = raid_bdev_sb_entry_of(sb, source);
++	if (own_idx == sb->base_bdevs_size || from_idx == sb->base_bdevs_size ||
++	    own_idx == from_idx) {
+ 		return -ENOENT;
+ 	}
++	own = &sb->base_bdevs[own_idx];
++	from = &sb->base_bdevs[from_idx];
+ 
+ 	if (from->state != RAID_SB_BASE_BDEV_CONFIGURED) {
+ 		return -ESTALE;

@@ -1,0 +1,43 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 00059c6..f61906f 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -127,6 +127,9 @@ struct raid_bdev_process {
+ 	bool				outcome_divergent;
+ 	/* Evariops 0099: see raid_bdev_process_flush_target. */
+ 	bool				target_flushed;
++	/* Evariops 0218: nothing is left to copy, nor to compare: the target is to be flushed, and
++	 * to become a member */
++	bool				copied;
+ 	struct spdk_bdev_io_wait_entry	flush_wait;
+ };
+ 
+@@ -3093,6 +3096,12 @@ _raid_bdev_process_base_bdev_remove(void *_ctx)
+ 
+ 	TAILQ_INSERT_TAIL(&process->removals, ctx, link);
+ 
++	/* Evariops 0218: the target needs its source no more, and may be all that is left of the
++	 * raid: it becomes a member first. */
++	if (process->copied && ctx->base_info != process->target) {
++		return;
++	}
++
+ 	process->state = RAID_PROCESS_STATE_STOPPING;
+ 
+ 	if (process->status == 0) {
+@@ -4097,6 +4106,7 @@ _raid_bdev_process_resume(void *ctx)
+ 		process->verify_done = false;
+ 		process->verified = false;
+ 		process->target_flushed = false;
++		process->copied = false;
+ 	}
+ 	raid_bdev_process_thread_run(process);
+ }
+@@ -4197,6 +4207,7 @@ raid_bdev_process_finish(struct raid_bdev_process *process, int status)
+ 	assert(process->state == RAID_PROCESS_STATE_RUNNING);
+ 
+ 	if (process->status == 0 && !process->target_flushed) {
++		process->copied = true;
+ 		raid_bdev_process_flush_target(process);
+ 		return;
+ 	}

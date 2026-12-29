@@ -156,6 +156,9 @@ static struct {
 	int			ranges_rc;
 	struct vbdev_cbt_range	ranges[8];
 	uint32_t		num_ranges;
+	/* the blocks marked before the last epoch opened of the module's own accord, and since */
+	struct vbdev_cbt_range	owed[8], marked[8];
+	uint32_t		num_owed, num_marked;
 } g_cbt;
 
 int
@@ -172,8 +175,20 @@ int
 vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id)
 {
 	g_cbt.opened++;
+	memcpy(g_cbt.owed, g_cbt.marked, sizeof(g_cbt.owed));
+	g_cbt.num_owed = g_cbt.num_marked;
+	g_cbt.num_marked = 0;
 	snprintf(g_cbt.opened_for, sizeof(g_cbt.opened_for), "%s", member_id);
 	return g_cbt.open_rc;
+}
+
+int
+vbdev_cbt_mark_dirty(const char *base_bdev_name, uint64_t offset_blocks, uint64_t num_blocks)
+{
+	SPDK_CU_ASSERT_FATAL(g_cbt.num_marked < SPDK_COUNTOF(g_cbt.marked));
+	g_cbt.marked[g_cbt.num_marked].offset_blocks = offset_blocks;
+	g_cbt.marked[g_cbt.num_marked++].num_blocks = num_blocks;
+	return 0;
 }
 
 uint64_t
@@ -386,11 +401,13 @@ ut_refuse_later(spdk_bdev_quiesce_cb quiesced, spdk_bdev_lba_range_cb locked, vo
 	return spdk_thread_send_msg(spdk_get_thread(), ut_refuse, refusal);
 }
 
-/* No memory for a quiesce of the raid, wherever it is asked for */
+/* No memory for a quiesce of the raid, wherever it is asked for, and how often it was */
 static bool g_ut_no_quiesce;
+static uint32_t g_ut_quiesces_refused;
 
 #define spdk_bdev_quiesce(bdev, module, cb_fn, cb_arg)					\
-	(g_ut_no_quiesce || UT_FAULT("spdk_bdev_quiesce") ? -ENOMEM :			\
+	((g_ut_no_quiesce && ++g_ut_quiesces_refused > 0) ||				\
+	 UT_FAULT("spdk_bdev_quiesce") ? -ENOMEM :					\
 	 UT_FAULT("answer of spdk_bdev_quiesce") ? ut_refuse_later(cb_fn, NULL, cb_arg) :	\
 	 spdk_bdev_quiesce(bdev, module, cb_fn, cb_arg))
 #define spdk_bdev_quiesce_range(bdev, module, offset, length, cb_fn, cb_arg)		\
@@ -423,6 +440,15 @@ static uint32_t g_ut_level_write_refused;
 /* of the write-intent map: more than one for the few blocks of a bench */
 #undef RAID_WIB_REGION_SIZE
 #define RAID_WIB_REGION_SIZE	(8 * UT_BLOCKLEN)
+/* what a verify, a resync or a repair locks at once, for a suite that wants it below a region, as it
+ * is in the module; 0 for that of the module: more than the whole raid of a bench */
+static uint64_t g_ut_chunk_blocks;
+static inline uint64_t
+ut_locked_chunk_blocks(const struct raid_bdev *raid_bdev)
+{
+	return g_ut_chunk_blocks != 0 ? g_ut_chunk_blocks : raid_bdev_locked_chunk_blocks(raid_bdev);
+}
+#define raid_bdev_locked_chunk_blocks	ut_locked_chunk_blocks
 
 #define raid_bdev_readv_blocks_ext(...) \
 	UT_FAULT_SUBMIT("raid_bdev_readv_blocks_ext", raid_bdev_readv_blocks_ext(__VA_ARGS__))

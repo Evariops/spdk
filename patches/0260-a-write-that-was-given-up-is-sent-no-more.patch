@@ -1,0 +1,174 @@
+diff --git a/include/spdk/sock.h b/include/spdk/sock.h
+index 77a0286..843dad5 100644
+--- a/include/spdk/sock.h
++++ b/include/spdk/sock.h
+@@ -217,8 +217,14 @@ struct spdk_sock_opts {
+ 	 */
+ 	bool zcopy;
+ 
+-	/* Hole at bytes 13-15. */
+-	uint8_t reserved13[3];
++	/**
++	 * Evariops 0260: close the connection with a reset. What the peer has not acknowledged yet is
++	 * not sent any more; without it the kernel goes on sending it after the close. Default is false.
++	 */
++	bool reset_on_close;
++
++	/* Hole at bytes 14-15. */
++	uint8_t reserved14[2];
+ 
+ 	/**
+ 	 * Time in msec to wait ack until connection is closed forcefully.
+diff --git a/lib/nvme/nvme_tcp.c b/lib/nvme/nvme_tcp.c
+index 2f0b85f..395263a 100644
+--- a/lib/nvme/nvme_tcp.c
++++ b/lib/nvme/nvme_tcp.c
+@@ -2574,6 +2574,9 @@ nvme_tcp_qpair_connect_sock(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_qpai
+ 	spdk_sock_get_default_opts(&opts);
+ 	opts.priority = ctrlr->trid.priority;
+ 	opts.zcopy = !nvme_qpair_is_admin_queue(qpair);
++	/* Evariops 0260: a write that was given up must not reach the target after the disconnect: the
++	 * same blocks may have been written since, through another connection. */
++	opts.reset_on_close = true;
+ 	opts.src_addr = ctrlr->opts.src_addr[0] ? ctrlr->opts.src_addr : NULL;
+ 	opts.src_port = src_port;
+ 	if (ctrlr->opts.transport_ack_timeout) {
+diff --git a/lib/sock/sock.c b/lib/sock/sock.c
+index 65fa091..4cf2048 100644
+--- a/lib/sock/sock.c
++++ b/lib/sock/sock.c
+@@ -300,6 +300,10 @@ spdk_sock_get_default_opts(struct spdk_sock_opts *opts)
+ 		opts->zcopy = SPDK_SOCK_DEFAULT_ZCOPY;
+ 	}
+ 
++	if (SPDK_SOCK_OPTS_FIELD_OK(opts, reset_on_close)) {
++		opts->reset_on_close = false;
++	}
++
+ 	if (SPDK_SOCK_OPTS_FIELD_OK(opts, ack_timeout)) {
+ 		opts->ack_timeout = SPDK_SOCK_DEFAULT_ACK_TIMEOUT;
+ 	}
+@@ -352,6 +356,10 @@ sock_init_opts(struct spdk_sock_opts *opts, struct spdk_sock_opts *opts_user)
+ 		opts->zcopy = opts_user->zcopy;
+ 	}
+ 
++	if (SPDK_SOCK_OPTS_FIELD_OK(opts, reset_on_close)) {
++		opts->reset_on_close = opts_user->reset_on_close;
++	}
++
+ 	if (SPDK_SOCK_OPTS_FIELD_OK(opts, ack_timeout)) {
+ 		opts->ack_timeout = opts_user->ack_timeout;
+ 	}
+@@ -419,6 +427,7 @@ int
+ spdk_sock_posix_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
+ 			  struct spdk_sock_impl_opts *impl_opts)
+ {
++	struct linger no_linger = { .l_onoff = 1, .l_linger = 0 };
+ 	int fd;
+ 	int val = 1;
+ 	int rc, sz;
+@@ -481,6 +490,13 @@ spdk_sock_posix_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
+ #endif
+ 	}
+ 
++	if (opts->reset_on_close) {
++		rc = setsockopt(fd, SOL_SOCKET, SO_LINGER, &no_linger, sizeof(no_linger));
++		if (rc < 0) {
++			goto err;
++		}
++	}
++
+ 	return fd;
+ 
+ err:
+diff --git a/test/unit/lib/nvme/nvme_tcp.c/nvme_tcp_ut.c b/test/unit/lib/nvme/nvme_tcp.c/nvme_tcp_ut.c
+index 987dbc7..b36c92b 100644
+--- a/test/unit/lib/nvme/nvme_tcp.c/nvme_tcp_ut.c
++++ b/test/unit/lib/nvme/nvme_tcp.c/nvme_tcp_ut.c
+@@ -1155,6 +1155,7 @@ spdk_sock_connect(const char *ip, int port, struct spdk_sock_opts *opts,
+ 	CU_ASSERT(opts->opts_size == sizeof(*opts));
+ 	CU_ASSERT(opts->priority == 1);
+ 	CU_ASSERT(opts->zcopy == true);
++	CU_ASSERT(opts->reset_on_close == true);
+ 	CU_ASSERT(!strcmp(ip, "192.168.1.78"));
+ 	return (struct spdk_sock *)0xDDADBEEF;
+ }
+diff --git a/test/unit/lib/sock/sock.c/sock_ut.c b/test/unit/lib/sock/sock.c/sock_ut.c
+index 9bce352..7b403e3 100644
+--- a/test/unit/lib/sock/sock.c/sock_ut.c
++++ b/test/unit/lib/sock/sock.c/sock_ut.c
+@@ -1304,6 +1304,66 @@ posix_get_interface_name(void)
+ 	spdk_sock_close(&lsock);
+ }
+ 
++/* Evariops 0260: writes until the kernel takes no more, closes, and counts what the peer receives. */
++static void
++write_and_close(bool reset_on_close, size_t *written, size_t *received, int *end)
++{
++	struct spdk_sock *lsock, *csock, *asock;
++	struct spdk_sock_opts opts = { .opts_size = sizeof(opts) };
++	static char buf[65536];
++	struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
++	ssize_t rc;
++
++	*written = *received = 0;
++
++	spdk_sock_get_default_opts(&opts);
++	CU_ASSERT(opts.reset_on_close == false);
++	opts.impl_name = "posix";
++	lsock = spdk_sock_listen("127.0.0.1", UT_PORT, &opts);
++	SPDK_CU_ASSERT_FATAL(lsock != NULL);
++
++	opts.reset_on_close = reset_on_close;
++	csock = spdk_sock_connect("127.0.0.1", UT_PORT, &opts, NULL, NULL);
++	SPDK_CU_ASSERT_FATAL(csock != NULL);
++	usleep(1000);
++	asock = spdk_sock_accept(lsock);
++	SPDK_CU_ASSERT_FATAL(asock != NULL);
++
++	while ((rc = spdk_sock_writev(csock, &iov, 1)) > 0) {
++		*written += rc;
++	}
++	spdk_sock_close(&csock);
++
++	do {
++		rc = spdk_sock_recv(asock, buf, sizeof(buf));
++		if (rc > 0) {
++			*received += rc;
++		}
++	} while (rc > 0 || (rc < 0 && errno == EAGAIN));
++	*end = rc == 0 ? 0 : errno;
++
++	spdk_sock_close(&asock);
++	spdk_sock_close(&lsock);
++}
++
++static void
++posix_reset_on_close(void)
++{
++	size_t written, received;
++	int end;
++
++	/* The kernel goes on sending after the close */
++	write_and_close(false, &written, &received, &end);
++	CU_ASSERT(written > 0);
++	CU_ASSERT(received == written);
++	CU_ASSERT(end == 0);
++
++	write_and_close(true, &written, &received, &end);
++	CU_ASSERT(written > 0);
++	CU_ASSERT(received < written);
++	CU_ASSERT(end == ECONNRESET);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -1327,6 +1387,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, override_impl_opts);
+ 	CU_ADD_TEST(suite, ut_sock_group_get_ctx);
+ 	CU_ADD_TEST(suite, posix_get_interface_name);
++	CU_ADD_TEST(suite, posix_reset_on_close);
+ 
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);

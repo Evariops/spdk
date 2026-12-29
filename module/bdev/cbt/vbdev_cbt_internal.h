@@ -52,9 +52,10 @@ struct vbdev_cbt {
 	uint64_t                     rotated_at;
 
 	/* ── How far back the marks go, in the order of the process's freezes ── */
-	/* Every write since then is in the live bitmap, the previous window or the frozen
-	 * delta of an epoch; for live_since, without the previous window. */
+	/* All that a member that left since then lacks, or may have lost with its power, is in
+	 * the live bitmap, the previous window or the frozen delta of an epoch. */
 	uint64_t                     complete_since;
+	/* Another value once marks were taken out of the live bitmap or back into it */
 	uint64_t                     live_since;
 	/* The members the raid saw leave. */
 	TAILQ_HEAD(, cbt_departure)  departures;

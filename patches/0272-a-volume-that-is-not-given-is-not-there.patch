@@ -1,0 +1,100 @@
+diff --git a/include/spdk_internal/lvolstore.h b/include/spdk_internal/lvolstore.h
+index ca964da..9e2cb41 100644
+--- a/include/spdk_internal/lvolstore.h
++++ b/include/spdk_internal/lvolstore.h
+@@ -78,6 +78,8 @@ struct spdk_lvol_with_handle_req {
+ 	void				*cb_arg;
+ 	struct spdk_lvol		*lvol;
+ 	struct spdk_lvol		*origlvol;
++	/* Evariops 0272: why the volume is not given */
++	int				lvolerrno;
+ };
+ 
+ struct spdk_lvol_bs_dev_req {
+diff --git a/lib/lvol/lvol.c b/lib/lvol/lvol.c
+index 575a18e..513ebc9 100644
+--- a/lib/lvol/lvol.c
++++ b/lib/lvol/lvol.c
+@@ -1073,20 +1073,42 @@ lvol_delete_blob_cb(void *cb_arg, int lvolerrno)
+ }
+ 
+ static void
+-lvol_create_open_cb(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
++lvol_create_undone_cb(void *cb_arg, int lvolerrno)
+ {
+ 	struct spdk_lvol_with_handle_req *req = cb_arg;
+ 	struct spdk_lvol *lvol = req->lvol;
++	struct spdk_lvs_degraded_lvol_set *degraded_set = lvol->degraded_set;
+ 
+-	TAILQ_REMOVE(&req->lvol->lvol_store->pending_lvols, req->lvol, link);
++	if (lvolerrno != 0) {
++		SPDK_ERRLOG("lvol %s was not given (%s), but is on the disk: it cannot be removed (%s)\n",
++			    lvol->unique_id, spdk_strerror(-req->lvolerrno), spdk_strerror(-lvolerrno));
++	}
++	if (degraded_set != NULL) {
++		lvs_degraded_lvol_set_remove(degraded_set, lvol);
++		lvs_degraded_lvol_set_add(degraded_set, req->origlvol);
++	}
++	TAILQ_REMOVE(&lvol->lvol_store->pending_lvols, lvol, link);
++	lvol_free(lvol);
++	req->cb_fn(req->cb_arg, NULL, req->lvolerrno);
++	free(req);
++}
++
++static void
++lvol_create_open_cb(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
++{
++	struct spdk_lvol_with_handle_req *req = cb_arg;
++	struct spdk_lvol *lvol = req->lvol;
+ 
+ 	if (lvolerrno < 0) {
+-		lvol_free(lvol);
+-		req->cb_fn(req->cb_arg, NULL, lvolerrno);
+-		free(req);
++		/* Evariops 0272: it was refused, and there at the next start, with its name, beside
++		 * the one that was asked for again. */
++		req->lvolerrno = lvolerrno;
++		spdk_bs_delete_blob(lvol->lvol_store->blobstore, lvol->blob_id, lvol_create_undone_cb, req);
+ 		return;
+ 	}
+ 
++	TAILQ_REMOVE(&req->lvol->lvol_store->pending_lvols, req->lvol, link);
++
+ 	lvol->blob = blob;
+ 	lvol->blob_id = spdk_blob_get_id(blob);
+ 
+@@ -1128,6 +1150,7 @@ lvol_create_cb(void *cb_arg, spdk_blob_id blobid, int lvolerrno)
+ 	 */
+ 	opts.esnap_ctx = req->lvol;
+ 	bs = req->lvol->lvol_store->blobstore;
++	req->lvol->blob_id = blobid;
+ 
+ 	if (req->origlvol != NULL && req->origlvol->degraded_set != NULL) {
+ 		/*
+diff --git a/test/unit/lib/lvol/lvol.c/lvol_ut.c b/test/unit/lib/lvol/lvol.c/lvol_ut.c
+index e658125..425ca3d 100644
+--- a/test/unit/lib/lvol/lvol.c/lvol_ut.c
++++ b/test/unit/lib/lvol/lvol.c/lvol_ut.c
+@@ -1003,6 +1003,22 @@ lvol_create_fail(void)
+ 	CU_ASSERT(g_lvserrno != 0);
+ 	CU_ASSERT(g_lvol == NULL);
+ 
++	/* Evariops 0272: created, and not opened: it is not left on the disk, whatever becomes of that. */
++	for (g_remove_rc = 0; g_remove_rc >= -EIO; g_remove_rc -= EIO) {
++		g_lvs_rename_blob_open_error = true;
++		g_lvserrno = 0;
++		rc = spdk_lvol_create(g_lvol_store, "lvol", 10, false, LVOL_CLEAR_WITH_DEFAULT,
++				      lvol_op_with_handle_complete, NULL);
++		g_lvs_rename_blob_open_error = false;
++		CU_ASSERT(rc == 0);
++		CU_ASSERT(g_lvserrno == -ENOENT);
++		CU_ASSERT(g_lvol == NULL);
++		/* the super blob is alone */
++		CU_ASSERT(TAILQ_NEXT(TAILQ_FIRST(&dev.bs->blobs), link) == NULL);
++		CU_ASSERT(TAILQ_EMPTY(&g_lvol_store->pending_lvols));
++	}
++	g_remove_rc = 0;
++
+ 	g_lvserrno = -1;
+ 	rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+ 	CU_ASSERT(rc == 0);

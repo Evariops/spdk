@@ -5,6 +5,7 @@
 With zero copy the kernel sends from the target's buffers, until the host acknowledged them. SPDK
 sends without it to a loopback address, so the host comes in by the address of a real interface."""
 
+import resource
 import socket
 import time
 import unittest
@@ -93,6 +94,23 @@ class ZeroCopy(StackTest):
             host.read(i * 4096, 4096)
         took = time.monotonic() - begin
         self.assertLess(took, 2, "the reads waited: 5 s in all, 0.1 s if none does")
+
+    def test_a_target_that_may_lock_no_memory(self):
+        """A send without a copy locks its pages, against a limit that all the processes of a user
+        share. Once others had it all, the target sent nothing more. Root in the first namespace has
+        no limit, and passes anyway."""
+        addr = own_address()
+        if addr is None:
+            self.skipTest("no address but the loopback: SPDK does not send without a copy")
+        tgt = self.target()
+        tgt.rpc("bdev_malloc_create", name="m", num_blocks=256, block_size=4096)
+        port, nqn = free_port(), "nqn.2026-12.io.evariops:locked"
+        export(tgt, port, nqn, "m", addr=addr)
+        host = Host(port, nqn, addr=addr)
+        host.write(0, bytes([OURS]) * PART)
+        resource.prlimit(tgt.proc.pid, resource.RLIMIT_MEMLOCK, (0, 0))
+        for _ in range(4):
+            self.assertEqual(host.wait(host.start(READ, 0, PART), 5), bytes([OURS]) * PART)
 
 
 if __name__ == "__main__":

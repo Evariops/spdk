@@ -1,0 +1,250 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 98c61c6..396364e 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -1755,6 +1755,54 @@ blob_serialize_extent_table(const struct spdk_blob *blob,
+ 	return 0;
+ }
+ 
++struct spdk_blob_cluster_op_ctx {
++	struct spdk_thread	*thread;
++	struct spdk_blob	*blob;
++	uint32_t		cluster_num;	/* cluster index in blob */
++	uint32_t		cluster;	/* cluster on disk */
++	uint32_t		extent_page;	/* extent page on disk */
++	struct spdk_blob_md_page *page; /* preallocated extent page */
++	struct bs_freed_cluster	*freed;		/* Evariops 0102: a release, while it is this ctx's */
++	bool			inserting;	/* Evariops 0182: in the extents, not yet the map */
++	int			rc;
++	spdk_blob_op_complete	cb_fn;
++	void			*cb_arg;
++
++	/* for serializing concurrent cluster alloc/release operations on the same extent page,
++	 * or on the same cluster without extent pages */
++	spdk_msg_fn		msg_fn;
++	TAILQ_ENTRY(spdk_blob_cluster_op_ctx) link;
++};
++
++/* Evariops 0249: the first cluster from this one on that an operation adds, not in the map yet. */
++static struct spdk_blob_cluster_op_ctx *
++blob_next_inserting(const struct spdk_blob *blob, uint64_t cluster_num)
++{
++	struct spdk_blob_cluster_op_ctx *op, *next = NULL;
++
++	TAILQ_FOREACH(op, &blob->cluster_op_queue, link) {
++		if (op->inserting && op->cluster_num >= cluster_num &&
++		    (next == NULL || op->cluster_num < next->cluster_num)) {
++			next = op;
++		}
++	}
++	return next;
++}
++
++/* The clusters are asked for in order, *op is the next one that is not in the map. */
++static uint64_t
++blob_extent_rle_lba(const struct spdk_blob *blob, uint64_t cluster_num,
++		    struct spdk_blob_cluster_op_ctx **op)
++{
++	uint64_t lba = blob->active.clusters[cluster_num];
++
++	if (*op != NULL && (*op)->cluster_num == cluster_num) {
++		lba = bs_cluster_to_lba(blob->bs, (*op)->cluster);
++		*op = blob_next_inserting(blob, cluster_num + 1);
++	}
++	return lba;
++}
++
+ static void
+ blob_serialize_extent_rle(const struct spdk_blob *blob,
+ 			  uint64_t start_cluster, uint64_t *next_cluster,
+@@ -1762,8 +1810,9 @@ blob_serialize_extent_rle(const struct spdk_blob *blob,
+ {
+ 	struct spdk_blob_md_descriptor_extent_rle *desc_extent_rle;
+ 	size_t cur_sz;
++	struct spdk_blob_cluster_op_ctx *op = blob_next_inserting(blob, start_cluster);
+ 	uint64_t i, extent_idx;
+-	uint64_t lba, lba_per_cluster, lba_count;
++	uint64_t lba, next_lba, lba_per_cluster, lba_count;
+ 
+ 	/* The buffer must have room for at least one extent */
+ 	cur_sz = sizeof(struct spdk_blob_md_descriptor) + sizeof(desc_extent_rle->extents[0]);
+@@ -1779,15 +1828,16 @@ blob_serialize_extent_rle(const struct spdk_blob *blob,
+ 	/* Assert for scan-build false positive */
+ 	assert(lba_per_cluster > 0);
+ 
+-	lba = blob->active.clusters[start_cluster];
++	lba = blob_extent_rle_lba(blob, start_cluster, &op);
+ 	lba_count = lba_per_cluster;
+ 	extent_idx = 0;
+ 	for (i = start_cluster + 1; i < blob->active.num_clusters; i++) {
+-		if ((lba + lba_count) == blob->active.clusters[i] && lba != 0) {
++		next_lba = blob_extent_rle_lba(blob, i, &op);
++		if ((lba + lba_count) == next_lba && lba != 0) {
+ 			/* Run-length encode sequential non-zero LBA */
+ 			lba_count += lba_per_cluster;
+ 			continue;
+-		} else if (lba == 0 && blob->active.clusters[i] == 0) {
++		} else if (lba == 0 && next_lba == 0) {
+ 			/* Run-length encode unallocated clusters */
+ 			lba_count += lba_per_cluster;
+ 			continue;
+@@ -1804,7 +1854,7 @@ blob_serialize_extent_rle(const struct spdk_blob *blob,
+ 			break;
+ 		}
+ 
+-		lba = blob->active.clusters[i];
++		lba = next_lba;
+ 		lba_count = lba_per_cluster;
+ 	}
+ 
+@@ -1851,24 +1901,6 @@ blob_serialize_extents_rle(const struct spdk_blob *blob,
+ 	return 0;
+ }
+ 
+-struct spdk_blob_cluster_op_ctx {
+-	struct spdk_thread	*thread;
+-	struct spdk_blob	*blob;
+-	uint32_t		cluster_num;	/* cluster index in blob */
+-	uint32_t		cluster;	/* cluster on disk */
+-	uint32_t		extent_page;	/* extent page on disk */
+-	struct spdk_blob_md_page *page; /* preallocated extent page */
+-	struct bs_freed_cluster	*freed;		/* Evariops 0102: a release, while it is this ctx's */
+-	bool			inserting;	/* Evariops 0182: in the extent page, not yet the map */
+-	int			rc;
+-	spdk_blob_op_complete	cb_fn;
+-	void			*cb_arg;
+-
+-	/* for serializing concurrent cluster alloc/release operations on the same extent page */
+-	spdk_msg_fn		msg_fn;
+-	TAILQ_ENTRY(spdk_blob_cluster_op_ctx) link;
+-};
+-
+ static void
+ blob_serialize_extent_page(const struct spdk_blob *blob,
+ 			   uint64_t cluster, struct spdk_blob_md_page *page)
+@@ -11426,32 +11458,38 @@ blob_op_cluster_msg_cpl(void *arg)
+ 	free(ctx);
+ }
+ 
++/*
++ * Evariops 0249: what the queue serializes the operations by. Without extent pages, a persist
++ * writes the clusters of all the operations under way: only two on one cluster have to wait.
++ */
++static uint32_t
++blob_cluster_op_key(const struct spdk_blob_cluster_op_ctx *ctx)
++{
++	return ctx->blob->use_extent_table ? bs_cluster_to_extent_table_id(ctx->cluster_num) :
++	       ctx->cluster_num;
++}
++
+ static void
+ _blob_cluster_op(void *arg)
+ {
+ 	struct spdk_blob_cluster_op_ctx *ctx = arg;
+ 	struct spdk_blob *blob = ctx->blob;
+ 	struct spdk_blob_cluster_op_ctx *tmp;
+-	uint32_t table_id = bs_cluster_to_extent_table_id(ctx->cluster_num);
++	uint32_t key = blob_cluster_op_key(ctx);
+ 	bool queued = false;
+ 
+-	if (!blob->use_extent_table) {
+-		ctx->msg_fn(ctx);
+-		return;
+-	}
+-
+ 	TAILQ_FOREACH(tmp, &blob->cluster_op_queue, link) {
+ 		if (tmp == ctx) {
+ 			/* this cluster op already in the queue, means it is triggered by
+ 			 * previous cluster op on the same extent table id,
+ 			 * and it should be the first one about this extent table id
+ 			 * in the queue */
+-			assert(bs_cluster_to_extent_table_id(tmp->cluster_num) == table_id);
++			assert(blob_cluster_op_key(tmp) == key);
+ 			assert(queued == false);
+ 			ctx->msg_fn(ctx);
+ 			return;
+ 		}
+-		if (bs_cluster_to_extent_table_id(tmp->cluster_num) == table_id) {
++		if (blob_cluster_op_key(tmp) == key) {
+ 			/* there is another cluster op on the same extent table id, need queue.
+ 			 * We continue scanning the queue after set `queued` to ensure that
+ 			 * there is no duplicated cluster op on the same extent table id in the queue. */
+@@ -11471,12 +11509,12 @@ blob_op_cluster_rm_and_trigger(struct spdk_blob_cluster_op_ctx *ctx)
+ 	struct spdk_blob *blob = ctx->blob;
+ 	struct spdk_blob_cluster_op_ctx *next, *tmp, *ctx_to_trigger = NULL;
+ 	uint32_t idx = 0;
+-	uint32_t table_id = bs_cluster_to_extent_table_id(ctx->cluster_num);
++	uint32_t key = blob_cluster_op_key(ctx);
+ 
+-	assert(spdk_get_thread() == blob->bs->md_thread && blob->use_extent_table);
++	assert(spdk_get_thread() == blob->bs->md_thread);
+ 
+ 	TAILQ_FOREACH_SAFE(tmp, &blob->cluster_op_queue, link, next) {
+-		if (bs_cluster_to_extent_table_id(tmp->cluster_num) == table_id) {
++		if (blob_cluster_op_key(tmp) == key) {
+ 			if (idx == 0) {
+ 				/* first matching entry is the one being removed */
+ 				TAILQ_REMOVE(&blob->cluster_op_queue, tmp, link);
+@@ -11503,9 +11541,7 @@ blob_op_cluster_msg_cb(void *arg, int bserrno)
+ {
+ 	struct spdk_blob_cluster_op_ctx *ctx = arg;
+ 
+-	if (ctx->blob->use_extent_table) {
+-		blob_op_cluster_rm_and_trigger(ctx);
+-	}
++	blob_op_cluster_rm_and_trigger(ctx);
+ 
+ 	ctx->rc = bserrno;
+ 	spdk_thread_send_msg(ctx->thread, blob_op_cluster_msg_cpl, ctx);
+@@ -11525,10 +11561,6 @@ blob_insert_cluster_written(void *arg, int bserrno)
+ 	if (bserrno == 0) {
+ 		blob_insert_cluster(ctx->blob, ctx->cluster_num, ctx->cluster);
+ 	} else {
+-		if (!ctx->blob->use_extent_table) {
+-			ctx->blob->active.clusters[ctx->cluster_num] = 0;
+-			ctx->blob->active.num_allocated_clusters--;
+-		}
+ 		SPDK_ERRLOG("Blob 0x%" PRIx64 ": the extent of cluster %" PRIu32 " could not be written (%s), "
+ 			    "device cluster %" PRIu32 " is out of use until the next load\n", ctx->blob->id,
+ 			    ctx->cluster_num, spdk_strerror(-bserrno), ctx->cluster);
+@@ -11574,9 +11606,7 @@ blob_free_cluster_msg_cb(void *arg, int bserrno)
+ 		ctx->blob->bs->replay_at_load = true;
+ 	}
+ 
+-	if (ctx->blob->use_extent_table) {
+-		blob_op_cluster_rm_and_trigger(ctx);
+-	}
++	blob_op_cluster_rm_and_trigger(ctx);
+ 
+ 	ctx->rc = bserrno;
+ 	spdk_thread_send_msg(ctx->thread, blob_op_cluster_msg_cpl, ctx);
+@@ -11672,16 +11702,14 @@ blob_insert_cluster_msg(void *arg)
+ 		return;
+ 	}
+ 
++	ctx->inserting = true;
+ 	if (ctx->blob->use_extent_table == false) {
+-		/* Extent table is not used, proceed with sync of md that will only use extents_rle:
+-		 * those of the map. */
+-		blob_insert_cluster(ctx->blob, ctx->cluster_num, ctx->cluster);
++		/* Extent table is not used, proceed with sync of md that will only use extents_rle. */
+ 		ctx->blob->state = SPDK_BLOB_STATE_DIRTY;
+ 		blob_sync_md(ctx->blob, blob_insert_cluster_written, ctx);
+ 		return;
+ 	}
+ 
+-	ctx->inserting = true;
+ 	extent_page = bs_cluster_to_extent_page(ctx->blob, ctx->cluster_num);
+ 	if (*extent_page == 0) {
+ 		/* Extent page requires allocation.
+@@ -11956,9 +11984,7 @@ bs_quarantine_cluster(struct spdk_blob_store *bs, uint64_t lba)
+ static void
+ blob_relocate_commit_end(struct blob_relocate_ctx *ctx, int bserrno)
+ {
+-	if (ctx->blob->use_extent_table) {
+-		blob_op_cluster_rm_and_trigger(&ctx->op);
+-	}
++	blob_op_cluster_rm_and_trigger(&ctx->op);
+ 	ctx->rc = bserrno;
+ 	if (ctx->moves != NULL) {
+ 		blob_remap_committed(ctx);

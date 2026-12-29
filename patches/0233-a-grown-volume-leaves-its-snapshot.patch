@@ -1,0 +1,203 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 3292f10..4adcd23 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -8757,6 +8757,28 @@ bs_inflate_blob_done(struct spdk_clone_snapshot_ctx *ctx)
+ 	spdk_blob_sync_md(_blob, bs_clone_snapshot_origblob_cleanup, ctx);
+ }
+ 
++/*
++ * Evariops 0233: whether one of the parents of a blob has this cluster. Each has the size that the volume
++ * had when it was taken, and what is past its end reads as zeroes, whatever its own parent has there.
++ */
++static bool
++blob_parents_have_cluster(struct spdk_blob *blob, uint64_t cluster)
++{
++	while (blob->parent_id != SPDK_BLOBID_INVALID) {
++		if (blob->parent_id == SPDK_BLOBID_EXTERNAL_SNAPSHOT) {
++			return true;
++		}
++		blob = ((struct spdk_blob_bs_dev *)blob->back_bs_dev)->blob;
++		if (cluster >= blob->active.num_clusters) {
++			return false;
++		}
++		if (blob->active.clusters[cluster] != 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ /* Check if cluster needs allocation */
+ static inline bool
+ bs_cluster_needs_allocation(struct spdk_blob *blob, uint64_t cluster, bool allocate_all)
+@@ -8780,7 +8802,14 @@ bs_cluster_needs_allocation(struct spdk_blob *blob, uint64_t cluster, bool alloc
+ 	}
+ 
+ 	b = (struct spdk_blob_bs_dev *)blob->back_bs_dev;
+-	return (allocate_all || b->blob->active.clusters[cluster] != 0);
++	if (allocate_all) {
++		return true;
++	}
++	if (cluster >= b->blob->active.num_clusters) {
++		/* Evariops 0233: zeroes, which must not become what the parent of the parent has */
++		return blob_parents_have_cluster(b->blob, cluster);
++	}
++	return b->blob->active.clusters[cluster] != 0;
+ }
+ 
+ /* Evariops 0222: any of them, and not only the first */
+@@ -10212,6 +10241,7 @@ static void
+ delete_snapshot_freeze_io_cb(void *cb_arg, int bserrno)
+ {
+ 	struct delete_snapshot_ctx *ctx = cb_arg;
++	uint64_t i;
+ 
+ 	if (bserrno) {
+ 		SPDK_ERRLOG("Failed to freeze I/O on clone\n");
+@@ -10220,6 +10250,19 @@ delete_snapshot_freeze_io_cb(void *cb_arg, int bserrno)
+ 		return;
+ 	}
+ 
++	/* Evariops 0233: the clone would read there what the parent of the snapshot has. Decoupled from the
++	 * snapshot, or inflated, it has zeroes of its own. */
++	for (i = ctx->snapshot->active.num_clusters; i < ctx->clone->active.num_clusters; i++) {
++		if (ctx->clone->active.clusters[i] == 0 && blob_parents_have_cluster(ctx->snapshot, i)) {
++			SPDK_ERRLOG("Blob 0x%" PRIx64 " is smaller than its parent and than its clone 0x%"
++				    PRIx64 ": it is not deleted before the clone is decoupled from it\n",
++				    ctx->snapshot->id, ctx->clone->id);
++			ctx->bserrno = -EBUSY;
++			delete_snapshot_release_clone(ctx, 0);
++			return;
++		}
++	}
++
+ 	/* Temporarily override md_ro flag for snapshot for MD modification */
+ 	ctx->snapshot->md_ro = false;
+ 
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index f88924c..4f5e1af 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -13299,6 +13299,113 @@ blob_extent_page_of_another_size_is_put_right(void)
+ 	g_bs = bs;
+ }
+ 
++/* A volume that has grown since its snapshot leaves it: decoupled, inflated, or its snapshot deleted. What
++ * is past the end of the snapshot is zeroes, before and after (Evariops 0233). */
++enum ut_leave { UT_DECOUPLE, UT_INFLATE, UT_DELETE_PARENT, UT_NUM_LEAVES };
++
++static void
++ut_grown_clone_leaves_its_parent(uint64_t older, uint64_t parent, uint64_t size, enum ut_leave leave)
++{
++	const uint64_t at[] = { 1, 2, parent - 1, parent, spdk_max(older, 1) - 1, size - 1 };
++	struct ut_content content = { .num_clusters = older != 0 ? older : parent };
++	struct spdk_blob_store *bs = g_bs;
++	unsigned int failures = CU_get_number_of_failures();
++	uint64_t num_free = spdk_bs_free_cluster_count(bs);
++	spdk_blob_id id, older_id = SPDK_BLOBID_INVALID, parent_id;
++	struct spdk_io_channel *channel;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	bool hides = older > parent;
++	uint32_t i, round;
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.thin_provision = true;
++	opts.num_clusters = content.num_clusters;
++	blob = ut_blob_create_and_open(bs, &opts);
++	id = blob->id;
++	ut_content_write(blob, &content, 1, 'o');
++	if (older != 0) {
++		ut_content_write(blob, &content, older - 1, 'o');
++		older_id = ut_snapshot(blob);
++		ut_content_resize(blob, &content, parent);
++	}
++	ut_content_write(blob, &content, 2, 'p');
++	parent_id = ut_snapshot(blob);
++	ut_content_resize(blob, &content, size);
++	ut_content_write(blob, &content, size - 1, 'n');
++
++	for (round = 0; round < 3; round++) {
++		for (i = 0; i < SPDK_COUNTOF(at); i++) {
++			CU_ASSERT(ut_io(blob, SPDK_BLOB_READ, at[i] * bs->io_units_per_cluster, 1,
++					content.has[at[i]]) == 0);
++		}
++		if (round == 1) {
++			ut_store_restart(&bs, blob, true);
++			blob = ut_blob_reopen(bs, id);
++		}
++		if (round != 0) {
++			continue;
++		}
++		if (leave == UT_DELETE_PARENT) {
++			spdk_bs_delete_blob(bs, parent_id, blob_op_complete, NULL);
++			poll_threads();
++			/* it hides what the older one has there: it goes once the volume has left it */
++			CU_ASSERT(g_bserrno == (hides ? -EBUSY : 0));
++			if (g_bserrno == 0) {
++				parent_id = SPDK_BLOBID_INVALID;
++				continue;
++			}
++		}
++		channel = spdk_bs_alloc_io_channel(bs);
++		SPDK_CU_ASSERT_FATAL(channel != NULL);
++		g_bserrno = 1;
++		if (leave == UT_INFLATE) {
++			spdk_bs_inflate_blob(bs, channel, id, blob_op_complete, NULL);
++		} else {
++			spdk_bs_blob_decouple_parent(bs, channel, id, blob_op_complete, NULL);
++		}
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		spdk_bs_free_io_channel(channel);
++		poll_threads();
++		CU_ASSERT(blob->parent_id == (leave == UT_INFLATE ? SPDK_BLOBID_INVALID : older_id));
++	}
++	ut_blob_close_and_delete(bs, blob);
++	if (parent_id != SPDK_BLOBID_INVALID) {
++		ut_delete(bs, parent_id);
++	}
++	if (older_id != SPDK_BLOBID_INVALID) {
++		ut_delete(bs, older_id);
++	}
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == num_free);
++	g_bs = bs;
++	if (CU_get_number_of_failures() != failures) {
++		printf("\n  %" PRIu64 ", %" PRIu64 ", %" PRIu64 " clusters, %s", older, parent, size,
++		       leave == UT_DECOUPLE ? "decoupled" : leave == UT_INFLATE ? "inflated" : "deleted");
++	}
++}
++
++static void
++blob_grown_clone_leaves_its_parent(void)
++{
++	/* the older snapshot, 0 for none, the parent, the volume */
++	static const uint64_t sizes[][3] = {
++		{ 0, 10, 11 }, { 0, 10, 45 }, { 10, 10, 45 }, { 5, 10, 45 }, { 44, 10, 45 }, { 20, 10, 45 },
++		{ 0, 10, 1700 }, { 0, 512, 1700 }, { 600, 512, 1025 }, { 1500, 10, 1700 },
++	};
++	uint32_t i;
++	enum ut_leave leave;
++
++	for (i = 0; i < SPDK_COUNTOF(sizes); i++) {
++		for (leave = 0; leave < UT_NUM_LEAVES; leave++) {
++			/* the store has 64 clusters */
++			if (leave != UT_INFLATE || sizes[i][2] <= 45) {
++				ut_grown_clone_leaves_its_parent(sizes[i][0], sizes[i][1], sizes[i][2], leave);
++			}
++		}
++	}
++}
++
+ /* Evariops 0231: a deletion fails at each of its I/Os in turn. The volume is there, a clone of its
+  * snapshot, or it is not; asked again, its deletion succeeds and nothing of it is left. */
+ static void
+@@ -13696,6 +13803,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_resized_chain_outlives_its_snapshots);
+ 		CU_ADD_TEST(suite_bs, blob_resized_clone_without_metadata_page);
+ 		CU_ADD_TEST(suite_bs, blob_extent_page_of_another_size_is_put_right);
++		CU_ADD_TEST(suite_bs, blob_grown_clone_leaves_its_parent);
+ 		CU_ADD_TEST(suite_bs, blob_delete_is_asked_again);
+ 		CU_ADD_TEST(suite, blob_esnap_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_shallow_copy);

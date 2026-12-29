@@ -1,0 +1,268 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 6be5339..5477bff 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -136,6 +136,7 @@ struct raid_bdev_process {
+ static struct spdk_raid_bdev_opts g_opts = {
+ 	.process_window_size_kb = RAID_BDEV_PROCESS_WINDOW_SIZE_KB_DEFAULT,
+ 	.process_max_bandwidth_mb_sec = RAID_BDEV_PROCESS_MAX_BANDWIDTH_MB_SEC_DEFAULT,
++	.write_intent_delay_sec = RAID_WIB_DELAY_SEC_DEFAULT,
+ };
+ 
+ void
+@@ -150,6 +151,12 @@ raid_bdev_set_opts(const struct spdk_raid_bdev_opts *opts)
+ 	if (opts->process_window_size_kb == 0) {
+ 		return -EINVAL;
+ 	}
++	/* Evariops 0228: the map is looked at that often */
++	if (opts->write_intent_delay_sec != 0 &&
++	    (opts->write_intent_delay_sec < RAID_WIB_PERIOD_SEC ||
++	     opts->write_intent_delay_sec > RAID_WIB_DELAY_SEC_MAX)) {
++		return -EINVAL;
++	}
+ 
+ 	g_opts = *opts;
+ 
+@@ -1950,6 +1957,7 @@ raid_bdev_opts_config_json(struct spdk_json_write_ctx *w)
+ 	spdk_json_write_named_uint32(w, "process_window_size_kb", g_opts.process_window_size_kb);
+ 	spdk_json_write_named_uint32(w, "process_max_bandwidth_mb_sec",
+ 				     g_opts.process_max_bandwidth_mb_sec);
++	spdk_json_write_named_uint32(w, "write_intent_delay_sec", g_opts.write_intent_delay_sec);
+ 	spdk_json_write_object_end(w);
+ 
+ 	spdk_json_write_object_end(w);
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index ad4f126..48a661e 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -1015,6 +1015,10 @@ void raid_bdev_drain_sb_writes(struct raid_bdev *raid_bdev, raid_bdev_write_sb_c
+ SPDK_STATIC_ASSERT(RAID_BDEV_SB_MAX_LENGTH <= RAID_WIB_OFFSET, "the superblock reaches the maps");
+ /* in bytes, unless the raid is too large for the map */
+ #define RAID_WIB_REGION_SIZE	(64u * 1024 * 1024)
++/* Evariops 0228: the shortest period of the map, and the longest unless the options say so */
++#define RAID_WIB_PERIOD_SEC		5
++#define RAID_WIB_DELAY_SEC_DEFAULT	40
++#define RAID_WIB_DELAY_SEC_MAX		3600
+ 
+ /* of a channel of the raid */
+ struct raid_wib_channel {
+@@ -1141,6 +1145,9 @@ struct spdk_raid_bdev_opts {
+ 	uint32_t process_window_size_kb;
+ 	/* Maximum bandwidth in MiB to process per second */
+ 	uint32_t process_max_bandwidth_mb_sec;
++	/* Evariops 0228: the longest period of the write-intent map, in seconds: a region leaves it one
++	 * to two periods after its last write; 0 for no map in the raids to come */
++	uint32_t write_intent_delay_sec;
+ };
+ 
+ void raid_bdev_get_opts(struct spdk_raid_bdev_opts *opts);
+diff --git a/module/bdev/raid/bdev_raid_rpc.c b/module/bdev/raid/bdev_raid_rpc.c
+index d8e8aea..cbb2a52 100644
+--- a/module/bdev/raid/bdev_raid_rpc.c
++++ b/module/bdev/raid/bdev_raid_rpc.c
+@@ -1417,6 +1417,7 @@ rpc_bdev_raid_set_options(struct spdk_jsonrpc_request *request, const struct spd
+ 	raid_bdev_get_opts(&opts);
+ 	req.process_window_size_kb = opts.process_window_size_kb;
+ 	req.process_max_bandwidth_mb_sec = opts.process_max_bandwidth_mb_sec;
++	req.write_intent_delay_sec = opts.write_intent_delay_sec;
+ 	if (params && spdk_json_decode_object(params, rpc_bdev_raid_set_options_decoders,
+ 					      SPDK_COUNTOF(rpc_bdev_raid_set_options_decoders),
+ 					      &req)) {
+@@ -1426,6 +1427,7 @@ rpc_bdev_raid_set_options(struct spdk_jsonrpc_request *request, const struct spd
+ 	}
+ 	opts.process_window_size_kb = req.process_window_size_kb;
+ 	opts.process_max_bandwidth_mb_sec = req.process_max_bandwidth_mb_sec;
++	opts.write_intent_delay_sec = req.write_intent_delay_sec;
+ 
+ 	rc = raid_bdev_set_opts(&opts);
+ 	if (rc) {
+diff --git a/module/bdev/raid/bdev_raid_wib.c b/module/bdev/raid/bdev_raid_wib.c
+index b61d31d..2d9a7a3 100644
+--- a/module/bdev/raid/bdev_raid_wib.c
++++ b/module/bdev/raid/bdev_raid_wib.c
+@@ -31,9 +31,10 @@
+ #include "spdk/util.h"
+ 
+ #define RAID_WIB_SIG		"EVARIWIB"
+-/* The bit of a region goes one to two periods after its last write. */
+-#define RAID_WIB_PERIOD_US	(5 * SPDK_SEC_TO_USEC)
+-/* How many periods until a resync that failed is tried again: a minute, and twice as long each time
++/* The bit of a region goes one to two periods after its last write. A period lasts one look at the
++ * map, or several. */
++#define RAID_WIB_PERIOD_US	(RAID_WIB_PERIOD_SEC * SPDK_SEC_TO_USEC)
++/* How many looks until a resync that failed is tried again: a minute, and twice as long each time
+  * that it does no more than the last, up to an hour */
+ #define RAID_WIB_RETRY		12
+ #define RAID_WIB_RETRY_MAX	720
+@@ -78,7 +79,7 @@ struct raid_bdev_wib {
+ 	/* Evariops 0226: suspect until the members were found or made alike there, which they may have
+ 	 * in their caches only: since the last flush began, and before it */
+ 	uint64_t		*unflushed[2];
+-	/* Evariops 0223: periods to wait for the next resync, and how many after the one that failed
++	/* Evariops 0223: looks to wait for the next resync, and how many after the one that failed
+ 	 * last; the members that it was about, and what it left */
+ 	uint32_t		resync_wait;
+ 	uint32_t		resync_retry;
+@@ -100,6 +101,15 @@ struct raid_bdev_wib {
+ 	bool			doubted;
+ 	/* Evariops 0224: one of the members may lack a write there that a host was told is done */
+ 	bool			unrecorded;
++	/* Evariops 0228: no write is told of on the maps */
++	bool			off;
++	/* the looks at the map that a period lasts, those so far, and when it began; for how long
++	 * writes waited for the map in it, and since when one does */
++	uint32_t		period_looks;
++	uint32_t		looks;
++	uint64_t		period_tsc;
++	uint64_t		waited_tsc;
++	uint64_t		waits_since;
+ 	uint64_t		seq_number;
+ 	uint32_t		map_size;
+ 	/* the one written last, or on its way; and the one for a member that joins */
+@@ -173,6 +183,9 @@ raid_bdev_wib_hold_write(struct raid_wib_channel *ch, struct raid_bdev_io *raid_
+ 	uint64_t region = raid_wib_region(wib, raid_io->offset_blocks);
+ 	uint64_t last = raid_wib_region(wib, raid_io->offset_blocks + raid_io->num_blocks - 1);
+ 
++	if (wib->off) {
++		return false;
++	}
+ 	raid_io->wib_writes = &ch->writes[ch->period];
+ 	ch->writes[ch->period]++;
+ 	for (; region <= last; region++) {
+@@ -288,6 +301,10 @@ raid_wib_written(int status, struct raid_bdev *raid_bdev, void *ctx)
+ 		SPDK_ERRLOG("raid bdev '%s': its members have no room for the write-intent map: writes "
+ 			    "are refused where none was lately\n", raid_bdev->bdev.name);
+ 	}
++	if (wib->waits_since != 0) {
++		wib->waited_tsc += spdk_get_ticks() - wib->waits_since;
++		wib->waits_since = 0;
++	}
+ 	wib->refused = status;
+ 	if (status != 0) {
+ 		/* Evariops 0221: the next goes over this one, not over the last that they all have */
+@@ -381,6 +398,9 @@ raid_wib_asked(void *ctx)
+ 
+ 	/* before the bits are read: the write that sets one after that asks again */
+ 	(void)__atomic_exchange_n(&wib->asked, false, __ATOMIC_ACQ_REL);
++	if (wib->waits_since == 0) {
++		wib->waits_since = spdk_get_ticks();
++	}
+ 	if (wib->busy) {
+ 		wib->again = true;
+ 	} else {
+@@ -421,6 +441,28 @@ raid_wib_channel_period_ended(struct spdk_io_channel_iter *i)
+ 	spdk_for_each_channel_continue(i, 0);
+ }
+ 
++/* Evariops 0228: a slow load over a large raid finds most regions off the map, and nearly each of its
++ * writes waits for one of the map and a flush. They are kept there longer while that takes a part of
++ * the time that a host would see, and for a crash there is more to compare then. */
++static void
++raid_wib_set_period(struct raid_bdev_wib *wib)
++{
++	uint64_t now = spdk_get_ticks(), lasted = now - wib->period_tsc;
++	struct spdk_raid_bdev_opts opts;
++
++	if (wib->waited_tsc > lasted / 32) {
++		wib->period_looks *= 2;
++	} else if (wib->waited_tsc < lasted / 256) {
++		wib->period_looks /= 2;
++	}
++	raid_bdev_get_opts(&opts);
++	wib->period_looks = spdk_min(wib->period_looks, opts.write_intent_delay_sec / RAID_WIB_PERIOD_SEC);
++	wib->period_looks = spdk_max(wib->period_looks, 1);
++	wib->looks = 0;
++	wib->period_tsc = now;
++	wib->waited_tsc = 0;
++}
++
+ static void
+ raid_wib_end_period(struct raid_bdev_wib *wib)
+ {
+@@ -438,6 +480,7 @@ raid_wib_end_period(struct raid_bdev_wib *wib)
+ 	}
+ 	/* a raid that joined a view */
+ 	wib->stale |= wib->map->flags != raid_wib_flags(wib);
++	raid_wib_set_period(wib);
+ 	/* before the channels are told, for one that is created meanwhile */
+ 	__atomic_store_n(&wib->period, period, __ATOMIC_RELEASE);
+ 	spdk_for_each_channel(wib->raid_bdev, raid_wib_channel_period_ended, wib,
+@@ -589,7 +632,7 @@ raid_wib_poll(void *ctx)
+ 	} else if (wib->resync_wait > 0 && wib->resync_wait != RAID_WIB_RETRY_NEVER) {
+ 		wib->resync_wait--;
+ 	}
+-	if (wib->busy || raid_wib_at_rest(wib)) {
++	if (wib->busy || raid_wib_at_rest(wib) || ++wib->looks < wib->period_looks) {
+ 		return SPDK_POLLER_IDLE;
+ 	}
+ 
+@@ -758,6 +801,7 @@ raid_bdev_wib_init(struct raid_bdev *raid_bdev)
+ 	uint32_t blocklen = raid_bdev->bdev.blocklen;
+ 	uint32_t shift = spdk_u32log2(RAID_WIB_REGION_SIZE / blocklen);
+ 	uint32_t num_words, map_size;
++	struct spdk_raid_bdev_opts opts;
+ 	struct raid_bdev_wib *wib;
+ 	uint64_t *bitmap;
+ 
+@@ -780,8 +824,12 @@ raid_bdev_wib_init(struct raid_bdev *raid_bdev)
+ 	if (wib == NULL) {
+ 		return -ENOMEM;
+ 	}
++	raid_bdev_get_opts(&opts);
+ 	raid_bdev->wib = wib;
+ 	wib->raid_bdev = raid_bdev;
++	wib->off = opts.write_intent_delay_sec == 0;
++	wib->period_looks = 1;
++	wib->period_tsc = spdk_get_ticks();
+ 	wib->region_shift = shift;
+ 	wib->num_words = num_words;
+ 	wib->num_regions = (uint64_t)num_words * 64;
+diff --git a/python/spdk/cli/bdev.py b/python/spdk/cli/bdev.py
+index 8dea84f..16a814b 100644
+--- a/python/spdk/cli/bdev.py
++++ b/python/spdk/cli/bdev.py
+@@ -760,7 +760,8 @@ def add_parser(subparsers):
+     def bdev_raid_set_options(args):
+         args.client.bdev_raid_set_options(
+                                        process_window_size_kb=args.process_window_size_kb,
+-                                       process_max_bandwidth_mb_sec=args.process_max_bandwidth_mb_sec)
++                                       process_max_bandwidth_mb_sec=args.process_max_bandwidth_mb_sec,
++                                       write_intent_delay_sec=args.write_intent_delay_sec)
+ 
+     p = subparsers.add_parser('bdev_raid_set_options',
+                               help='Set options for bdev raid.')
+@@ -768,6 +769,8 @@ def add_parser(subparsers):
+                    help="Background process (e.g. rebuild) window size in KiB")
+     p.add_argument('-b', '--process-max-bandwidth-mb-sec', type=int,
+                    help="Background process (e.g. rebuild) maximum bandwidth in MiB/Sec")
++    p.add_argument('-i', '--write-intent-delay-sec', type=int,
++                   help="Longest period of the write-intent map in seconds, 5 to 3600, or 0 for no map in new raids")
+ 
+     p.set_defaults(func=bdev_raid_set_options)
+ 
+diff --git a/schema/schema.yaml b/schema/schema.yaml
+index 28c08b7..2ba413f 100644
+--- a/schema/schema.yaml
++++ b/schema/schema.yaml
+@@ -4764,6 +4764,11 @@ methods:
+       rebuild. Any positive value or zero is valid, zero means no bandwidth limitation for background process.
+       It can only limit the process bandwidth but doesn't guarantee it can be reached. Changing this value will
+       not affect existing processes, it will only take effect on new processes generated after the RPC is completed.
++      `write_intent_delay_sec` parameter defines the longest period of the write-intent map of a raid1 or a raid5f,
++      5 to 3600 seconds, 40 by default. A region leaves the map one to two periods after its last write. A period
++      lasts 5 seconds, and up to this value while writes often wait for the map: they wait less then, and more is
++      compared after a crash. This value takes effect at once. Zero means no map for new raid bdevs: after a crash
++      nothing tells where their members differ.
+     result:
+       type: boolean
+       description: true on success
+@@ -4774,6 +4779,9 @@ methods:
+       - name: process_max_bandwidth_mb_sec
+         type: uint32
+         description: Background process (e.g. rebuild) maximum bandwidth in MiB/Sec
++      - name: write_intent_delay_sec
++        type: uint32
++        description: Longest period of the write-intent map in seconds, 5 to 3600, or 0 for no map in new raid bdevs
+   - name: bdev_raid_get_bdevs
+     description: |
+       This is used to list all the raid bdev details based on the input category requested. Category should be one

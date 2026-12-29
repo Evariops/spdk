@@ -1,0 +1,338 @@
+diff --git a/include/spdk_internal/nvmf_instance.h b/include/spdk_internal/nvmf_instance.h
+index 7c06953..fd61278 100644
+--- a/include/spdk_internal/nvmf_instance.h
++++ b/include/spdk_internal/nvmf_instance.h
+@@ -19,6 +19,8 @@
+ struct nvmf_ctrlr_instance {
+ 	char			magic[8];
+ 	struct spdk_uuid	id;
++	/* Evariops 0263: the boot of the machine that the target runs on. Null: it does not know. */
++	struct spdk_uuid	boot_id;
+ };
+ 
+ SPDK_STATIC_ASSERT(sizeof(struct nvmf_ctrlr_instance) <=
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index 48fdf5b..cd0b7d5 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -557,6 +557,27 @@ nvmf_ctrlr_init_visible_ns(struct spdk_nvmf_ctrlr *ctrlr)
+ 	}
+ }
+ 
++/* Evariops 0263: the kernel draws one at each boot. It is the same after a restart of the process. */
++static struct spdk_uuid g_nvmf_boot_id;
++
++static void
++nvmf_read_boot_id(void)
++{
++	char str[SPDK_UUID_STRING_LEN] = {};
++	FILE *file;
++
++	file = fopen("/proc/sys/kernel/random/boot_id", "r");
++	if (file == NULL || fread(str, 1, sizeof(str) - 1, file) != sizeof(str) - 1 ||
++	    spdk_uuid_parse(&g_nvmf_boot_id, str) != 0) {
++		SPDK_WARNLOG("The boot id of this machine cannot be read: hosts will not know that it "
++			     "rebooted\n");
++		spdk_uuid_set_null(&g_nvmf_boot_id);
++	}
++	if (file != NULL) {
++		fclose(file);
++	}
++}
++
+ static struct spdk_nvmf_ctrlr *
+ nvmf_ctrlr_create(struct spdk_nvmf_subsystem *subsystem,
+ 		  struct spdk_nvmf_request *req,
+@@ -566,6 +587,7 @@ nvmf_ctrlr_create(struct spdk_nvmf_subsystem *subsystem,
+ 	struct spdk_nvmf_ctrlr *ctrlr;
+ 	struct spdk_nvmf_transport *transport = req->qpair->transport;
+ 	struct spdk_nvme_transport_id listen_trid = {};
++	static pthread_once_t boot_id_once = PTHREAD_ONCE_INIT;
+ 	bool subsys_has_multi_iocs = false;
+ 
+ 	ctrlr = calloc(1, sizeof(*ctrlr));
+@@ -662,6 +684,8 @@ nvmf_ctrlr_create(struct spdk_nvmf_subsystem *subsystem,
+ 	memcpy(ctrlr->hostnqn, connect_data->hostnqn, SPDK_NVMF_NQN_MAX_LEN);
+ 	memcpy(ctrlr->instance.magic, NVMF_CTRLR_INSTANCE_MAGIC, sizeof(ctrlr->instance.magic));
+ 	spdk_uuid_generate(&ctrlr->instance.id);
++	pthread_once(&boot_id_once, nvmf_read_boot_id);
++	ctrlr->instance.boot_id = g_nvmf_boot_id;
+ 
+ 	ctrlr->visible_ns = spdk_bit_array_create(subsystem->max_nsid);
+ 	if (!ctrlr->visible_ns) {
+@@ -2460,7 +2484,7 @@ nvmf_ctrlr_set_features_number_of_queues(struct spdk_nvmf_request *req)
+ 	return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
+ }
+ 
+-SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_ctrlr) == 6016,
++SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_ctrlr) == 6032,
+ 		   "Please check migration fields that need to be added or not");
+ 
+ static void
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index 705b4b1..6e5e81c 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -30,6 +30,7 @@
+ #include "spdk/bdev_module.h"
+ #include "spdk/log.h"
+ 
++#include "spdk_internal/nvmf_instance.h"
+ #include "spdk_internal/usdt.h"
+ #include "spdk_internal/trace_defs.h"
+ 
+@@ -2441,11 +2442,43 @@ enum bdev_nvme_op_after_reset {
+ 
+ typedef enum bdev_nvme_op_after_reset _bdev_nvme_op_after_reset;
+ 
++/* Evariops 0263 */
++static void
++nvme_ctrlr_learn_target(struct nvme_ctrlr *nvme_ctrlr)
++{
++	const struct spdk_nvme_ctrlr_data *cdata = spdk_nvme_ctrlr_get_data(nvme_ctrlr->ctrlr);
++	const struct nvmf_ctrlr_instance *instance = nvmf_ctrlr_instance_get(cdata->vs);
++
++	if (instance != NULL) {
++		nvme_ctrlr->target_boot_id = instance->boot_id;
++	} else {
++		spdk_uuid_set_null(&nvme_ctrlr->target_boot_id);
++	}
++	nvme_ctrlr->target_has_cache = cdata->vwc.present;
++}
++
++/* Evariops 0263: a target whose machine lost its power lost the writes that were in the volatile cache
++ * of its disks. They were acknowledged, and nobody sends them again: its disks are not those that
++ * were connected. A target restarted alone has them still. */
++static bool
++nvme_ctrlr_target_lost_cache(struct nvme_ctrlr *nvme_ctrlr)
++{
++	struct spdk_uuid boot_id = nvme_ctrlr->target_boot_id;
++	bool had_cache = nvme_ctrlr->target_has_cache;
++
++	nvme_ctrlr_learn_target(nvme_ctrlr);
++
++	return (had_cache || nvme_ctrlr->target_has_cache) && !spdk_uuid_is_null(&boot_id) &&
++	       spdk_uuid_compare(&boot_id, &nvme_ctrlr->target_boot_id) != 0;
++}
++
+ static _bdev_nvme_op_after_reset
+ bdev_nvme_check_op_after_reset(struct nvme_ctrlr *nvme_ctrlr, bool success,
+ 			       bool pending_failover)
+ {
+-	if (success || nvme_ctrlr->opts.reconnect_delay_sec == 0) {
++	if (nvme_ctrlr->target_lost_cache) {
++		return OP_DESTRUCT;
++	} else if (success || nvme_ctrlr->opts.reconnect_delay_sec == 0) {
+ 		if (pending_failover) {
+ 			/* This is a fix for a race condition that failover was lost
+ 			 * if fabric connect command got timeout while ctrlr was being
+@@ -2544,7 +2577,8 @@ bdev_nvme_reset_ctrlr_complete(struct nvme_ctrlr *nvme_ctrlr, bool success)
+ 		/* Connecting the active trid failed. Set the next alternate trid to the
+ 		 * active trid if it exists.
+ 		 */
+-		if (bdev_nvme_failover_trid(nvme_ctrlr, false, false)) {
++		if (!nvme_ctrlr->target_lost_cache &&
++		    bdev_nvme_failover_trid(nvme_ctrlr, false, false)) {
+ 			/* The next alternate trid exists and is ready to try. Try it now. */
+ 			NVME_CTRLR_INFOLOG(nvme_ctrlr, "Try the next alternate trid now.\n");
+ 			nvme_ctrlr_disconnect(nvme_ctrlr, bdev_nvme_reconnect_ctrlr);
+@@ -2759,7 +2793,14 @@ bdev_nvme_reconnect_ctrlr_poll(void *arg)
+ 	}
+ 
+ 	spdk_poller_unregister(&nvme_ctrlr->reset_detach_poller);
+-	if (rc == 0) {
++	if (rc == 0 && nvme_ctrlr_target_lost_cache(nvme_ctrlr)) {
++		/* No I/O goes there, not even a flush, which would tell that they are safe. The
++		 * controller goes as at the end of ctrlr_loss_timeout_sec. */
++		NVME_CTRLR_ERRLOG(nvme_ctrlr, "the machine of the target has rebooted: writes that were in "
++				  "a volatile cache are lost. The controller is deleted.\n");
++		nvme_ctrlr->target_lost_cache = true;
++		bdev_nvme_reset_ctrlr_complete(nvme_ctrlr, false);
++	} else if (rc == 0) {
+ 		NVME_CTRLR_INFOLOG(nvme_ctrlr, "ctrlr was connected. Create qpairs.\n");
+ 		nvme_ctrlr_rescan_namespaces(nvme_ctrlr);
+ 
+@@ -6285,6 +6326,7 @@ nvme_ctrlr_create(struct spdk_nvme_ctrlr *ctrlr,
+ 	nvme_ctrlr->ctrlr = ctrlr;
+ 	nvme_ctrlr->ref = 1;
+ 	nvme_ctrlr->ref_by[NVME_CTRLR_REF_BASE] = 1;
++	nvme_ctrlr_learn_target(nvme_ctrlr);
+ 
+ 	domains_count = spdk_nvme_ctrlr_get_memory_domains(ctrlr, domains, SPDK_COUNTOF(domains));
+ 	if (domains_count > 0) {
+diff --git a/module/bdev/nvme/bdev_nvme.h b/module/bdev/nvme/bdev_nvme.h
+index 9801fc4..bdd21bd 100644
+--- a/module/bdev/nvme/bdev_nvme.h
++++ b/module/bdev/nvme/bdev_nvme.h
+@@ -163,9 +163,16 @@ struct nvme_ctrlr {
+ 	uint32_t				io_path_cache_clearing : 1;
+ 	uint32_t				dont_retry : 1;
+ 	uint32_t				disabled : 1;
++	/* Evariops 0263: what the target said when it was connected: it has a volatile write cache;
++	 * and that its machine has rebooted since, without what was in that cache. */
++	uint32_t				target_has_cache : 1;
++	uint32_t				target_lost_cache : 1;
+ 
+ 	struct spdk_bdev_nvme_ctrlr_opts	opts;
+ 
++	/* Evariops 0263: of the machine that the target runs on, null if it does not tell. */
++	struct spdk_uuid			target_boot_id;
++
+ 	RB_HEAD(nvme_ns_tree, nvme_ns)		namespaces;
+ 
+ 	struct spdk_opal_dev			*opal_dev;
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index 111b61d..ebebec1 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -5824,6 +5824,115 @@ test_retry_io_if_ctrlr_is_resetting(void)
+ 	g_opts.bdev_retry_count = 0;
+ }
+ 
++/* What Identify Controller says of the machine of the target: the number of its boot, or 0 for a
++ * target that says nothing. */
++static void
++ut_identify_boot(struct spdk_nvme_ctrlr *ctrlr, uint8_t boot, bool vwc)
++{
++	struct {
++		char			magic[8];
++		struct spdk_uuid	id;
++		struct spdk_uuid	boot_id;
++	} *instance = (void *)ctrlr->cdata.vs;
++
++	memset(ctrlr->cdata.vs, 0, sizeof(ctrlr->cdata.vs));
++	if (boot != 0) {
++		memcpy(instance->magic, "Evariops", 8);
++		spdk_uuid_generate(&instance->id);
++		instance->boot_id.u.raw[3] = boot;
++	}
++	ctrlr->cdata.vwc.present = vwc;
++}
++
++static void
++ut_reset_done(void *cb_arg, int rc)
++{
++	*(int *)cb_arg = rc;
++}
++
++/* Evariops 0263: a target that comes back after its machine rebooted has lost what was in the volatile
++ * cache of its disks. */
++static void
++test_target_rebooted(void)
++{
++	const struct {
++		uint8_t	boot[2];
++		bool	vwc[2];
++		bool	goes;
++	} cases[] = {
++		{ { 1, 1 }, { true, true }, false },	/* the process was restarted, or the network cut */
++		{ { 1, 2 }, { false, false }, false },	/* nothing to lose */
++		{ { 0, 0 }, { true, true }, false },	/* a target that says nothing */
++		{ { 0, 2 }, { true, true }, false },	/* and one that does since */
++		{ { 1, 2 }, { true, true }, true },
++		{ { 1, 2 }, { true, false }, true },	/* its disk is not served yet */
++		{ { 1, 2 }, { false, true }, true },	/* its disk was added since */
++		{ { 1, 0 }, { true, true }, true },
++	};
++	const int32_t loss_timeout_sec[] = { 0, -1, 30 };
++	struct spdk_nvme_transport_id trid = {}, trid2 = {};
++	struct spdk_nvme_ctrlr ctrlr;
++	struct nvme_ctrlr *nvme_ctrlr;
++	struct nvme_path_id *path;
++	struct spdk_io_channel *ch;
++	struct nvme_ctrlr_channel *ctrlr_ch;
++	uint32_t i, j;
++	int rc;
++
++	ut_init_trid(&trid);
++	ut_init_trid2(&trid2);
++	set_thread(0);
++
++	for (i = 0; i < SPDK_COUNTOF(cases) * SPDK_COUNTOF(loss_timeout_sec); i++) {
++		j = i / SPDK_COUNTOF(loss_timeout_sec);
++		memset(&ctrlr, 0, sizeof(ctrlr));
++		TAILQ_INIT(&ctrlr.active_io_qpairs);
++		ut_identify_boot(&ctrlr, cases[j].boot[0], cases[j].vwc[0]);
++		CU_ASSERT(nvme_ctrlr_create(&ctrlr, "nvme0", &trid, NULL) == 0);
++		nvme_ctrlr = nvme_ctrlr_get_by_name("nvme0");
++		SPDK_CU_ASSERT_FATAL(nvme_ctrlr != NULL);
++		nvme_ctrlr->opts.ctrlr_loss_timeout_sec = loss_timeout_sec[i % SPDK_COUNTOF(loss_timeout_sec)];
++		nvme_ctrlr->opts.reconnect_delay_sec = nvme_ctrlr->opts.ctrlr_loss_timeout_sec != 0;
++		/* Another address of the same target does not help */
++		path = calloc(1, sizeof(*path));
++		SPDK_CU_ASSERT_FATAL(path != NULL);
++		path->trid = trid2;
++		TAILQ_INSERT_TAIL(&nvme_ctrlr->trids, path, link);
++		ch = spdk_get_io_channel(nvme_ctrlr);
++		SPDK_CU_ASSERT_FATAL(ch != NULL);
++		ctrlr_ch = spdk_io_channel_get_ctx(ch);
++
++		ut_identify_boot(&ctrlr, cases[j].boot[1], cases[j].vwc[1]);
++		rc = 1;
++		nvme_ctrlr_op(nvme_ctrlr, NVME_CTRLR_OP_RESET, ut_reset_done, &rc);
++		poll_threads();
++		spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
++		poll_threads();
++
++		CU_ASSERT(nvme_ctrlr->resetting == false);
++		CU_ASSERT(nvme_ctrlr->destruct == cases[j].goes);
++		CU_ASSERT((ctrlr_ch->qpair->qpair == NULL) == cases[j].goes);
++		CU_ASSERT(nvme_ctrlr->active_path_id != path);
++		CU_ASSERT(rc == (cases[j].goes ? -1 : 0));
++
++		/* Once it goes on, that boot is the one to compare with */
++		if (!cases[j].goes) {
++			rc = 1;
++			nvme_ctrlr_op(nvme_ctrlr, NVME_CTRLR_OP_RESET, ut_reset_done, &rc);
++			poll_threads();
++			spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
++			poll_threads();
++			CU_ASSERT(rc == 0);
++			CU_ASSERT(nvme_ctrlr->destruct == false);
++			CU_ASSERT(spdk_bdev_nvme_delete("nvme0", &g_any_path, NULL, NULL) == 0);
++		}
++
++		spdk_put_io_channel(ch);
++		ut_complete_async_delete();
++		CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
++	}
++}
++
+ static void
+ test_reconnect_ctrlr(void)
+ {
+@@ -9208,6 +9317,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_check_io_error_resiliency_params);
+ 	CU_ADD_TEST(suite, test_retry_io_if_ctrlr_is_resetting);
+ 	CU_ADD_TEST(suite, test_reconnect_ctrlr);
++	CU_ADD_TEST(suite, test_target_rebooted);
+ 	CU_ADD_TEST(suite, test_retry_failover_ctrlr);
+ 	CU_ADD_TEST(suite, test_fail_path);
+ 	CU_ADD_TEST(suite, test_nvme_ns_cmp);
+diff --git a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+index f9ade27..09d68b0 100644
+--- a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
++++ b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+@@ -1116,6 +1116,8 @@ test_connect_after_closing(void)
+ 	struct spdk_io_channel *ch, *other_ch;
+ 	struct spdk_nvmf_fabric_connect_data data = { .cntlid = 0xFFFF };
+ 	struct spdk_nvme_ctrlr_data cdata = {};
++	char boot_id[SPDK_UUID_STRING_LEN], told[SPDK_UUID_STRING_LEN];
++	FILE *file;
+ 	union nvmf_h2c_msg cmd = {};
+ 	union nvmf_c2h_msg rsp = {};
+ 	union nvmf_h2c_msg old_cmd = {};
+@@ -1269,6 +1271,13 @@ test_connect_after_closing(void)
+ 		  SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE);
+ 	CU_ASSERT(memcmp(cdata.vs, "Evariops", 8) == 0);
+ 	CU_ASSERT(!spdk_mem_all_zero(cdata.vs + 8, 16));
++	/* Evariops 0263: and the boot of this machine */
++	file = fopen("/proc/sys/kernel/random/boot_id", "r");
++	SPDK_CU_ASSERT_FATAL(file != NULL);
++	CU_ASSERT(fgets(boot_id, sizeof(boot_id), file) != NULL);
++	fclose(file);
++	spdk_uuid_fmt_lower(told, sizeof(told), (struct spdk_uuid *)(cdata.vs + 24));
++	CU_ASSERT_STRING_EQUAL(told, boot_id);
+ 	memcpy(&old_ctrlr.instance, cdata.vs, sizeof(old_ctrlr.instance));
+ 	nvmf_ctrlr_cleanup(qpair.ctrlr);
+ 	old.state = SPDK_NVMF_QPAIR_ENABLED;

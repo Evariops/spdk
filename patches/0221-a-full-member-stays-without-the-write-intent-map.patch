@@ -1,0 +1,130 @@
+diff --git a/module/bdev/raid/bdev_raid_sb.c b/module/bdev/raid/bdev_raid_sb.c
+index db191cc..154a992 100644
+--- a/module/bdev/raid/bdev_raid_sb.c
++++ b/module/bdev/raid/bdev_raid_sb.c
+@@ -7,6 +7,7 @@
+ #include "spdk/crc32.h"
+ #include "spdk/env.h"
+ #include "spdk/log.h"
++#include "spdk/nvme_spec.h"
+ #include "spdk/string.h"
+ #include "spdk/util.h"
+ 
+@@ -44,6 +45,8 @@ struct raid_bdev_write_sb_ctx {
+ 	void *map_buf;
+ 	uint64_t map_offset;
+ 	uint64_t map_blocks;
++	/* Evariops 0221: the members that have no room for it */
++	uint8_t num_full;
+ 	struct spdk_bdev_io_wait_entry wait_entry;
+ 	/* Evariops 0098: by slot, how the member took the superblock */
+ 	struct raid_bdev_write_sb_member {
+@@ -460,7 +463,7 @@ raid_bdev_write_sb_step(struct raid_bdev_write_sb_ctx *ctx, enum raid_bdev_write
+ 	for (i = 0; i < ctx->raid_bdev->num_base_bdevs; i++) {
+ 		ctx->members[i].ctx = ctx;
+ 		ctx->members[i].taken = false;
+-		/* one that failed to take the map, to flush its content, or the write, is asked no more */
++		/* one that failed to take the map or the write, or to flush, is asked no more */
+ 		ctx->members[i].failed &= step > RAID_BDEV_WRITE_SB_GIVE_MAP_0;
+ 	}
+ 	ctx->step = step;
+@@ -508,7 +511,8 @@ raid_bdev_write_sb_end(struct raid_bdev_write_sb_ctx *ctx)
+ {
+ 	bool taken = raid_bdev_write_sb_is_taken(ctx);
+ 
+-	if (taken && !ctx->clear && ctx->raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE) {
++	if (taken && !ctx->clear && ctx->status != -ENOSPC &&
++	    ctx->raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE) {
+ 		raid_bdev_write_sb_fail_members(ctx);
+ 		if (ctx->status != 0 && ctx->map) {
+ 			return -EAGAIN;
+@@ -544,6 +548,10 @@ raid_bdev_write_sb_base_bdev_done(int status, struct raid_bdev_write_sb_ctx *ctx
+ 			raid_bdev_wib_loaded(raid_bdev, ctx->status);
+ 			ctx->status = 0;
+ 		}
++		if (ctx->status == 0 && ctx->num_full > 1) {
++			/* Evariops 0221: a crash may leave these two only, and neither would tell */
++			ctx->status = -ENOSPC;
++		}
+ 		if (ctx->status == 0 && !ctx->drain && ctx->step != ctx->last_step) {
+ 			raid_bdev_write_sb_step(ctx, ctx->step + 1);
+ 			return;
+@@ -590,9 +598,18 @@ raid_bdev_write_superblock_cb(struct spdk_bdev_io *bdev_io, bool success, void *
+ {
+ 	struct raid_bdev_write_sb_member *member = cb_arg;
+ 	struct raid_bdev_write_sb_ctx *ctx = member->ctx;
+-	int status = 0;
+-
+-	if (!success) {
++	int status = 0, sct = 0, sc = 0;
++	uint32_t cdw0;
++
++	if (!success && ctx->map) {
++		spdk_bdev_io_get_nvme_status(bdev_io, &cdw0, &sct, &sc);
++	}
++	if (sct == SPDK_NVME_SCT_GENERIC && sc == SPDK_NVME_SC_CAPACITY_EXCEEDED) {
++		/* Evariops 0221: as 0009 has it for the data, a thin member that is full is no failed
++		 * one. One that joins has its map to come, or does not join. */
++		ctx->num_full += ctx->raid_bdev->base_bdev_info[member - ctx->members].map_due ? 0 : 1;
++		success = true;
++	} else if (!success) {
+ 		SPDK_ERRLOG("Failed to %s %s on bdev %s\n",
+ 			    ctx->step == RAID_BDEV_WRITE_SB_READ_MAP ? "read the write-intent map with the" :
+ 			    ctx->step < RAID_BDEV_WRITE_SB_FLUSH_CONTENT ? "save the write-intent map with the" :
+diff --git a/module/bdev/raid/bdev_raid_wib.c b/module/bdev/raid/bdev_raid_wib.c
+index a4188ae..c9910d5 100644
+--- a/module/bdev/raid/bdev_raid_wib.c
++++ b/module/bdev/raid/bdev_raid_wib.c
+@@ -68,8 +68,8 @@ struct raid_bdev_wib {
+ 	/* the map is being written or a period ends, and it is to be written again after that */
+ 	bool			busy;
+ 	bool			again;
+-	/* no member took the map */
+-	bool			failed;
++	/* why the members did not take the map, 0 if they did */
++	int			refused;
+ 	/* the members have bits that nothing needs any more */
+ 	bool			stale;
+ 	bool			closing;
+@@ -190,7 +190,9 @@ raid_wib_release_writes(struct spdk_io_channel_iter *i)
+ 	ch->held = NULL;
+ 	while ((raid_io = next) != NULL) {
+ 		next = raid_io->held_next;
+-		if (wib->failed) {
++		if (wib->refused != 0) {
++			/* Evariops 0221: the host is told so, as for want of room for its data */
++			raid_io->enospc = wib->refused == -ENOSPC;
+ 			raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_FAILED);
+ 		} else if (raid_wib_covers(wib, raid_io)) {
+ 			raid_bdev_submit_held_write(raid_io);
+@@ -237,8 +239,15 @@ raid_wib_written(int status, struct raid_bdev *raid_bdev, void *ctx)
+ 		return;
+ 	}
+ 
+-	wib->failed = status != 0;
+-	if (status == 0) {
++	if (status == -ENOSPC && wib->refused != status) {
++		SPDK_ERRLOG("raid bdev '%s': its members have no room for the write-intent map: writes "
++			    "are refused where none was lately\n", raid_bdev->bdev.name);
++	}
++	wib->refused = status;
++	if (status != 0) {
++		/* Evariops 0221: the next goes over this one, not over the last that they all have */
++		wib->seq_number--;
++	} else {
+ 		wib->stale = false;
+ 		for (i = 0; i < wib->num_words; i++) {
+ 			__atomic_store_n(&wib->on_disk[i], wib->map->regions[i], __ATOMIC_RELAXED);
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c b/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
+index ddfb61c..63b59de 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
+@@ -16,6 +16,8 @@ DEFINE_STUB(raid_bdev_wib_get_load_buf, void *, (struct raid_bdev *raid_bdev), N
+ DEFINE_STUB(raid_bdev_wib_get_join_map, void *, (struct raid_bdev *raid_bdev, uint64_t *num_blocks),
+ 	    NULL);
+ DEFINE_STUB_V(raid_bdev_wib_loaded, (struct raid_bdev *raid_bdev, int status));
++DEFINE_STUB_V(spdk_bdev_io_get_nvme_status, (const struct spdk_bdev_io *bdev_io, uint32_t *cdw0,
++		int *sct, int *sc));
+ DEFINE_STUB(spdk_bdev_read_blocks, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+ 		void *buf, uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
+ 		void *cb_arg), 0);

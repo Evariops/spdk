@@ -1,0 +1,578 @@
+diff --git a/include/spdk_internal/nvmf_instance.h b/include/spdk_internal/nvmf_instance.h
+new file mode 100644
+index 0000000..7c06953
+--- /dev/null
++++ b/include/spdk_internal/nvmf_instance.h
+@@ -0,0 +1,40 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (c) 2026 Evariops.
++ */
++
++#ifndef SPDK_INTERNAL_NVMF_INSTANCE_H
++#define SPDK_INTERNAL_NVMF_INSTANCE_H
++
++#include "spdk/stdinc.h"
++#include "spdk/nvme_spec.h"
++#include "spdk/nvmf_spec.h"
++#include "spdk/util.h"
++#include "spdk/uuid.h"
++
++#define NVMF_CTRLR_INSTANCE_MAGIC "Evariops"
++
++/* Evariops 0262: which controller this one is. The NVMe-oF target gives it in the vendor specific
++ * bytes of Identify Controller. The host gives it back in reserved bytes of the Connect that
++ * replaces the controller, and only to a target that gave it one. Others see zeroes, as before. */
++struct nvmf_ctrlr_instance {
++	char			magic[8];
++	struct spdk_uuid	id;
++};
++
++SPDK_STATIC_ASSERT(sizeof(struct nvmf_ctrlr_instance) <=
++		   SPDK_SIZEOF_MEMBER(struct spdk_nvme_ctrlr_data, vs), "Does not fit in Identify");
++SPDK_STATIC_ASSERT(sizeof(struct nvmf_ctrlr_instance) <=
++		   SPDK_SIZEOF_MEMBER(struct spdk_nvmf_fabric_connect_data, reserved5),
++		   "Does not fit in Connect");
++
++/* The instance in these bytes, or NULL if whoever wrote them does not know of it. */
++static inline const struct nvmf_ctrlr_instance *
++nvmf_ctrlr_instance_get(const uint8_t *bytes)
++{
++	const struct nvmf_ctrlr_instance *instance = (const struct nvmf_ctrlr_instance *)bytes;
++
++	return memcmp(instance->magic, NVMF_CTRLR_INSTANCE_MAGIC, sizeof(instance->magic)) == 0 ?
++	       instance : NULL;
++}
++
++#endif /* SPDK_INTERNAL_NVMF_INSTANCE_H */
+diff --git a/lib/nvme/nvme_ctrlr.c b/lib/nvme/nvme_ctrlr.c
+index 49a4339..8b23460 100644
+--- a/lib/nvme/nvme_ctrlr.c
++++ b/lib/nvme/nvme_ctrlr.c
+@@ -5132,6 +5132,11 @@ nvme_ctrlr_destruct_poll_async(struct spdk_nvme_ctrlr *ctrlr,
+ 		/* Destruct ctrlr forcefully for any other error. */
+ 	}
+ 
++	/* Evariops 0262: its target may still have writes of it. */
++	if (ctx->csts.bits.shst != SPDK_NVME_SHST_COMPLETE && spdk_nvme_ctrlr_is_fabrics(ctrlr)) {
++		nvme_fabric_ctrlr_left(ctrlr);
++	}
++
+ 	if (ctx->cb_fn) {
+ 		ctx->cb_fn(ctrlr);
+ 	}
+diff --git a/lib/nvme/nvme_fabric.c b/lib/nvme/nvme_fabric.c
+index 3800df6..67443ff 100644
+--- a/lib/nvme/nvme_fabric.c
++++ b/lib/nvme/nvme_fabric.c
+@@ -12,6 +12,7 @@
+ 
+ #include "spdk/endian.h"
+ #include "spdk/string.h"
++#include "spdk_internal/nvmf_instance.h"
+ 
+ struct nvme_fabric_prop_ctx {
+ 	uint64_t		value;
+@@ -493,6 +494,90 @@ nvme_fabric_ctrlr_discover(struct spdk_nvme_ctrlr *ctrlr,
+ 	return 0;
+ }
+ 
++/* Evariops 0262: a controller that was destroyed here, while its target may not know it. */
++struct nvme_fabric_left_ctrlr {
++	struct spdk_nvme_transport_id		trid;
++	char					hostnqn[SPDK_NVMF_NQN_MAX_LEN + 1];
++	struct nvmf_ctrlr_instance		instance;
++	TAILQ_ENTRY(nvme_fabric_left_ctrlr)	link;
++};
++
++/* The last ones, 800 KiB at most. Controllers come and go on several threads. */
++#define NVME_FABRIC_MAX_LEFT_CTRLRS 1024
++
++static pthread_mutex_t g_left_ctrlrs_mutex = PTHREAD_MUTEX_INITIALIZER;
++static TAILQ_HEAD(, nvme_fabric_left_ctrlr) g_left_ctrlrs = TAILQ_HEAD_INITIALIZER(g_left_ctrlrs);
++static uint32_t g_num_left_ctrlrs;
++
++static struct nvme_fabric_left_ctrlr *
++nvme_fabric_find_left_ctrlr(const struct spdk_nvme_ctrlr *ctrlr)
++{
++	struct nvme_fabric_left_ctrlr *left;
++
++	TAILQ_FOREACH(left, &g_left_ctrlrs, link) {
++		if (spdk_nvme_transport_id_compare(&left->trid, &ctrlr->trid) == 0 &&
++		    strcmp(left->hostnqn, ctrlr->opts.hostnqn) == 0) {
++			return left;
++		}
++	}
++
++	return NULL;
++}
++
++void
++nvme_fabric_ctrlr_left(const struct spdk_nvme_ctrlr *ctrlr)
++{
++	const struct nvmf_ctrlr_instance *instance = nvmf_ctrlr_instance_get(ctrlr->cdata.vs);
++	struct nvme_fabric_left_ctrlr *left;
++
++	if (instance == NULL) {
++		return;
++	}
++
++	pthread_mutex_lock(&g_left_ctrlrs_mutex);
++	left = nvme_fabric_find_left_ctrlr(ctrlr);
++	if (left == NULL && g_num_left_ctrlrs == NVME_FABRIC_MAX_LEFT_CTRLRS) {
++		left = TAILQ_FIRST(&g_left_ctrlrs);
++	}
++	if (left != NULL) {
++		TAILQ_REMOVE(&g_left_ctrlrs, left, link);
++	} else {
++		left = calloc(1, sizeof(*left));
++		if (left == NULL) {
++			pthread_mutex_unlock(&g_left_ctrlrs_mutex);
++			NVME_CTRLR_ERRLOG(ctrlr, "no memory to name this controller to its target later\n");
++			return;
++		}
++		g_num_left_ctrlrs++;
++	}
++	left->trid = ctrlr->trid;
++	snprintf(left->hostnqn, sizeof(left->hostnqn), "%s", ctrlr->opts.hostnqn);
++	left->instance = *instance;
++	TAILQ_INSERT_TAIL(&g_left_ctrlrs, left, link);
++	pthread_mutex_unlock(&g_left_ctrlrs_mutex);
++}
++
++/* Evariops 0262: the target ends the controller that this Connect replaces, and accepts the new one
++ * once the I/O of the old one has ended: none of its writes lands after a write of the new one. */
++static void
++nvme_fabric_name_replaced_ctrlr(const struct spdk_nvme_ctrlr *ctrlr,
++				struct spdk_nvmf_fabric_connect_data *nvmf_data)
++{
++	/* A reconnection still has what the last connection identified. */
++	const struct nvmf_ctrlr_instance *instance = nvmf_ctrlr_instance_get(ctrlr->cdata.vs);
++	struct nvme_fabric_left_ctrlr *left;
++
++	pthread_mutex_lock(&g_left_ctrlrs_mutex);
++	if (instance == NULL) {
++		left = nvme_fabric_find_left_ctrlr(ctrlr);
++		instance = left != NULL ? &left->instance : NULL;
++	}
++	if (instance != NULL) {
++		memcpy(nvmf_data->reserved5, instance, sizeof(*instance));
++	}
++	pthread_mutex_unlock(&g_left_ctrlrs_mutex);
++}
++
+ int
+ nvme_fabric_qpair_connect_async(struct spdk_nvme_qpair *qpair, uint32_t num_entries)
+ {
+@@ -547,6 +632,7 @@ nvme_fabric_qpair_connect_async(struct spdk_nvme_qpair *qpair, uint32_t num_entr
+ 	if (nvme_qpair_is_admin_queue(qpair)) {
+ 		nvmf_data->cntlid = 0xFFFF;
+ 		req->pid = g_spdk_nvme_pid;
++		nvme_fabric_name_replaced_ctrlr(ctrlr, nvmf_data);
+ 	} else {
+ 		nvmf_data->cntlid = ctrlr->cntlid;
+ 	}
+diff --git a/lib/nvme/nvme_internal.h b/lib/nvme/nvme_internal.h
+index 8884112..1ddb6f1 100644
+--- a/lib/nvme/nvme_internal.h
++++ b/lib/nvme/nvme_internal.h
+@@ -1607,6 +1607,7 @@ int	nvme_fabric_ctrlr_get_reg_4_async(struct spdk_nvme_ctrlr *ctrlr, uint32_t of
+ 		spdk_nvme_reg_cb cb_fn, void *cb_arg);
+ int	nvme_fabric_ctrlr_get_reg_8_async(struct spdk_nvme_ctrlr *ctrlr, uint32_t offset,
+ 		spdk_nvme_reg_cb cb_fn, void *cb_arg);
++void	nvme_fabric_ctrlr_left(const struct spdk_nvme_ctrlr *ctrlr);
+ int	nvme_fabric_ctrlr_scan(struct spdk_nvme_probe_ctx *probe_ctx, bool direct_connect);
+ int	nvme_fabric_ctrlr_discover(struct spdk_nvme_ctrlr *ctrlr,
+ 				   struct spdk_nvme_probe_ctx *probe_ctx);
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index 9ad271b..48fdf5b 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -660,6 +660,8 @@ nvmf_ctrlr_create(struct spdk_nvmf_subsystem *subsystem,
+ 
+ 	spdk_uuid_copy(&ctrlr->hostid, (struct spdk_uuid *)connect_data->hostid);
+ 	memcpy(ctrlr->hostnqn, connect_data->hostnqn, SPDK_NVMF_NQN_MAX_LEN);
++	memcpy(ctrlr->instance.magic, NVMF_CTRLR_INSTANCE_MAGIC, sizeof(ctrlr->instance.magic));
++	spdk_uuid_generate(&ctrlr->instance.id);
+ 
+ 	ctrlr->visible_ns = spdk_bit_array_create(subsystem->max_nsid);
+ 	if (!ctrlr->visible_ns) {
+@@ -989,6 +991,8 @@ struct nvmf_connect_wait {
+ 	struct spdk_poller		*poller;
+ 	/* Compared, never read: it may go meanwhile. */
+ 	struct spdk_nvmf_subsystem	*subsystem;
++	/* Evariops 0262: the controller that this Connect replaces, NULL if it names none. */
++	const struct nvmf_ctrlr_instance *replaced;
+ 	uint32_t			num_closing;
+ };
+ 
+@@ -1001,14 +1005,37 @@ nvmf_connected_ctrlr(struct spdk_nvmf_qpair *qpair)
+ 	return req != NULL && nvmf_request_is_fabric_connect(req) ? NULL : qpair->ctrlr;
+ }
+ 
++/* Evariops 0262: the host has left this controller, and nothing may have told the target yet: the
++ * network was cut, or this process was stopped and has the last writes still to read. */
++static bool
++nvmf_connect_replaces(struct nvmf_connect_wait *wait, struct spdk_nvmf_ctrlr *ctrlr)
++{
++	struct spdk_nvmf_fabric_connect_data *data = wait->req->iov[0].iov_base;
++
++	return wait->replaced != NULL &&
++	       spdk_uuid_compare(&wait->replaced->id, &ctrlr->instance.id) == 0 &&
++	       strncmp(data->hostnqn, ctrlr->hostnqn, sizeof(ctrlr->hostnqn)) == 0;
++}
++
+ static void
+ nvmf_connect_count_closing_on_pg(struct spdk_io_channel_iter *i)
+ {
+ 	struct nvmf_connect_wait *wait = spdk_io_channel_iter_get_ctx(i);
+ 	struct spdk_nvmf_poll_group *group = spdk_io_channel_get_ctx(spdk_io_channel_iter_get_channel(i));
+-	struct spdk_nvmf_qpair *qpair;
++	struct spdk_nvmf_qpair *qpair, *tmp;
+ 	struct spdk_nvmf_ctrlr *ctrlr;
+ 
++	TAILQ_FOREACH_SAFE(qpair, &group->qpairs, link, tmp) {
++		ctrlr = nvmf_connected_ctrlr(qpair);
++		if (ctrlr != NULL && spdk_nvmf_qpair_is_active(qpair) &&
++		    nvmf_connect_replaces(wait, ctrlr)) {
++			SPDK_NOTICELOG("Disconnecting qpair %u of host %s from subsystem %s: the host has "
++				       "replaced its controller\n", qpair->qid, ctrlr->hostnqn,
++				       ctrlr->subsys->subnqn);
++			spdk_nvmf_qpair_disconnect(qpair);
++		}
++	}
++
+ 	/* A qpair that is closing stays in its group until the last of its requests has ended. */
+ 	TAILQ_FOREACH(qpair, &group->qpairs, link) {
+ 		ctrlr = nvmf_connected_ctrlr(qpair);
+@@ -1089,6 +1116,7 @@ complete:
+ static int
+ nvmf_ctrlr_create_after_closing(struct spdk_nvmf_subsystem *subsystem, struct spdk_nvmf_request *req)
+ {
++	struct spdk_nvmf_fabric_connect_data *data = req->iov[0].iov_base;
+ 	struct nvmf_connect_wait *wait;
+ 
+ 	wait = calloc(1, sizeof(*wait));
+@@ -1100,6 +1128,7 @@ nvmf_ctrlr_create_after_closing(struct spdk_nvmf_subsystem *subsystem, struct sp
+ 
+ 	wait->req = req;
+ 	wait->subsystem = subsystem;
++	wait->replaced = nvmf_ctrlr_instance_get(data->reserved5);
+ 	nvmf_connect_count_closing(wait);
+ 
+ 	return SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
+@@ -2431,7 +2460,7 @@ nvmf_ctrlr_set_features_number_of_queues(struct spdk_nvmf_request *req)
+ 	return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
+ }
+ 
+-SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_ctrlr) == 5992,
++SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_ctrlr) == 6016,
+ 		   "Please check migration fields that need to be added or not");
+ 
+ static void
+@@ -3574,6 +3603,7 @@ spdk_nvmf_ctrlr_identify_ctrlr(struct spdk_nvmf_ctrlr *ctrlr, struct spdk_nvme_c
+ 		cdata->ieee[0] = ctrlr->cdata.ieee[0];
+ 		cdata->ieee[1] = ctrlr->cdata.ieee[1];
+ 		cdata->ieee[2] = ctrlr->cdata.ieee[2];
++		memcpy(cdata->vs, &ctrlr->instance, sizeof(ctrlr->instance));
+ 
+ 		/*
+ 		 * NVM subsystem fields (reserved for discovery subsystems)
+diff --git a/lib/nvmf/nvmf_internal.h b/lib/nvmf/nvmf_internal.h
+index e4b45a8..84b23d3 100644
+--- a/lib/nvmf/nvmf_internal.h
++++ b/lib/nvmf/nvmf_internal.h
+@@ -23,6 +23,7 @@
+ #include "spdk/thread.h"
+ #include "spdk/tree.h"
+ #include "spdk/bit_array.h"
++#include "spdk_internal/nvmf_instance.h"
+ 
+ /* The spec reserves cntlid values in the range FFF0h to FFFFh. */
+ #define NVMF_MIN_CNTLID 1
+@@ -320,6 +321,8 @@ struct spdk_nvmf_ctrlr {
+ 	/* Host requested SQ flow control disable */
+ 	bool sq_flow_control_disabled;
+ 	struct spdk_uuid  hostid;
++	/* Evariops 0262 */
++	struct nvmf_ctrlr_instance instance;
+ 
+ 	uint32_t association_timeout; /* in milliseconds */
+ 	uint16_t changed_ns_list_count;
+diff --git a/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c b/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
+index 1e287e5..52f87c0 100644
+--- a/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
++++ b/test/unit/lib/nvme/nvme_ctrlr.c/nvme_ctrlr_ut.c
+@@ -61,6 +61,14 @@ DEFINE_STUB(nvme_transport_ctrlr_enable_interrupts, int, (struct spdk_nvme_ctrlr
+ DEFINE_STUB(nvme_qpair_state_string, const char *, (enum nvme_qpair_state state), NULL);
+ DEFINE_STUB_V(nvme_fabric_qpair_auth_cleanup, (struct spdk_nvme_qpair *qpair, int status));
+ 
++static int g_ut_left_ctrlrs;
++
++void
++nvme_fabric_ctrlr_left(const struct spdk_nvme_ctrlr *ctrlr)
++{
++	g_ut_left_ctrlrs++;
++}
++
+ int
+ nvme_get_default_hostnqn(char *buf, int len)
+ {
+@@ -4017,16 +4025,33 @@ test_nvme_ctrlr_destruct_unanswered(void)
+ 		memset(&g_ut_nvme_regs, 0, sizeof(g_ut_nvme_regs));
+ 		SPDK_CU_ASSERT_FATAL(nvme_ctrlr_construct(&ctrlr) == 0);
+ 		g_ut_reg_4_answers = i;
++		ctrlr.trid.trtype = SPDK_NVME_TRANSPORT_TCP;
++		g_ut_left_ctrlrs = 0;
+ 		nvme_ctrlr_destruct_async(&ctrlr, &ctx);
+ 		CU_ASSERT(nvme_ctrlr_destruct_poll_async(&ctrlr, &ctx) == -EAGAIN);
+ 		spdk_delay_us(timeout_us[i] - 1000);
+ 		CU_ASSERT(nvme_ctrlr_destruct_poll_async(&ctrlr, &ctx) == -EAGAIN);
+ 		spdk_delay_us(1000);
+ 		CU_ASSERT(nvme_ctrlr_destruct_poll_async(&ctrlr, &ctx) == 0);
++		/* Evariops 0262: the target may have some of its writes still */
++		CU_ASSERT(g_ut_left_ctrlrs == 1);
+ 	}
+ 	g_ut_reg_4_answers = INT_MAX;
+ }
+ 
++/* Evariops 0262: a target that has shut the controller down has nothing of it left. */
++static void
++test_nvme_ctrlr_destruct_answered(void)
++{
++	DECLARE_AND_CONSTRUCT_CTRLR();
++
++	SPDK_CU_ASSERT_FATAL(nvme_ctrlr_construct(&ctrlr) == 0);
++	ctrlr.trid.trtype = SPDK_NVME_TRANSPORT_TCP;
++	g_ut_left_ctrlrs = 0;
++	nvme_ctrlr_destruct(&ctrlr);
++	CU_ASSERT(g_ut_left_ctrlrs == 0);
++}
++
+ static void
+ test_nvme_numa_id(void)
+ {
+@@ -4150,6 +4175,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_nvme_transport_ctrlr_ready);
+ 	CU_ADD_TEST(suite, test_nvme_ctrlr_disable);
+ 	CU_ADD_TEST(suite, test_nvme_ctrlr_destruct_unanswered);
++	CU_ADD_TEST(suite, test_nvme_ctrlr_destruct_answered);
+ 	CU_ADD_TEST(suite, test_nvme_numa_id);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+diff --git a/test/unit/lib/nvme/nvme_fabric.c/nvme_fabric_ut.c b/test/unit/lib/nvme/nvme_fabric.c/nvme_fabric_ut.c
+index 74c1efe..cea4d82 100644
+--- a/test/unit/lib/nvme/nvme_fabric.c/nvme_fabric_ut.c
++++ b/test/unit/lib/nvme/nvme_fabric.c/nvme_fabric_ut.c
+@@ -55,6 +55,13 @@ DEFINE_STUB(nvme_fabric_qpair_authenticate_async, int, (struct spdk_nvme_qpair *
+ DEFINE_STUB(nvme_fabric_qpair_authenticate_poll, int, (struct spdk_nvme_qpair *qpair), 0);
+ DEFINE_STUB(nvme_qpair_state_string, const char *, (enum nvme_qpair_state state), NULL);
+ 
++int
++spdk_nvme_transport_id_compare(const struct spdk_nvme_transport_id *trid1,
++			       const struct spdk_nvme_transport_id *trid2)
++{
++	return strcmp(trid1->subnqn, trid2->subnqn);
++}
++
+ static struct spdk_nvmf_fabric_connect_data g_nvmf_data;
+ static struct nvme_request *g_request;
+ 
+@@ -417,6 +424,104 @@ test_nvme_fabric_qpair_connect(void)
+ 	CU_ASSERT(rc == -EINVAL);
+ }
+ 
++/* What the Connect of an admin queue names, or NULL. */
++static const struct nvmf_ctrlr_instance *
++connect_names(struct spdk_nvme_ctrlr *ctrlr)
++{
++	struct nvme_request reserved_req = {};
++	struct spdk_nvme_qpair qpair = { .ctrlr = ctrlr, .reserved_req = &reserved_req };
++
++	memset(&g_nvmf_data, 0xff, sizeof(g_nvmf_data));
++	CU_ASSERT(nvme_fabric_qpair_connect(&qpair, 1) == 0);
++	if (nvmf_ctrlr_instance_get(g_nvmf_data.reserved5) == NULL) {
++		CU_ASSERT(spdk_mem_all_zero(g_nvmf_data.reserved5, sizeof(g_nvmf_data.reserved5)));
++	}
++	return nvmf_ctrlr_instance_get(g_nvmf_data.reserved5);
++}
++
++/* Evariops 0262 */
++static void
++test_nvme_fabric_names_replaced_ctrlr(void)
++{
++	struct spdk_nvme_ctrlr ctrlr = {}, again = {};
++	struct nvmf_ctrlr_instance instance = { .magic = "Evariops" };
++	const struct nvmf_ctrlr_instance *named;
++	struct nvme_request reserved_req = {};
++	struct spdk_nvme_qpair ioq = { .id = 1, .ctrlr = &ctrlr, .reserved_req = &reserved_req };
++	int i;
++
++	spdk_uuid_generate(&instance.id);
++	ctrlr.trid.trtype = SPDK_NVME_TRANSPORT_TCP;
++	snprintf(ctrlr.trid.subnqn, sizeof(ctrlr.trid.subnqn), "nqn.2016-06.io.spdk:subsystem1");
++	snprintf(ctrlr.opts.hostnqn, sizeof(ctrlr.opts.hostnqn), "nqn.2016-06.io.spdk:host1");
++	again.trid = ctrlr.trid;
++	again.opts = ctrlr.opts;
++
++	/* The first connection, then a reconnection to a target that says nothing: zeroes as before */
++	CU_ASSERT(connect_names(&ctrlr) == NULL);
++	memset(ctrlr.cdata.vs, 0x5a, sizeof(ctrlr.cdata.vs));
++	CU_ASSERT(connect_names(&ctrlr) == NULL);
++	nvme_fabric_ctrlr_left(&ctrlr);
++	CU_ASSERT(connect_names(&again) == NULL);
++
++	/* A reconnection names what the last connection identified, on the admin queue */
++	memcpy(ctrlr.cdata.vs, &instance, sizeof(instance));
++	named = connect_names(&ctrlr);
++	SPDK_CU_ASSERT_FATAL(named != NULL);
++	CU_ASSERT(spdk_uuid_compare(&named->id, &instance.id) == 0);
++	CU_ASSERT(nvme_fabric_qpair_connect(&ioq, 1) == 0);
++	CU_ASSERT(nvmf_ctrlr_instance_get(g_nvmf_data.reserved5) == NULL);
++
++	/* Once it is destroyed, the next controller of this host to this subsystem names it, each time
++	 * it has to try */
++	CU_ASSERT(connect_names(&again) == NULL);
++	nvme_fabric_ctrlr_left(&ctrlr);
++	for (i = 0; i < 2; i++) {
++		named = connect_names(&again);
++		SPDK_CU_ASSERT_FATAL(named != NULL);
++		CU_ASSERT(spdk_uuid_compare(&named->id, &instance.id) == 0);
++	}
++	snprintf(again.opts.hostnqn, sizeof(again.opts.hostnqn), "nqn.2016-06.io.spdk:host2");
++	CU_ASSERT(connect_names(&again) == NULL);
++	again.opts = ctrlr.opts;
++	snprintf(again.trid.subnqn, sizeof(again.trid.subnqn), "nqn.2016-06.io.spdk:subsystem2");
++	CU_ASSERT(connect_names(&again) == NULL);
++	again.trid = ctrlr.trid;
++
++	/* The last one counts */
++	spdk_uuid_generate(&instance.id);
++	memcpy(ctrlr.cdata.vs, &instance, sizeof(instance));
++	nvme_fabric_ctrlr_left(&ctrlr);
++	CU_ASSERT(g_num_left_ctrlrs == 1);
++	named = connect_names(&again);
++	SPDK_CU_ASSERT_FATAL(named != NULL);
++	CU_ASSERT(spdk_uuid_compare(&named->id, &instance.id) == 0);
++
++	/* The oldest one goes when there are too many */
++	for (i = 0; i < NVME_FABRIC_MAX_LEFT_CTRLRS - 1; i++) {
++		snprintf(ctrlr.trid.subnqn, sizeof(ctrlr.trid.subnqn), "nqn.2016-06.io.spdk:other%d", i);
++		nvme_fabric_ctrlr_left(&ctrlr);
++	}
++	CU_ASSERT(connect_names(&again) != NULL);
++	snprintf(ctrlr.trid.subnqn, sizeof(ctrlr.trid.subnqn), "nqn.2016-06.io.spdk:other%d", i);
++	nvme_fabric_ctrlr_left(&ctrlr);
++	CU_ASSERT(g_num_left_ctrlrs == NVME_FABRIC_MAX_LEFT_CTRLRS);
++	CU_ASSERT(connect_names(&again) == NULL);
++	again.trid = ctrlr.trid;
++	CU_ASSERT(connect_names(&again) != NULL);
++
++	/* No memory: it is not named, and nothing else changes */
++	snprintf(ctrlr.trid.subnqn, sizeof(ctrlr.trid.subnqn), "nqn.2016-06.io.spdk:last");
++	g_num_left_ctrlrs--;
++	MOCK_SET(calloc, NULL);
++	nvme_fabric_ctrlr_left(&ctrlr);
++	MOCK_CLEAR(calloc);
++	g_num_left_ctrlrs++;
++	CU_ASSERT(connect_names(&again) != NULL);
++	again.trid = ctrlr.trid;
++	CU_ASSERT(connect_names(&again) == NULL);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -431,6 +536,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_nvme_fabric_get_discovery_log_page);
+ 	CU_ADD_TEST(suite, test_nvme_fabric_discover_probe);
+ 	CU_ADD_TEST(suite, test_nvme_fabric_qpair_connect);
++	CU_ADD_TEST(suite, test_nvme_fabric_names_replaced_ctrlr);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();
+diff --git a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+index 41e6b7c..f9ade27 100644
+--- a/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
++++ b/test/unit/lib/nvmf/ctrlr.c/ctrlr_ut.c
+@@ -38,6 +38,9 @@ static struct spdk_bdev_io *zcopy_start_bdev_io_write = (struct spdk_bdev_io *)
+ 		0x8877665544332211UL;
+ static struct spdk_bdev_io *zcopy_start_bdev_io_fail = (struct spdk_bdev_io *) 0xFFFFFFFFFFFFFFFFUL;
+ 
++/* A disconnected qpair has I/O outstanding, and stays for that long */
++static bool g_ut_disconnect_waits;
++
+ DEFINE_STUB(spdk_nvmf_tgt_find_subsystem,
+ 	    struct spdk_nvmf_subsystem *,
+ 	    (struct spdk_nvmf_tgt *tgt, const char *subnqn),
+@@ -242,6 +245,9 @@ nvmf_qpair_set_state(struct spdk_nvmf_qpair *qpair, enum spdk_nvmf_qpair_state s
+ int
+ spdk_nvmf_qpair_disconnect(struct spdk_nvmf_qpair *qpair)
+ {
++	if (g_ut_disconnect_waits) {
++		qpair->state = SPDK_NVMF_QPAIR_DEACTIVATING;
++	}
+ 	return 0;
+ }
+ 
+@@ -1109,6 +1115,7 @@ test_connect_after_closing(void)
+ 	struct spdk_nvmf_poll_group *group, *other_group;
+ 	struct spdk_io_channel *ch, *other_ch;
+ 	struct spdk_nvmf_fabric_connect_data data = { .cntlid = 0xFFFF };
++	struct spdk_nvme_ctrlr_data cdata = {};
+ 	union nvmf_h2c_msg cmd = {};
+ 	union nvmf_c2h_msg rsp = {};
+ 	union nvmf_h2c_msg old_cmd = {};
+@@ -1253,6 +1260,53 @@ test_connect_after_closing(void)
+ 	CU_ASSERT(qpair.ctrlr == NULL);
+ 	sgroup->state = SPDK_NVMF_SUBSYSTEM_ACTIVE;
+ 
++	/* Evariops 0262: a host that names the controller it replaces. That one lives, for the target. */
++	MOCK_SET(spdk_nvmf_tgt_find_subsystem, &subsystem);
++	UT_CONNECT();
++	SPDK_CU_ASSERT_FATAL(qpair.ctrlr != NULL);
++	qpair.ctrlr->admin_qpair = &qpair;
++	CU_ASSERT(spdk_nvmf_ctrlr_identify_ctrlr(qpair.ctrlr, &cdata) ==
++		  SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE);
++	CU_ASSERT(memcmp(cdata.vs, "Evariops", 8) == 0);
++	CU_ASSERT(!spdk_mem_all_zero(cdata.vs + 8, 16));
++	memcpy(&old_ctrlr.instance, cdata.vs, sizeof(old_ctrlr.instance));
++	nvmf_ctrlr_cleanup(qpair.ctrlr);
++	old.state = SPDK_NVMF_QPAIR_ENABLED;
++	TAILQ_INSERT_TAIL(&other_group->qpairs, &old, link);
++	g_ut_disconnect_waits = true;
++
++	/* A new controller has another name. No name, or no magic: nothing is replaced */
++	UT_CONNECT();
++	SPDK_CU_ASSERT_FATAL(qpair.ctrlr != NULL);
++	CU_ASSERT(spdk_uuid_compare(&qpair.ctrlr->instance.id, &old_ctrlr.instance.id) != 0);
++	nvmf_ctrlr_cleanup(qpair.ctrlr);
++	memcpy(data.reserved5 + 8, cdata.vs + 8, 16);
++	UT_CONNECT();
++	SPDK_CU_ASSERT_FATAL(qpair.ctrlr != NULL);
++	nvmf_ctrlr_cleanup(qpair.ctrlr);
++	CU_ASSERT(old.state == SPDK_NVMF_QPAIR_ENABLED);
++
++	/* The controller of another host */
++	memcpy(data.reserved5, cdata.vs, 24);
++	snprintf(data.hostnqn, sizeof(data.hostnqn), "nqn.2016-06.io.spdk:host2");
++	UT_CONNECT();
++	SPDK_CU_ASSERT_FATAL(qpair.ctrlr != NULL);
++	nvmf_ctrlr_cleanup(qpair.ctrlr);
++	CU_ASSERT(old.state == SPDK_NVMF_QPAIR_ENABLED);
++
++	/* Its own: disconnected, and waited for */
++	snprintf(old_ctrlr.hostnqn, sizeof(old_ctrlr.hostnqn), "nqn.2016-06.io.spdk:host2");
++	UT_CONNECT();
++	CU_ASSERT(old.state == SPDK_NVMF_QPAIR_DEACTIVATING);
++	CU_ASSERT(UT_CONNECT_WAITS());
++	TAILQ_REMOVE(&other_group->qpairs, &old, link);
++	spdk_delay_us(UT_CONNECT_WAIT_US);
++	poll_threads();
++	CU_ASSERT(nvme_status_success(&rsp.nvme_cpl.status));
++	SPDK_CU_ASSERT_FATAL(qpair.ctrlr != NULL);
++	nvmf_ctrlr_cleanup(qpair.ctrlr);
++	g_ut_disconnect_waits = false;
++
+ #undef UT_CONNECT_WAITS
+ #undef UT_CONNECT
+ 

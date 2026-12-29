@@ -1,0 +1,217 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index d27fe0e..1b5b2ba 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -98,6 +98,8 @@ struct raid_bdev_process {
+ 	uint64_t			channel_offset;
+ 	struct raid_base_bdev_info	*target;
+ 	int				status;
++	/* Evariops 0213: it is to end, and there was no memory for the quiesce */
++	bool				finish_waits;
+ 	/* Members to remove once it has ended */
+ 	TAILQ_HEAD(, raid_bdev_process_base_bdev_remove_ctx) removals;
+ 	struct raid_process_qos		qos;
+@@ -246,6 +248,12 @@ static void	raid_bdev_examine(struct spdk_bdev *bdev);
+ static int	raid_bdev_init(void);
+ static void	raid_bdev_deconfigure(struct raid_bdev *raid_bdev,
+ 				      raid_bdev_action_cb cb_fn, void *cb_arg);
++static int	raid_bdev_retry(void *ctx);
++
++/* Evariops 0213: what failed and that nobody asks for again is tried again at this pace. Had from
++ * the start, and paused while there is nothing: a retry needs no memory. */
++#define RAID_BDEV_RETRY_PERIOD_US	(1000 * 1000)
++static struct spdk_poller *g_raid_bdev_retry_poller;
+ 
+ static void
+ raid_bdev_ch_process_cleanup(struct raid_bdev_io_channel *raid_ch)
+@@ -586,6 +594,7 @@ raid_bdev_free_base_bdev_resource(struct raid_base_bdev_info *base_info)
+ 	 * inherits the previous incarnation's removal failure. */
+ 	base_info->remove_error = 0;
+ 	base_info->removal_failed = false;
++	base_info->is_unplugged = false;
+ 	if (base_info->missed_write) {
+ 		if (base_info->miss_state != RAID_BASE_BDEV_MISS_RECORDED) {
+ 			__atomic_fetch_sub(&raid_bdev->num_unrecorded_misses, 1, __ATOMIC_ACQ_REL);
+@@ -1916,6 +1925,7 @@ raid_bdev_exit(void)
+ 	TAILQ_FOREACH_SAFE(raid_bdev, &g_raid_bdev_list, global_link, tmp) {
+ 		raid_bdev_cleanup_and_free(raid_bdev);
+ 	}
++	spdk_poller_unregister(&g_raid_bdev_retry_poller);
+ }
+ 
+ static void
+@@ -1985,6 +1995,13 @@ raid_bdev_init(void)
+ {
+ 	g_shutdown_started = false;
+ 
++	g_raid_bdev_retry_poller = SPDK_POLLER_REGISTER(raid_bdev_retry, NULL,
++				   RAID_BDEV_RETRY_PERIOD_US);
++	if (g_raid_bdev_retry_poller == NULL) {
++		return -ENOMEM;
++	}
++	spdk_poller_pause(g_raid_bdev_retry_poller);
++
+ 	return 0;
+ }
+ 
+@@ -2649,6 +2666,17 @@ raid_bdev_find_base_info_by_bdev(struct spdk_bdev *base_bdev)
+ 	return NULL;
+ }
+ 
++/* Evariops 0213: whoever asked for the removal of a member may ask again. Nobody does for one whose
++ * bdev goes, which waits for the raid to close it, nor for one that failed, but the host's next
++ * write. */
++static void
++raid_bdev_removal_failed(struct raid_base_bdev_info *base_info)
++{
++	if (base_info->is_unplugged || base_info->is_failed) {
++		spdk_poller_resume(g_raid_bdev_retry_poller);
++	}
++}
++
+ static void
+ raid_bdev_remove_base_bdev_done(struct raid_base_bdev_info *base_info, int status)
+ {
+@@ -2671,6 +2699,9 @@ raid_bdev_remove_base_bdev_done(struct raid_base_bdev_info *base_info, int statu
+ 		}
+ 	}
+ 
++	if (status != 0) {
++		raid_bdev_removal_failed(base_info);
++	}
+ 	if (remove_cb != NULL) {
+ 		remove_cb(base_info->remove_cb_ctx, status);
+ 	}
+@@ -3199,6 +3230,7 @@ _raid_bdev_remove_base_bdev(struct raid_base_bdev_info *base_info,
+ 		if (ret != 0) {
+ 			base_info->remove_scheduled = false;
+ 			base_info->remove_cb = NULL;
++			raid_bdev_removal_failed(base_info);
+ 		}
+ 	}
+ 
+@@ -3283,11 +3315,22 @@ raid_bdev_fail_base_remove_cb(void *ctx, int status)
+ 		       raid_bdev_base_bdev_slot(base_info), spdk_strerror(-status), status);
+ }
+ 
++static void
++raid_bdev_remove_failed_base_bdev(struct raid_base_bdev_info *base_info)
++{
++	int rc;
++
++	base_info->remove_error = 0;
++	rc = _raid_bdev_remove_base_bdev(base_info, raid_bdev_fail_base_remove_cb, base_info);
++	if (rc != 0) {
++		raid_bdev_fail_base_remove_cb(base_info, rc);
++	}
++}
++
+ static void
+ _raid_bdev_fail_base_bdev(void *ctx)
+ {
+ 	struct raid_base_bdev_info *base_info = ctx;
+-	int rc;
+ 
+ 	/* Evariops 0033: explicit re-entry latch. Re-failing an already-failed member
+ 	 * is allowed for exactly one reason: its previous removal attempt genuinely
+@@ -3296,17 +3339,46 @@ _raid_bdev_fail_base_bdev(void *ctx)
+ 	if (base_info->is_failed && base_info->remove_error == 0) {
+ 		return;
+ 	}
+-	base_info->remove_error = 0;
+ 	__atomic_store_n(&base_info->is_failed, true, __ATOMIC_RELEASE);
+ 	raid_bdev_base_bdev_state_touch(base_info);
+ 
+ 	SPDK_NOTICELOG("Failing base bdev in slot %d ('%s') of raid bdev '%s'\n",
+ 		       raid_bdev_base_bdev_slot(base_info), base_info->name, base_info->raid_bdev->bdev.name);
+ 
+-	rc = _raid_bdev_remove_base_bdev(base_info, raid_bdev_fail_base_remove_cb, base_info);
+-	if (rc != 0) {
+-		raid_bdev_fail_base_remove_cb(base_info, rc);
++	raid_bdev_remove_failed_base_bdev(base_info);
++}
++
++static void _raid_bdev_process_finish(void *ctx);
++
++static int
++raid_bdev_retry(void *ctx)
++{
++	struct raid_bdev *raid_bdev, *tmp;
++	struct raid_base_bdev_info *base_info;
++
++	/* resumed by what fails again */
++	spdk_poller_pause(g_raid_bdev_retry_poller);
++
++	TAILQ_FOREACH_SAFE(raid_bdev, &g_raid_bdev_list, global_link, tmp) {
++		raid_bdev_hold(raid_bdev);
++		if (raid_bdev->process != NULL && raid_bdev->process->finish_waits) {
++			raid_bdev->process->finish_waits = false;
++			_raid_bdev_process_finish(raid_bdev->process);
++		}
++		RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++			if (base_info->desc == NULL || base_info->remove_scheduled) {
++				continue;
++			}
++			if (base_info->is_failed) {
++				raid_bdev_remove_failed_base_bdev(base_info);
++			} else if (base_info->is_unplugged) {
++				_raid_bdev_remove_base_bdev(base_info, NULL, NULL);
++			}
++		}
++		raid_bdev_release(raid_bdev);
+ 	}
++
++	return SPDK_POLLER_BUSY;
+ }
+ 
+ static void
+@@ -3575,10 +3647,15 @@ static void
+ raid_bdev_event_base_bdev(enum spdk_bdev_event_type type, struct spdk_bdev *bdev,
+ 			  void *event_ctx)
+ {
++	struct raid_base_bdev_info *base_info;
+ 	int rc;
+ 
+ 	switch (type) {
+ 	case SPDK_BDEV_EVENT_REMOVE:
++		base_info = raid_bdev_find_base_info_by_bdev(bdev);
++		if (base_info != NULL) {
++			base_info->is_unplugged = true;
++		}
+ 		rc = raid_bdev_remove_base_bdev(bdev, NULL, NULL, NULL);
+ 		if (rc == -EALREADY) {
+ 			/* Evariops 0033: the hot-unplug event and the control plane's own
+@@ -4009,8 +4086,6 @@ raid_bdev_process_resume(void *ctx, int status)
+ 	spdk_thread_send_msg(process->thread, _raid_bdev_process_resume, process);
+ }
+ 
+-static void _raid_bdev_process_finish(void *ctx);
+-
+ static void
+ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ {
+@@ -4020,7 +4095,8 @@ raid_bdev_process_finish_quiesced(void *ctx, int status)
+ 	if (status != 0) {
+ 		/* Evariops 0162: no memory. It is asked for again until there is some: the channels
+ 		 * cannot leave the process under the I/O of the host, and nothing else ends it. */
+-		spdk_thread_send_msg(spdk_thread_get_app_thread(), _raid_bdev_process_finish, process);
++		process->finish_waits = true;
++		spdk_poller_resume(g_raid_bdev_retry_poller);
+ 		return;
+ 	}
+ 
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index b3f7829..8099f43 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -58,6 +58,10 @@ struct raid_base_bdev_info {
+ 	 */
+ 	bool			remove_scheduled;
+ 
++	/* Evariops 0213: its bdev is being unregistered, and waits for the raid to close it. That
++	 * is told once. */
++	bool			is_unplugged;
++
+ 	/* callback for base bdev removal */
+ 	raid_bdev_action_cb	remove_cb;
+ 

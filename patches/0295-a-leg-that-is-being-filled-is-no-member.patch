@@ -1,0 +1,272 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 5732abc..1824e50 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -5714,6 +5714,38 @@ raid_bdev_end_join(struct raid_base_bdev_info *base_info)
+ 	return true;
+ }
+ 
++static void
++raid_bdev_joiner_sb_written(int status, struct raid_bdev *raid_bdev, void *ctx)
++{
++	struct raid_base_bdev_info *base_info = ctx;
++	raid_bdev_action_cb configure_cb = base_info->configure_cb;
++
++	if (raid_bdev_end_join(base_info)) {
++		raid_bdev_release(raid_bdev);
++		return;
++	}
++
++	if (status == 0) {
++		raid_bdev_configure_base_bdev_cont(base_info);
++	} else {
++		SPDK_ERRLOG("bdev '%s' is not rebuilt in raid bdev '%s', it did not take its "
++			    "superblock: %s\n", base_info->name, raid_bdev->bdev.name,
++			    spdk_strerror(-status));
++		base_info->is_process_target = false;
++		base_info->configure_cb = NULL;
++		raid_bdev_free_base_bdev_resource(base_info);
++		if (configure_cb != NULL) {
++			configure_cb(base_info->configure_cb_ctx, status);
++		}
++	}
++	raid_bdev_release(raid_bdev);
++}
++
++/*
++ * Evariops 0295: what is to be filled is told first that it is no member. It may have been one,
++ * whose superblock said so still while its content was replaced: with the raid gone in the middle,
++ * a create took this mixture for a good copy. One that skips its rebuild has the data.
++ */
+ static void
+ _raid_bdev_configure_base_bdev_cont(struct spdk_io_channel_iter *i, int status)
+ {
+@@ -5721,6 +5753,11 @@ _raid_bdev_configure_base_bdev_cont(struct spdk_io_channel_iter *i, int status)
+ 	struct raid_bdev *raid_bdev = base_info->raid_bdev;
+ 
+ 	if (!raid_bdev_end_join(base_info)) {
++		if (raid_bdev->superblock_enabled && !base_info->skip_rebuild) {
++			raid_bdev_write_joiner_superblock(base_info, raid_bdev_joiner_sb_written,
++							  base_info);
++			return;
++		}
+ 		raid_bdev_configure_base_bdev_cont(base_info);
+ 	}
+ 	raid_bdev_release(raid_bdev);
+@@ -6118,6 +6155,7 @@ raid_bdev_read_stamp(const struct raid_bdev_superblock *sb, const struct spdk_uu
+ {
+ 	uint8_t i;
+ 
++	stamp->has_sb = true;
+ 	stamp->stamped = raid_bdev_sb_stamped(sb);
+ 	if (stamp->stamped) {
+ 		spdk_uuid_copy(&stamp->lineage, &sb->lineage);
+@@ -6384,14 +6422,15 @@ raid_bdev_survey(char *const *names, uint8_t num_legs, struct raid_bdev_stamp *s
+  * included, stays out to be rebuilt. When no leg carries a stamp of the lineage
+  * (blank, or stamped before minor 2, whose generations restarted at 0 with each
+  * create), there is nothing to compare: every listed leg is configured, as before,
+- * on the control plane's word.
++ * on the control plane's word. Evariops 0295: but one that its own superblock does not
++ * count in, which a raid was filling.
+  * refused names the leg a refusal is about, num_legs for none. */
+ int
+ raid_bdev_arbitrate(const struct raid_bdev_view *view, const struct raid_bdev_stamp *stamps,
+ 		    uint8_t num_legs, bool *configure, uint64_t *epoch, uint64_t *generation,
+ 		    bool *migrates, uint8_t *refused)
+ {
+-	bool stamped = false, configured = false;
++	bool stamped = false, configured = false, left_out = false;
+ 	uint64_t top_epoch = 0, top = 0, served;
+ 	uint8_t i;
+ 	int rc;
+@@ -6440,7 +6479,13 @@ raid_bdev_arbitrate(const struct raid_bdev_view *view, const struct raid_bdev_st
+ 
+ 	if (!stamped) {
+ 		for (i = 0; i < num_legs; i++) {
+-			configure[i] = true;
++			configure[i] = !stamps[i].has_sb || stamps[i].own_configured;
++			configured |= stamps[i].own_configured;
++			left_out |= !configure[i];
++		}
++		/* a blank leg has nothing of the volume either */
++		if (left_out && !configured) {
++			return -ENODATA;
+ 		}
+ 		*epoch = 0;
+ 		*generation = 0;
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 1414b66..e6eb879 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -523,6 +523,8 @@ struct raid_bdev_stamp {
+ 	struct spdk_uuid	lineage;
+ 	char			owner[RAID_INCARNATION_MAX];
+ 	uint64_t		epoch;
++	/* Evariops 0295: whether it carries one, which then says if it is a member */
++	bool			has_sb;
+ 	/* the leg's own slot in its own superblock */
+ 	bool			own_configured;
+ 	uint64_t		own_generation;
+@@ -552,7 +554,9 @@ int raid_bdev_survey(char *const *names, uint8_t num_legs, struct raid_bdev_stam
+  * leg it is about in *refused (num_legs for none): -EEXIST for a leg of another
+  * lineage, -EBUSY for a leg another owner stamped in the view's epoch or a newer
+  * one, -ESTALE for such a stamp at an epoch other than the one the view restamps,
+- * -ENODATA when no stamped leg holds a configured copy, or a leg's read error. */
++ * -ENODATA when no stamped leg holds a configured copy, or a leg's read error.
++ * Evariops 0295: without any stamp, a leg that its superblock does not count in is not configured
++ * either, nor is a blank one in its place. */
+ int raid_bdev_arbitrate(const struct raid_bdev_view *view, const struct raid_bdev_stamp *stamps,
+ 			uint8_t num_legs, bool *configure, uint64_t *epoch, uint64_t *generation,
+ 			bool *migrates, uint8_t *refused);
+@@ -990,6 +994,9 @@ void raid_bdev_write_superblock_now(struct raid_bdev *raid_bdev, raid_bdev_write
+ 				    void *cb_ctx);
+ void raid_bdev_clear_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb,
+ 				void *cb_ctx);
++/* Evariops 0295: as it stands, durably, to a base bdev that joins and is not counted in */
++void raid_bdev_write_joiner_superblock(struct raid_base_bdev_info *joiner, raid_bdev_write_sb_cb cb,
++				       void *cb_ctx);
+ /* Evariops 0098: flushes a base bdev with a volatile write cache. Returns 0 when cb will be
+  * called, 1 when there is nothing to flush and it will not, a negative errno otherwise. */
+ static inline int
+diff --git a/module/bdev/raid/bdev_raid_sb.c b/module/bdev/raid/bdev_raid_sb.c
+index 27afb53..093002c 100644
+--- a/module/bdev/raid/bdev_raid_sb.c
++++ b/module/bdev/raid/bdev_raid_sb.c
+@@ -36,6 +36,8 @@ struct raid_bdev_write_sb_ctx {
+ 	bool clear;
+ 	/* nothing to write, the turn is all */
+ 	bool drain;
++	/* Evariops 0295: for this one alone, which is not a member yet. NULL for all of them. */
++	const struct raid_base_bdev_info *joiner;
+ 	enum raid_bdev_write_sb_step step;
+ 	enum raid_bdev_write_sb_step last_step;
+ 	int status;
+@@ -514,6 +516,10 @@ raid_bdev_write_sb_end(struct raid_bdev_write_sb_ctx *ctx)
+ {
+ 	bool taken = raid_bdev_write_sb_is_taken(ctx);
+ 
++	if (ctx->joiner != NULL) {
++		return ctx->status;
++	}
++
+ 	if (taken && !ctx->clear && ctx->status != -ENOSPC &&
+ 	    ctx->raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE) {
+ 		raid_bdev_write_sb_fail_members(ctx);
+@@ -640,6 +646,10 @@ raid_bdev_write_sb_skips(const struct raid_bdev_write_sb_ctx *ctx, uint8_t slot)
+ {
+ 	const struct raid_base_bdev_info *base_info = &ctx->raid_bdev->base_bdev_info[slot];
+ 
++	if (ctx->joiner != NULL) {
++		return base_info != ctx->joiner;
++	}
++
+ 	if (ctx->clear || !base_info->is_configured) {
+ 		return !base_info->is_configured;
+ 	}
+@@ -743,7 +753,8 @@ raid_bdev_write_sb_start(struct raid_bdev_write_sb_ctx *ctx)
+ 	uint32_t i;
+ 
+ 	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+-		joins |= !ctx->clear && base_info->is_configured && base_info->map_due;
++		joins |= !ctx->clear && ctx->joiner == NULL && base_info->is_configured &&
++			 base_info->map_due;
+ 	}
+ 	if (joins && !ctx->map && raid_bdev->map_io->started) {
+ 		/* Evariops 0227: the map that goes with this one is not to be mixed up with that */
+@@ -775,7 +786,8 @@ raid_bdev_write_sb_start(struct raid_bdev_write_sb_ctx *ctx)
+ 		raid_bdev_write_sb_base_bdev_done(-EINVAL, ctx);
+ 		return;
+ 	} else {
+-		sb->seq_number++;
++		/* what a member that joins gets is what the others have */
++		sb->seq_number += ctx->joiner == NULL ? 1 : 0;
+ 		raid_bdev_sb_update_crc(sb);
+ 
+ 		if (spdk_bdev_is_md_interleaved(&raid_bdev->bdev)) {
+@@ -788,6 +800,11 @@ raid_bdev_write_sb_start(struct raid_bdev_write_sb_ctx *ctx)
+ 		}
+ 	}
+ 
++	if (ctx->joiner != NULL) {
++		raid_bdev_write_sb_step(ctx, RAID_BDEV_WRITE_SB_WRITE);
++		return;
++	}
++
+ 	ctx->map_buf = ctx->clear ? NULL : raid_bdev_wib_get_load_buf(raid_bdev);
+ 	if (ctx->map_buf != NULL) {
+ 		raid_bdev_write_sb_step(ctx, RAID_BDEV_WRITE_SB_READ_MAP);
+@@ -884,7 +901,8 @@ raid_bdev_submit_map_io(struct raid_bdev *raid_bdev, void *buf, uint64_t offset_
+ 
+ static void
+ raid_bdev_queue_sb_write(struct raid_bdev *raid_bdev, bool clear, bool now,
+-			 raid_bdev_write_sb_cb cb, void *cb_ctx)
++			 const struct raid_base_bdev_info *joiner, raid_bdev_write_sb_cb cb,
++			 void *cb_ctx)
+ {
+ 	struct raid_bdev_write_sb_ctx *ctx;
+ 	int rc;
+@@ -915,6 +933,7 @@ raid_bdev_queue_sb_write(struct raid_bdev *raid_bdev, bool clear, bool now,
+ 	ctx->raid_bdev = raid_bdev;
+ 	ctx->clear = clear;
+ 	ctx->now = now;
++	ctx->joiner = joiner;
+ 	ctx->cb = cb;
+ 	ctx->cb_ctx = cb_ctx;
+ 
+@@ -927,19 +946,27 @@ err:
+ void
+ raid_bdev_write_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx)
+ {
+-	raid_bdev_queue_sb_write(raid_bdev, false, false, cb, cb_ctx);
++	raid_bdev_queue_sb_write(raid_bdev, false, false, NULL, cb, cb_ctx);
++}
++
++void
++raid_bdev_write_joiner_superblock(struct raid_base_bdev_info *joiner, raid_bdev_write_sb_cb cb,
++				  void *cb_ctx)
++{
++	/* it takes nothing from a map under way, which may wait for a slow member */
++	raid_bdev_queue_sb_write(joiner->raid_bdev, false, true, joiner, cb, cb_ctx);
+ }
+ 
+ void
+ raid_bdev_write_superblock_now(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx)
+ {
+-	raid_bdev_queue_sb_write(raid_bdev, false, true, cb, cb_ctx);
++	raid_bdev_queue_sb_write(raid_bdev, false, true, NULL, cb, cb_ctx);
+ }
+ 
+ void
+ raid_bdev_clear_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx)
+ {
+-	raid_bdev_queue_sb_write(raid_bdev, true, false, cb, cb_ctx);
++	raid_bdev_queue_sb_write(raid_bdev, true, false, NULL, cb, cb_ctx);
+ }
+ 
+ SPDK_LOG_REGISTER_COMPONENT(bdev_raid_sb)
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 4e9d22f..90da71d 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -799,6 +799,21 @@ raid_bdev_write_superblock_now(struct raid_bdev *raid_bdev, raid_bdev_write_sb_c
+ 	raid_bdev_write_superblock(raid_bdev, cb, cb_ctx);
+ }
+ 
++void
++raid_bdev_write_joiner_superblock(struct raid_base_bdev_info *joiner, raid_bdev_write_sb_cb cb,
++				  void *cb_ctx)
++{
++	struct ut_leg *leg;
++
++	if (g_ut_sb_writes_land) {
++		leg = ut_leg(spdk_bdev_desc_get_bdev(joiner->desc)->name);
++		leg->sb = ut_sb_alloc();
++		memcpy(leg->sb, joiner->raid_bdev->sb, RAID_BDEV_SB_MAX_LENGTH);
++		leg->later_sb = NULL;
++	}
++	cb(0, joiner->raid_bdev, cb_ctx);
++}
++
+ void
+ raid_bdev_drain_sb_writes(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx)
+ {

@@ -1,0 +1,193 @@
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index ddd29ca..6a8a0ae 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -1053,6 +1053,8 @@ void raid_bdev_wib_resync_ended(struct raid_bdev *raid_bdev, uint32_t membership
+ /* Whether suspect blocks are about to be made alike, or are */
+ bool raid_bdev_wib_resync_is_due(struct raid_bdev *raid_bdev);
+ void raid_bdev_wib_doubt(struct raid_bdev *raid_bdev);
++/* Evariops 0224: a scan of the whole raid found the members alike, all of them or those that are there */
++void raid_bdev_wib_verified(struct raid_bdev *raid_bdev, bool all);
+ /* Evariops 0223: other ranges in place of these, still the caller's, if some blocks are suspect: with
+  * them. In order, none over another. */
+ int raid_bdev_wib_seed_suspects(struct raid_bdev *raid_bdev, struct raid_bdev_seed_range **ranges,
+diff --git a/module/bdev/raid/bdev_raid_verify_ranges.c b/module/bdev/raid/bdev_raid_verify_ranges.c
+index cdae716..393438e 100644
+--- a/module/bdev/raid/bdev_raid_verify_ranges.c
++++ b/module/bdev/raid/bdev_raid_verify_ranges.c
+@@ -17,7 +17,10 @@
+  * (bdev_raid_wib.c). There is nothing to arbitrate there: what differs is of
+  * writes that no host was told are done, and any member's content is as good, as
+  * long as it is the same. raid_bdev_resync has the same pass write back what
+- * differs, read through the raid. */
++ * differs, read through the raid.
++ *
++ * Evariops 0224: that does not hold for a raid1 outside a view, whose regions wait
++ * for the control plane like any other divergence. */
+ 
+ #include "bdev_raid.h"
+ #include "bdev_raid_outcomes.h"
+@@ -185,6 +188,8 @@ raid_verify_complete(struct raid_verify_ctx *c, int rc)
+ 						   c->raid_bdev->verify_clean_doubts,
+ 						   __ATOMIC_RELAXED);
+ 				c->raid_bdev->verify_clean_doubts = 0;
++				raid_bdev_wib_verified(c->raid_bdev, c->num_legs ==
++						       c->raid_bdev->num_base_bdevs);
+ 			}
+ 		}
+ 	}
+diff --git a/module/bdev/raid/bdev_raid_wib.c b/module/bdev/raid/bdev_raid_wib.c
+index e8993e8..648e4a0 100644
+--- a/module/bdev/raid/bdev_raid_wib.c
++++ b/module/bdev/raid/bdev_raid_wib.c
+@@ -38,6 +38,9 @@
+ /* The members that are there are alike: not before another one is */
+ #define RAID_WIB_RETRY_NEVER	UINT32_MAX
+ 
++/* Evariops 0224: no write was answered that a member had missed before the superblocks said so. */
++#define RAID_WIB_F_MISSES_RECORDED	1u
++
+ /* A member has two of them, written in turn: one is whole whatever is cut short. */
+ struct raid_wib_map {
+ 	uint8_t		signature[8];
+@@ -48,7 +51,8 @@ struct raid_wib_map {
+ 	uint64_t	seq_number;
+ 	/* in bytes; the last region goes on to the end of the raid */
+ 	uint64_t	region_size;
+-	uint8_t		reserved[32];
++	uint32_t	flags;
++	uint8_t		reserved[28];
+ 	uint64_t	regions[];
+ };
+ SPDK_STATIC_ASSERT(sizeof(struct raid_wib_map) == 64, "incorrect size");
+@@ -84,8 +88,10 @@ struct raid_bdev_wib {
+ 	/* the members have bits that nothing needs any more */
+ 	bool			stale;
+ 	bool			closing;
+-	/* a raid5f lacked a member while it had suspects */
++	/* what the suspects hold is counted in the content_doubts of the raid */
+ 	bool			doubted;
++	/* Evariops 0224: one of the members may lack a write there that a host was told is done */
++	bool			unrecorded;
+ 	uint64_t		seq_number;
+ 	uint32_t		map_size;
+ 	/* the one written last, or on its way; and the one for a member that joins */
+@@ -276,9 +282,22 @@ raid_wib_wanted(const struct raid_bdev_wib *wib, uint32_t i)
+ 	       __atomic_load_n(&wib->written[1][i], __ATOMIC_RELAXED);
+ }
+ 
++/* Evariops 0224: a mirror outside a view answers a write that a member missed at once, and lists that
++ * member as current until the raid is drained. A parity raid does not answer it for done. */
++static uint32_t
++raid_wib_flags(const struct raid_bdev_wib *wib)
++{
++	const struct raid_bdev *raid_bdev = wib->raid_bdev;
++
++	return !wib->unrecorded && (raid_bdev->level != SPDK_BDEV_RAID_LEVEL_RAID1 ||
++				    !spdk_uuid_is_null(&raid_bdev->lineage)) ?
++	       RAID_WIB_F_MISSES_RECORDED : 0;
++}
++
+ static void
+-raid_wib_seal(struct raid_wib_map *map, uint64_t seq_number)
++raid_wib_seal(struct raid_bdev_wib *wib, struct raid_wib_map *map, uint64_t seq_number)
+ {
++	map->flags = raid_wib_flags(wib);
+ 	map->seq_number = seq_number;
+ 	map->crc = 0;
+ 	map->crc = spdk_crc32c_update(map, map->length, 0);
+@@ -303,7 +322,7 @@ raid_wib_write(struct raid_bdev_wib *wib)
+ 		return;
+ 	}
+ 
+-	raid_wib_seal(map, ++wib->seq_number);
++	raid_wib_seal(wib, map, ++wib->seq_number);
+ 	raid_bdev_submit_map_io(wib->raid_bdev, map,
+ 				(RAID_WIB_OFFSET + (map->seq_number % 2) * RAID_WIB_MAX_SIZE) / blocklen,
+ 				map->length / blocklen, raid_wib_written, wib);
+@@ -321,7 +340,7 @@ raid_bdev_wib_get_join_map(struct raid_bdev *raid_bdev, uint64_t *num_blocks)
+ 	for (i = 0; i < wib->num_words; i++) {
+ 		wib->join_map->regions[i] = wib->map->regions[i] | raid_wib_wanted(wib, i);
+ 	}
+-	raid_wib_seal(wib->join_map, wib->seq_number);
++	raid_wib_seal(wib, wib->join_map, wib->seq_number);
+ 	*num_blocks = wib->join_map->length / raid_bdev->bdev.blocklen;
+ 
+ 	return wib->join_map;
+@@ -389,6 +408,8 @@ raid_wib_end_period(struct raid_bdev_wib *wib)
+ 		}
+ 		__atomic_store_n(&wib->written[period][i], 0, __ATOMIC_RELAXED);
+ 	}
++	/* a raid that joined a view */
++	wib->stale |= wib->map->flags != raid_wib_flags(wib);
+ 	/* before the channels are told, for one that is created meanwhile */
+ 	__atomic_store_n(&wib->period, period, __ATOMIC_RELEASE);
+ 	spdk_for_each_channel(wib->raid_bdev, raid_wib_channel_period_ended, wib,
+@@ -594,6 +615,7 @@ raid_wib_suspect_map(struct raid_bdev_wib *wib, const struct raid_wib_map *map)
+ 				wib->num_suspects++;
+ 			}
+ 		}
++		wib->unrecorded |= !(map->flags & RAID_WIB_F_MISSES_RECORDED);
+ 		wib->stale = true;
+ 	}
+ }
+@@ -644,6 +666,14 @@ raid_bdev_wib_loaded(struct raid_bdev *raid_bdev, int status)
+ 	if (wib->num_suspects == 0) {
+ 		return;
+ 	}
++	if (wib->unrecorded) {
++		SPDK_ERRLOG("raid bdev '%s' stopped with writes under way, outside a view: a member may "
++			    "lack one that a host was told is done, in %" PRIu64 " region(s) of %" PRIu64
++			    " blocks: verify it\n", raid_bdev->bdev.name, wib->num_suspects,
++			    (uint64_t)1 << wib->region_shift);
++		raid_bdev_wib_doubt(raid_bdev);
++		return;
++	}
+ 	SPDK_NOTICELOG("raid bdev '%s' stopped with writes under way: its members may differ in %"
+ 		       PRIu64 " region(s) of %" PRIu64 " blocks, to be made alike\n",
+ 		       raid_bdev->bdev.name, wib->num_suspects, (uint64_t)1 << wib->region_shift);
+@@ -762,6 +792,22 @@ raid_bdev_wib_resynced(struct raid_bdev *raid_bdev, uint64_t offset_blocks, uint
+ 	}
+ }
+ 
++void
++raid_bdev_wib_verified(struct raid_bdev *raid_bdev, bool all)
++{
++	struct raid_bdev_wib *wib = raid_bdev->wib;
++
++	if (wib == NULL || wib->num_suspects == 0) {
++		return;
++	}
++	if (all) {
++		raid_bdev_wib_resynced(raid_bdev, 0, raid_bdev->bdev.blockcnt);
++	}
++	wib->unrecorded = false;
++	wib->doubted = false;
++	wib->stale = true;
++}
++
+ void
+ raid_bdev_wib_resync_skipped(struct raid_bdev *raid_bdev, uint64_t offset_blocks, uint64_t num_blocks)
+ {
+@@ -795,7 +841,8 @@ raid_bdev_wib_resync_is_due(struct raid_bdev *raid_bdev)
+ {
+ 	struct raid_bdev_wib *wib = raid_bdev->wib;
+ 
+-	return wib != NULL && wib->num_suspects != 0 && raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE &&
++	return wib != NULL && wib->num_suspects != 0 && !wib->unrecorded &&
++	       raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE &&
+ 	       (wib->resync_wait == 0 || wib->resync_version != raid_bdev->membership_version);
+ }
+ 
+diff --git a/test/unit/lib/bdev/raid/wib_stubs.h b/test/unit/lib/bdev/raid/wib_stubs.h
+index c8fffef..36d062a 100644
+--- a/test/unit/lib/bdev/raid/wib_stubs.h
++++ b/test/unit/lib/bdev/raid/wib_stubs.h
+@@ -27,6 +27,7 @@ DEFINE_STUB_V(raid_bdev_wib_resync_skipped, (struct raid_bdev *raid_bdev, uint64
+ DEFINE_STUB_V(raid_bdev_wib_resync_ended, (struct raid_bdev *raid_bdev, uint32_t membership_version,
+ 		bool all, int rc));
+ DEFINE_STUB_V(raid_bdev_wib_doubt, (struct raid_bdev *raid_bdev));
++DEFINE_STUB_V(raid_bdev_wib_verified, (struct raid_bdev *raid_bdev, bool all));
+ DEFINE_STUB(raid_bdev_wib_seed_suspects, int, (struct raid_bdev *raid_bdev,
+ 		struct raid_bdev_seed_range **ranges, uint32_t *num_ranges), 0);
+ DEFINE_STUB(raid_bdev_wib_resync_is_due, bool, (struct raid_bdev *raid_bdev), false);

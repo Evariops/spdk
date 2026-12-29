@@ -1,0 +1,65 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 8a161b6..98c61c6 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -1142,21 +1142,16 @@ blob_unfreeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_a
+ 	spdk_for_each_channel(blob->bs, blob_execute_queued_io, ctx, blob_io_cpl);
+ }
+ 
+-static int
++/*
++ * Evariops 0248: the pages change hands, the next persist makes its own list. They were copied, and
++ * without memory for that the list stayed the former one, of pages already given back: the next
++ * persist zeroed them, and gave them back again, though they were another blob's by then.
++ */
++static void
+ blob_mark_clean(struct spdk_blob *blob)
+ {
+-	uint32_t *pages = NULL;
+-
+ 	assert(blob != NULL);
+-
+-	if (blob->active.num_pages) {
+-		assert(blob->active.pages);
+-		pages = calloc(blob->active.num_pages, sizeof(*blob->active.pages));
+-		if (!pages) {
+-			return -ENOMEM;
+-		}
+-		memcpy(pages, blob->active.pages, blob->active.num_pages * sizeof(*blob->active.pages));
+-	}
++	assert(blob->active.num_pages == 0 || blob->active.pages != NULL);
+ 
+ 	free(blob->clean.pages);
+ 
+@@ -1165,7 +1160,7 @@ blob_mark_clean(struct spdk_blob *blob)
+ 	blob->clean.num_allocated_clusters = blob->active.num_allocated_clusters;
+ 	blob->clean.num_pages = blob->active.num_pages;
+ 	blob->clean.pages = blob->active.pages;
+-	blob->active.pages = pages;
++	blob->active.pages = NULL;
+ 
+ 	/* If the metadata was dirtied again while the metadata was being written to disk,
+ 	 *  we do not want to revert the DIRTY state back to CLEAN here.
+@@ -1173,8 +1168,6 @@ blob_mark_clean(struct spdk_blob *blob)
+ 	if (blob->state == SPDK_BLOB_STATE_LOADING) {
+ 		blob->state = SPDK_BLOB_STATE_CLEAN;
+ 	}
+-
+-	return 0;
+ }
+ 
+ static int
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index e412298..799d18a 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -71,7 +71,8 @@ struct spdk_blob_mut_data {
+ 	uint32_t	num_pages;
+ 
+ 	/* Array of page offsets into the metadata region, in
+-	 * the order of the metadata page sequence.
++	 * the order of the metadata page sequence. Evariops 0248: in
++	 * 'active', from the start of a persist until it succeeds.
+ 	 */
+ 	uint32_t	*pages;
+ };

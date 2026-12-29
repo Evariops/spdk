@@ -284,6 +284,10 @@ test_requests_that_make_no_sense(void)
 			rpc_bdev_raid_set_options, "{'process_window_size_kb':0}", -EINVAL,
 			"Invalid argument"
 		},
+		{
+			rpc_bdev_raid_set_options, "{'write_intent_delay_sec':4}", -EINVAL,
+			"Invalid argument"
+		},
 		/* a member of a raid is not to be stamped by hand */
 		{
 			rpc_bdev_raid_clear_superblock, "{'base_bdev':'leg1'}", INTERNAL,

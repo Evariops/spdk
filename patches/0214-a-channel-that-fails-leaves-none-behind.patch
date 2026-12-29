@@ -1,0 +1,15 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 1b5b2ba..fa52976 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -399,6 +399,10 @@ raid_bdev_create_cb(void *io_device, void *ctx_buf)
+ 
+ 	return 0;
+ err:
++	if (raid_ch->module_channel != NULL) {
++		/* Evariops 0214: the module could not stop, nor the raid be deleted */
++		spdk_put_io_channel(raid_ch->module_channel);
++	}
+ 	for (i = 0; i < raid_bdev->num_base_bdevs; i++) {
+ 		if (raid_ch->base_channel[i] != NULL) {
+ 			spdk_put_io_channel(raid_ch->base_channel[i]);

@@ -74,7 +74,7 @@ host_write(uint64_t lba, uint64_t n, uint8_t c)
 	return host_io(SPDK_BDEV_IO_TYPE_WRITE, lba, n, c);
 }
 
-/* These blocks hold what the host may read there. */
+/* These blocks hold what the host may read there. Nothing is told of those that are nowhere. */
 static bool
 as_wanted(const uint8_t *data, const char *where)
 {
@@ -83,8 +83,10 @@ as_wanted(const uint8_t *data, const char *where)
 	for (lba = 0; lba < DATA; lba++, data += UT_BLOCKLEN) {
 		if (memcmp(data, data + 1, UT_BLOCKLEN - 1) != 0 ||
 		    !(g_want[lba] & FILL(data[0]))) {
-			printf("\n  block %" PRIu64 " of %s: %02x, wanted %04x\n", lba, where,
-			       data[0], g_want[lba]);
+			if (where != NULL) {
+				printf("\n  block %" PRIu64 " of %s: %02x, wanted %04x\n", lba,
+				       where, data[0], g_want[lba]);
+			}
 			return false;
 		}
 	}

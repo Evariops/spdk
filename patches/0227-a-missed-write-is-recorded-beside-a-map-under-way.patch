@@ -1,0 +1,202 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index ba9776b..6be5339 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3537,7 +3537,7 @@ raid_bdev_record_miss(struct raid_base_bdev_info *base_info)
+ 
+ 	base_info->miss_state = RAID_BASE_BDEV_MISS_RECORDING;
+ 	base_info->miss_num_writers = raid_bdev_num_sb_writers(raid_bdev);
+-	raid_bdev_write_superblock(raid_bdev, raid_bdev_miss_recorded, base_info);
++	raid_bdev_write_superblock_now(raid_bdev, raid_bdev_miss_recorded, base_info);
+ }
+ 
+ static void
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index bdcccc7..ad4f126 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -974,6 +974,11 @@ void raid_bdev_init_superblock(struct raid_bdev *raid_bdev);
+  * to stay. */
+ void raid_bdev_write_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb,
+ 				void *cb_ctx);
++/* Evariops 0227: for a member that missed a write, which hosts are not answered before. It may not
++ * answer the map that it is written either, for seconds on a lost path: this one goes beside. One
++ * that a member leaves with waits, for the member is let go after it. */
++void raid_bdev_write_superblock_now(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb,
++				    void *cb_ctx);
+ void raid_bdev_clear_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb,
+ 				void *cb_ctx);
+ /* Evariops 0098: flushes a base bdev with a volatile write cache. Returns 0 when cb will be
+diff --git a/module/bdev/raid/bdev_raid_sb.c b/module/bdev/raid/bdev_raid_sb.c
+index 154a992..27afb53 100644
+--- a/module/bdev/raid/bdev_raid_sb.c
++++ b/module/bdev/raid/bdev_raid_sb.c
+@@ -29,6 +29,9 @@ struct raid_bdev_write_sb_ctx {
+ 	struct raid_bdev *raid_bdev;
+ 	/* Evariops 0098: the write that waits for this one, NULL for none. */
+ 	struct raid_bdev_write_sb_ctx *next;
++	/* Evariops 0227: it does not wait for a map under way; and under way */
++	bool now;
++	bool started;
+ 	/* zeroes in place of the superblock */
+ 	bool clear;
+ 	/* nothing to write, the turn is all */
+@@ -535,7 +538,7 @@ static void
+ raid_bdev_write_sb_base_bdev_done(int status, struct raid_bdev_write_sb_ctx *ctx)
+ {
+ 	struct raid_bdev *raid_bdev = ctx->raid_bdev;
+-	struct raid_bdev_write_sb_ctx *next;
++	struct raid_bdev_write_sb_ctx *next, **link;
+ 	raid_bdev_write_sb_cb cb = ctx->cb;
+ 	void *cb_ctx = ctx->cb_ctx;
+ 
+@@ -558,21 +561,24 @@ raid_bdev_write_sb_base_bdev_done(int status, struct raid_bdev_write_sb_ctx *ctx
+ 		}
+ 
+ 		status = ctx->drain ? 0 : raid_bdev_write_sb_end(ctx);
+-		next = ctx->next;
+-		raid_bdev->sb_write = next;
++		for (link = &raid_bdev->sb_write; *link != ctx; link = &(*link)->next) {
++		}
++		*link = ctx->next;
++		next = raid_bdev->sb_write;
+ 		if (ctx->drain) {
+ 			/* the raid's, for the next that waits */
+ 			ctx->next = raid_bdev->sb_drains;
+ 			raid_bdev->sb_drains = ctx;
+ 		} else if (ctx->map) {
+ 			ctx->cb = NULL;
++			ctx->started = false;
+ 		} else {
+ 			free(ctx);
+ 		}
+-		/* The raid may be freed here, unless another write waits: whoever asked for that
+-		 * one holds the raid (Evariops 0205), or the bdev layer still has it. */
++		/* The raid may be freed here, unless another write waits or is under way: whoever asked
++		 * for that one holds the raid (Evariops 0205), or the bdev layer still has it. */
+ 		cb(status, raid_bdev, cb_ctx);
+-		if (next != NULL) {
++		if (next != NULL && !next->started) {
+ 			raid_bdev_write_sb_start(next);
+ 		}
+ 	}
+@@ -733,8 +739,18 @@ raid_bdev_write_sb_start(struct raid_bdev_write_sb_ctx *ctx)
+ 	struct raid_bdev_superblock *sb = raid_bdev->sb;
+ 	struct raid_base_bdev_info *base_info;
+ 	void *sb_buf = sb;
++	bool joins = false;
+ 	uint32_t i;
+ 
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		joins |= !ctx->clear && base_info->is_configured && base_info->map_due;
++	}
++	if (joins && !ctx->map && raid_bdev->map_io->started) {
++		/* Evariops 0227: the map that goes with this one is not to be mixed up with that */
++		return;
++	}
++	ctx->started = true;
++
+ 	if (ctx->drain) {
+ 		ctx->remaining = 1;
+ 		raid_bdev_write_sb_base_bdev_done(0, ctx);
+@@ -779,12 +795,10 @@ raid_bdev_write_sb_start(struct raid_bdev_write_sb_ctx *ctx)
+ 	}
+ 	/* Evariops 0220: a superblock that counts a member in is not on it without the map: the raid
+ 	 * may be assembled from members that all joined since the map last changed. */
+-	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+-		if (!ctx->clear && base_info->is_configured && base_info->map_due) {
+-			ctx->map_buf = raid_bdev_wib_get_join_map(raid_bdev, &ctx->map_blocks);
+-			raid_bdev_write_sb_step(ctx, RAID_BDEV_WRITE_SB_GIVE_MAP_0);
+-			return;
+-		}
++	if (joins) {
++		ctx->map_buf = raid_bdev_wib_get_join_map(raid_bdev, &ctx->map_blocks);
++		raid_bdev_write_sb_step(ctx, RAID_BDEV_WRITE_SB_GIVE_MAP_0);
++		return;
+ 	}
+ 	raid_bdev_write_sb_step(ctx, RAID_BDEV_WRITE_SB_FLUSH_CONTENT);
+ }
+@@ -792,18 +806,17 @@ raid_bdev_write_sb_start(struct raid_bdev_write_sb_ctx *ctx)
+ static void
+ raid_bdev_sb_write_take_turn(struct raid_bdev_write_sb_ctx *ctx)
+ {
+-	struct raid_bdev_write_sb_ctx **last = &ctx->raid_bdev->sb_write;
+-
+-	if (*last == NULL) {
+-		*last = ctx;
+-		raid_bdev_write_sb_start(ctx);
+-		return;
+-	}
++	struct raid_bdev *raid_bdev = ctx->raid_bdev;
++	struct raid_bdev_write_sb_ctx **last = &raid_bdev->sb_write;
+ 
+-	while (*last != NULL) {
++	while (*last != NULL && !(ctx->now && (*last)->map && (*last)->started)) {
+ 		last = &(*last)->next;
+ 	}
++	ctx->next = *last;
+ 	*last = ctx;
++	if (raid_bdev->sb_write == ctx) {
++		raid_bdev_write_sb_start(ctx);
++	}
+ }
+ 
+ void
+@@ -870,8 +883,8 @@ raid_bdev_submit_map_io(struct raid_bdev *raid_bdev, void *buf, uint64_t offset_
+ }
+ 
+ static void
+-raid_bdev_queue_sb_write(struct raid_bdev *raid_bdev, bool clear, raid_bdev_write_sb_cb cb,
+-			 void *cb_ctx)
++raid_bdev_queue_sb_write(struct raid_bdev *raid_bdev, bool clear, bool now,
++			 raid_bdev_write_sb_cb cb, void *cb_ctx)
+ {
+ 	struct raid_bdev_write_sb_ctx *ctx;
+ 	int rc;
+@@ -901,6 +914,7 @@ raid_bdev_queue_sb_write(struct raid_bdev *raid_bdev, bool clear, raid_bdev_writ
+ 
+ 	ctx->raid_bdev = raid_bdev;
+ 	ctx->clear = clear;
++	ctx->now = now;
+ 	ctx->cb = cb;
+ 	ctx->cb_ctx = cb_ctx;
+ 
+@@ -913,13 +927,19 @@ err:
+ void
+ raid_bdev_write_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx)
+ {
+-	raid_bdev_queue_sb_write(raid_bdev, false, cb, cb_ctx);
++	raid_bdev_queue_sb_write(raid_bdev, false, false, cb, cb_ctx);
++}
++
++void
++raid_bdev_write_superblock_now(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx)
++{
++	raid_bdev_queue_sb_write(raid_bdev, false, true, cb, cb_ctx);
+ }
+ 
+ void
+ raid_bdev_clear_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx)
+ {
+-	raid_bdev_queue_sb_write(raid_bdev, true, cb, cb_ctx);
++	raid_bdev_queue_sb_write(raid_bdev, true, false, cb, cb_ctx);
+ }
+ 
+ SPDK_LOG_REGISTER_COMPONENT(bdev_raid_sb)
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index ead725a..8f2f4c0 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -777,6 +777,12 @@ raid_bdev_write_superblock(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb
+ 	cb(g_ut_sb_write_status, raid_bdev, cb_ctx);
+ }
+ 
++void
++raid_bdev_write_superblock_now(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx)
++{
++	raid_bdev_write_superblock(raid_bdev, cb, cb_ctx);
++}
++
+ void
+ raid_bdev_drain_sb_writes(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb, void *cb_ctx)
+ {

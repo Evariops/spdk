@@ -1,0 +1,130 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index fa52976..ef25be4 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -249,6 +249,7 @@ static int	raid_bdev_init(void);
+ static void	raid_bdev_deconfigure(struct raid_bdev *raid_bdev,
+ 				      raid_bdev_action_cb cb_fn, void *cb_arg);
+ static int	raid_bdev_retry(void *ctx);
++static void	raid_bdev_resize(struct raid_bdev *raid_bdev);
+ 
+ /* Evariops 0213: what failed and that nobody asks for again is tried again at this pace. Had from
+  * the start, and paused while there is nothing: a retry needs no memory. */
+@@ -2481,6 +2482,10 @@ raid_bdev_configure_cont(struct raid_bdev *raid_bdev)
+ 	SPDK_DEBUGLOG(bdev_raid, "raid bdev is created with name %s, raid_bdev %p\n",
+ 		      raid_bdev_gen->name, raid_bdev);
+ 
++	if (raid_bdev->resize_waits) {
++		raid_bdev->resize_waits = false;
++		raid_bdev_resize(raid_bdev);
++	}
+ 	raid_bdev_configure_done(raid_bdev, rc);
+ }
+ 
+@@ -3570,6 +3575,43 @@ raid_bdev_resize_write_sb_cb(int status, struct raid_bdev *raid_bdev, void *ctx)
+ 	}
+ }
+ 
++static void
++raid_bdev_resize(struct raid_bdev *raid_bdev)
++{
++	uint64_t blockcnt_old;
++
++	if (!raid_bdev->module->resize) {
++		return;
++	}
++
++	blockcnt_old = raid_bdev->bdev.blockcnt;
++	if (raid_bdev->module->resize(raid_bdev) == false) {
++		return;
++	}
++
++	SPDK_NOTICELOG("raid bdev '%s': block count was changed from %" PRIu64 " to %" PRIu64 "\n",
++		       raid_bdev->bdev.name, blockcnt_old, raid_bdev->bdev.blockcnt);
++
++	raid_tier_heat_resized(raid_bdev);
++
++	if (raid_bdev->superblock_enabled) {
++		struct raid_bdev_superblock *sb = raid_bdev->sb;
++		struct raid_base_bdev_info *base_info;
++		uint8_t i;
++
++		for (i = 0; i < sb->base_bdevs_size; i++) {
++			struct raid_bdev_sb_base_bdev *sb_base_bdev = &sb->base_bdevs[i];
++
++			if (sb_base_bdev->slot < raid_bdev->num_base_bdevs) {
++				base_info = &raid_bdev->base_bdev_info[sb_base_bdev->slot];
++				sb_base_bdev->data_size = base_info->data_size;
++			}
++		}
++		sb->raid_size = raid_bdev->bdev.blockcnt;
++		raid_bdev_write_superblock(raid_bdev, raid_bdev_resize_write_sb_cb, NULL);
++	}
++}
++
+ /*
+  * brief:
+  * raid_bdev_resize_base_bdev function is called by below layers when base_bdev
+@@ -3585,7 +3627,6 @@ raid_bdev_resize_base_bdev(struct spdk_bdev *base_bdev)
+ {
+ 	struct raid_bdev *raid_bdev;
+ 	struct raid_base_bdev_info *base_info;
+-	uint64_t blockcnt_old;
+ 
+ 	SPDK_DEBUGLOG(bdev_raid, "raid_bdev_resize_base_bdev\n");
+ 
+@@ -3605,34 +3646,12 @@ raid_bdev_resize_base_bdev(struct spdk_bdev *base_bdev)
+ 
+ 	base_info->blockcnt = base_bdev->blockcnt;
+ 
+-	if (!raid_bdev->module->resize) {
+-		return;
+-	}
+-
+-	blockcnt_old = raid_bdev->bdev.blockcnt;
+-	if (raid_bdev->module->resize(raid_bdev) == false) {
+-		return;
+-	}
+-
+-	SPDK_NOTICELOG("raid bdev '%s': block count was changed from %" PRIu64 " to %" PRIu64 "\n",
+-		       raid_bdev->bdev.name, blockcnt_old, raid_bdev->bdev.blockcnt);
+-
+-	raid_tier_heat_resized(raid_bdev);
+-
+-	if (raid_bdev->superblock_enabled) {
+-		struct raid_bdev_superblock *sb = raid_bdev->sb;
+-		uint8_t i;
+-
+-		for (i = 0; i < sb->base_bdevs_size; i++) {
+-			struct raid_bdev_sb_base_bdev *sb_base_bdev = &sb->base_bdevs[i];
+-
+-			if (sb_base_bdev->slot < raid_bdev->num_base_bdevs) {
+-				base_info = &raid_bdev->base_bdev_info[sb_base_bdev->slot];
+-				sb_base_bdev->data_size = base_info->data_size;
+-			}
+-		}
+-		sb->raid_size = raid_bdev->bdev.blockcnt;
+-		raid_bdev_write_superblock(raid_bdev, raid_bdev_resize_write_sb_cb, NULL);
++	/* Evariops 0215: the bdev layer does not know a raid that waits for a member, and must not
++	 * be told of its size: that comes once it serves. One that goes keeps the size it has. */
++	if (raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE) {
++		raid_bdev_resize(raid_bdev);
++	} else {
++		raid_bdev->resize_waits = raid_bdev->state == SPDK_BDEV_RAID_STATE_CONFIGURING;
+ 	}
+ }
+ 
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 8099f43..60a76c4 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -409,6 +409,9 @@ struct raid_bdev {
+ 	 * is no longer ONLINE: nothing of it is freed until then. App thread. */
+ 	bool				registered;
+ 
++	/* Evariops 0215: a member was resized before the raid had them all. App thread. */
++	bool				resize_waits;
++
+ 	/* Evariops 0023: how much this raid has served in degraded mode. Written
+ 	 * on the raid5f I/O paths with relaxed atomics, read by get_bdevs. The
+ 	 * slots are level-agnostic so other levels can feed them. 0 = never. */

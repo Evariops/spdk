@@ -1,0 +1,56 @@
+diff --git a/include/spdk_internal/lvolstore.h b/include/spdk_internal/lvolstore.h
+index 7efd8aa..aa5f068 100644
+--- a/include/spdk_internal/lvolstore.h
++++ b/include/spdk_internal/lvolstore.h
+@@ -68,6 +68,9 @@ struct spdk_lvs_destroy_req {
+ 	spdk_lvs_op_complete    cb_fn;
+ 	void                    *cb_arg;
+ 	struct spdk_lvol_store	*lvs;
++	/* Evariops 0247: what is left of the store when it could not be destroyed, and why */
++	struct spdk_blob_store	*blobstore;
++	int			lvserrno;
+ };
+ 
+ struct spdk_lvol_with_handle_req {
+diff --git a/lib/lvol/lvol.c b/lib/lvol/lvol.c
+index c4253a3..ffbd64d 100644
+--- a/lib/lvol/lvol.c
++++ b/lib/lvol/lvol.c
+@@ -912,11 +912,29 @@ spdk_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
+ 	return 0;
+ }
+ 
++static void
++_lvs_not_destroyed_cb(void *cb_arg, int bserrno)
++{
++	struct spdk_lvs_destroy_req *lvs_req = cb_arg;
++
++	lvs_req->cb_fn(lvs_req->cb_arg, lvs_req->lvserrno);
++	free(lvs_req);
++}
++
+ static void
+ _lvs_destroy_cb(void *cb_arg, int lvserrno)
+ {
+ 	struct spdk_lvs_destroy_req *lvs_req = cb_arg;
+ 
++	/* Evariops 0247: the blobstore is kept for another try, but its lvol store is gone. Nobody
++	 * was left to free it, and its disk stayed claimed until the target was restarted. */
++	if (lvserrno != 0) {
++		SPDK_ERRLOG("Lvol store not destroyed: %s\n", spdk_strerror(-lvserrno));
++		lvs_req->lvserrno = lvserrno;
++		spdk_bs_unload(lvs_req->blobstore, _lvs_not_destroyed_cb, lvs_req);
++		return;
++	}
++
+ 	SPDK_INFOLOG(lvol, "Lvol store destroyed\n");
+ 	assert(lvs_req->cb_fn != NULL);
+ 	lvs_req->cb_fn(lvs_req->cb_arg, lvserrno);
+@@ -932,6 +950,7 @@ _lvs_destroy_super_cb(void *cb_arg, int bserrno)
+ 	assert(lvs != NULL);
+ 
+ 	SPDK_INFOLOG(lvol, "Destroying lvol store\n");
++	lvs_req->blobstore = lvs->blobstore;
+ 	spdk_bs_destroy(lvs->blobstore, _lvs_destroy_cb, lvs_req);
+ 	lvs_free(lvs);
+ }

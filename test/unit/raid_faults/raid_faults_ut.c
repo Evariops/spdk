@@ -728,6 +728,32 @@ test_flush_raid5f(void)
 	}
 }
 
+/* ── The module ────────────────────────────────────────────────────── */
+
+/* It starts with all that a retry needs, or it does not start. */
+static void
+run_init(void)
+{
+	int rc;
+
+	legs_setup(0, 0);
+	raid_bdev_exit();
+	ut_faults_on();
+	rc = raid_bdev_init();
+	ut_faults_off();
+	CU_ASSERT(rc == (ut_fault_fired() ? -ENOMEM : 0));
+	if (rc != 0) {
+		CU_ASSERT(raid_bdev_init() == 0);
+	}
+	legs_teardown();
+}
+
+static void
+test_module_init(void)
+{
+	CU_ASSERT(ut_each_fault(run_init) >= 1);
+}
+
 /* ── The end ───────────────────────────────────────────────────────── */
 
 static void
@@ -766,6 +792,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_ownership);
 	CU_ADD_TEST(suite, test_superblock_of_a_leg);
 	CU_ADD_TEST(suite, test_flush_raid5f);
+	CU_ADD_TEST(suite, test_module_init);
 	/* the last: it counts what the others failed */
 	CU_ADD_TEST(suite, test_every_site_failed);
 

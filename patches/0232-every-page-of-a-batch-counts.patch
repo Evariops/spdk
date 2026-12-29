@@ -1,0 +1,98 @@
+diff --git a/lib/blob/request.c b/lib/blob/request.c
+index d24f912..eb67be2 100644
+--- a/lib/blob/request.c
++++ b/lib/blob/request.c
+@@ -331,7 +331,9 @@ bs_batch_completion(struct spdk_io_channel *_channel,
+ 	if (set->u.batch.outstanding_ops == 0 && set->u.batch.batch_closed) {
+ 		if (set->u.batch.cb_fn) {
+ 			set->cb_args.cb_fn = bs_sequence_completion;
+-			set->u.batch.cb_fn((spdk_bs_sequence_t *)set, set->u.batch.cb_arg, bserrno);
++			/* Evariops 0232: of any of them, not of the last one to end */
++			set->u.batch.cb_fn((spdk_bs_sequence_t *)set, set->u.batch.cb_arg,
++					   set->bserrno);
+ 		} else {
+ 			bs_request_set_complete(set);
+ 		}
+@@ -492,6 +494,8 @@ bs_sequence_to_batch(spdk_bs_sequence_t *seq, spdk_bs_sequence_cpl cb_fn, void *
+ 	set->u.batch.outstanding_ops = 0;
+ 	set->u.batch.batch_closed = 0;
+ 
++	/* what the sequence did before that has been told */
++	set->bserrno = 0;
+ 	set->cb_args.cb_fn = bs_batch_completion;
+ 
+ 	return set;
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 813debe..f88924c 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -6830,6 +6830,61 @@ blob_sync_md_reports_errors(void)
+ 	CU_ASSERT(value_len == sizeof(value));
+ }
+ 
++static bool g_ut_fail_a_write;
++
++static void
++ut_dev_write_failing_once(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, void *payload,
++			  uint64_t lba, uint32_t lba_count, struct spdk_bs_dev_cb_args *cb_args)
++{
++	if (g_ut_fail_a_write) {
++		g_ut_fail_a_write = false;
++		cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, -EIO);
++		return;
++	}
++	dev_write(dev, channel, payload, lba, lba_count, cb_args);
++}
++
++/* Evariops 0232: a page of metadata is not written, and those after it are. The root page does not
++ * point at it: the sync fails, and the blob is what it was. */
++static void
++blob_md_page_not_written_fails_the_sync(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob *blob = g_blob;
++	spdk_blob_id blobid = spdk_blob_get_id(blob);
++	uint8_t value[3000];
++	const void *read_value;
++	size_t value_len;
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		memset(value, 'a' + i, sizeof(value));
++		CU_ASSERT(spdk_blob_set_xattr(blob, "a", value, sizeof(value)) == 0);
++		CU_ASSERT(spdk_blob_set_xattr(blob, "b", value, sizeof(value)) == 0);
++		CU_ASSERT(spdk_blob_set_xattr(blob, "c", value, sizeof(value)) == 0);
++		bs->dev->write = ut_dev_write_failing_once;
++		g_ut_fail_a_write = i == 1;
++		spdk_blob_sync_md(blob, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == (i == 1 ? -EIO : 0));
++		CU_ASSERT(!g_ut_fail_a_write);
++	}
++	CU_ASSERT(blob->active.num_pages > 2);
++
++	ut_bs_dirty_load(&bs, NULL);
++	g_blob = NULL;
++	spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	if (g_blob == NULL) {
++		/* Lost. The teardown wants one. */
++		g_blob = ut_blob_create_and_open(bs, NULL);
++		return;
++	}
++	CU_ASSERT(spdk_blob_get_xattr_value(g_blob, "b", &read_value, &value_len) == 0);
++	CU_ASSERT(value_len == sizeof(value) && *(const uint8_t *)read_value == 'a');
++}
++
+ /*
+  * Evariops 0091: power is cut during a metadata sync, on a device that has kept, of the writes
+  * since its last flush, the root page alone, or all of them but the root page. The blob is found
+@@ -13635,6 +13690,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_blob, blob_is_degraded);
+ 		CU_ADD_TEST(suite_blob, blob_sync_md_reports_errors);
+ 		CU_ADD_TEST(suite_blob, blob_md_chain_survives_a_power_cut);
++		CU_ADD_TEST(suite_blob, blob_md_page_not_written_fails_the_sync);
+ 		CU_ADD_TEST(suite_bs, blob_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_resized_clone_outlives_its_snapshot);
+ 		CU_ADD_TEST(suite_bs, blob_resized_chain_outlives_its_snapshots);

@@ -258,14 +258,18 @@ test_member_fails_while_it_is_removed(void)
 	bench_close(9);
 }
 
-/* A thin leg is full: it stays a member, and the host is told. */
+/* A thin leg is full: it stays a member, and the host is told. One that has no command for zeroes
+ * is written them by the bdev layer. */
 static void
-check_full_leg(bool zeroes)
+check_full_leg(bool zeroes, bool by_the_bdev_layer)
 {
 	struct ut_disk_io *io;
 	struct spdk_bdev_io *write;
 
 	bench_open_raid(2);
+	if (by_the_bdev_layer) {
+		g_legs[1]->bdev.io_type_supported &= ~(1u << SPDK_BDEV_IO_TYPE_WRITE_ZEROES);
+	}
 	g_legs[1]->hold = true;
 	if (zeroes) {
 		start_zeroes(4, 2);
@@ -278,6 +282,8 @@ check_full_leg(bool zeroes)
 	g_legs[1]->held--;
 	g_legs[1]->hold = false;
 	write = spdk_bdev_io_from_ctx(io);
+	CU_ASSERT(write->type == (zeroes && !by_the_bdev_layer ? SPDK_BDEV_IO_TYPE_WRITE_ZEROES :
+				  SPDK_BDEV_IO_TYPE_WRITE));
 	spdk_bdev_io_complete_nvme_status(write, 0, SPDK_NVME_SCT_GENERIC,
 					  SPDK_NVME_SC_CAPACITY_EXCEEDED);
 	settle();
@@ -292,8 +298,14 @@ check_full_leg(bool zeroes)
 static void
 test_a_full_leg_is_told_to_the_host(void)
 {
-	check_full_leg(false);
-	check_full_leg(true);
+	check_full_leg(false, false);
+	check_full_leg(true, false);
+}
+
+static void
+test_a_full_leg_without_a_command_for_zeroes(void)
+{
+	check_full_leg(true, true);
 }
 
 /* The legs of a raid1 are told of zeroes, not sent them. They are data: a leg that fails them, or
@@ -369,6 +381,172 @@ test_leg_that_takes_no_trim(void)
 	bench_close(9);
 }
 
+/* It leaves for good, or was never let in: the others are given the trims of the host again. */
+static void
+test_leg_that_took_no_trim_is_out(void)
+{
+	struct raid_bdev_superblock *sb;
+	uint64_t trims;
+	int refused;
+
+	for (refused = 0; refused < 2; refused++) {
+		bench_open_raid(2);
+		CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}") == 0);
+		g_legs[1]->bdev.io_type_supported &= ~(1u << SPDK_BDEV_IO_TYPE_UNMAP);
+		if (refused) {
+			/* of another volume */
+			sb = (struct raid_bdev_superblock *)g_legs[1]->data;
+			sb->lineage.u.raw[0] ^= 1;
+			raid_bdev_sb_update_crc(sb);
+			CU_ASSERT(rpc(rpc_bdev_raid_add_base_bdev,
+				      "{'raid_bdev':'r','base_bdev':'leg1'}") != 0);
+		} else {
+			rejoin(g_legs[1]);
+			CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}") == 0);
+		}
+		CU_ASSERT(num_serving() == 1);
+		trims = g_legs[0]->count[SPDK_BDEV_IO_TYPE_UNMAP];
+		CU_ASSERT(host_io(SPDK_BDEV_IO_TYPE_UNMAP, 0, DATA, 0) == 0);
+		CU_ASSERT(g_legs[0]->count[SPDK_BDEV_IO_TYPE_UNMAP] == trims + 1);
+		CU_ASSERT(rpc(rpc_bdev_raid_clear_superblock, "{'base_bdev':'leg1'}") == 0);
+		bench_end();
+	}
+}
+
+/* A leg without a FLUSH has nothing to write back. */
+static void
+leg_without_a_flush(struct ut_disk *leg)
+{
+	leg->no_flush = true;
+	leg->bdev.io_type_supported &= ~(1u << SPDK_BDEV_IO_TYPE_FLUSH);
+	leg->bdev.write_cache = 0;
+}
+
+static int
+flush_first_blocks(void)
+{
+	int rc = ut_host_flush(&g_host, 0, 8);
+
+	settle_for(100 * 1000);
+	return rc;
+}
+
+/* leg1 comes back without the command: it stays, and what the host flushes reaches the others. */
+static void
+test_leg_that_takes_no_flush(void)
+{
+	static const enum spdk_bdev_raid_level levels[] = {
+		SPDK_BDEV_RAID_LEVEL_RAID1, SPDK_BDEV_RAID_LEVEL_RAID5F,
+	};
+	uint64_t flushes;
+	size_t i;
+
+	for (i = 0; i < SPDK_COUNTOF(levels); i++) {
+		bench_open(3);
+		SPDK_CU_ASSERT_FATAL(raid_create(levels[i], i == 0 ? 0 : 8, true) == 0);
+		raid_open();
+		host_fill(0x11);
+		CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}") == 0);
+		leg_without_a_flush(g_legs[1]);
+
+		if (levels[i] == SPDK_BDEV_RAID_LEVEL_RAID1) {
+			CU_ASSERT(rpc(rpc_bdev_raid_add_base_bdev, "{'raid_bdev':'r',"
+				      "'base_bdev':'leg1','write_only':true}") == 0);
+			CU_ASSERT(flush_first_blocks() == 0);
+			CU_ASSERT(member(g_legs[1]) != NULL && !member(g_legs[1])->is_failed);
+		}
+		rejoin(g_legs[1]);
+		CU_ASSERT(num_serving() == 3);
+
+		flushes = g_legs[0]->count[SPDK_BDEV_IO_TYPE_FLUSH];
+		CU_ASSERT(flush_first_blocks() == 0);
+		CU_ASSERT(num_serving() == 3);
+		CU_ASSERT(g_legs[0]->count[SPDK_BDEV_IO_TYPE_FLUSH] == flushes + 1);
+		raid_close();
+		legs_teardown();
+	}
+}
+
+/* An initiator is answered the flush of a bdev that says it has none, and it goes nowhere: the raid
+ * has one as soon as a member does. */
+static void
+test_raid_with_a_leg_that_flushes_takes_flushes(void)
+{
+	uint8_t without;
+
+	for (without = 0; without <= 2; without++) {
+		bench_open(2);
+		if (without > 0) {
+			leg_without_a_flush(g_legs[0]);
+		}
+		if (without > 1) {
+			leg_without_a_flush(g_legs[1]);
+		}
+		SPDK_CU_ASSERT_FATAL(create(2, 0) == 0);
+		CU_ASSERT(spdk_bdev_io_type_supported(&g_raid->bdev, SPDK_BDEV_IO_TYPE_FLUSH) ==
+			  (without < 2));
+		if (without < 2) {
+			raid_open();
+			CU_ASSERT(host_write(0, DATA, 0x11) == 0);
+			CU_ASSERT(memcmp(g_legs[1]->durable + DATA_OFFSET * UT_BLOCKLEN,
+					 leg_data(g_legs[1]), DATA * UT_BLOCKLEN) == 0);
+			CU_ASSERT(num_serving() == 2);
+			ut_host_close(&g_host);
+			settle();
+		}
+		CU_ASSERT(raid_delete() == 0);
+		legs_teardown();
+	}
+}
+
+/* ── A volatile write cache ────────────────────────────────────────── */
+
+static void
+event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *ctx)
+{
+	((uint32_t *)ctx)[type]++;
+}
+
+/* The legs of a raid in service have no cache. One comes that has one, or one gains one in its
+ * slot, as its target comes back: those who have the raid open are told to flush from then on. */
+static void
+test_a_leg_brings_a_write_cache(void)
+{
+	uint32_t events[SPDK_BDEV_EVENT_WRITE_CACHE + 1];
+	struct spdk_bdev_desc *desc;
+	bool joins;
+
+	for (joins = false;; joins = true) {
+		bench_open(2);
+		g_legs[0]->bdev.write_cache = g_legs[1]->bdev.write_cache = 0;
+		SPDK_CU_ASSERT_FATAL(create(2, 1) == 0);
+		raid_open();
+		CU_ASSERT(host_write(0, DATA, 0x11) == 0);
+		memset(events, 0, sizeof(events));
+		SPDK_CU_ASSERT_FATAL(spdk_bdev_open_ext("r", false, event_cb, events, &desc) == 0);
+		CU_ASSERT(!spdk_bdev_has_write_cache(&g_raid->bdev));
+
+		if (joins) {
+			CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}") == 0);
+			g_legs[1]->bdev.write_cache = 1;
+			CU_ASSERT(rpc(rpc_bdev_raid_add_base_bdev,
+				      "{'raid_bdev':'r','base_bdev':'leg1'}") == 0);
+			settle_for(SPDK_SEC_TO_USEC);
+			CU_ASSERT(num_serving() == 2);
+		} else {
+			spdk_bdev_notify_write_cache(&g_legs[1]->bdev);
+			settle();
+		}
+		CU_ASSERT(spdk_bdev_has_write_cache(&g_raid->bdev));
+		CU_ASSERT(events[SPDK_BDEV_EVENT_WRITE_CACHE] == 1);
+		spdk_bdev_close(desc);
+		bench_close(9);
+		if (joins) {
+			break;
+		}
+	}
+}
+
 /* ── The superblocks ───────────────────────────────────────────────── */
 
 /* A create that leaves a leg out records where it stood, by its own superblock, not by those of
@@ -431,6 +609,35 @@ test_members_grow(void)
 	bench_end();
 }
 
+/* Its raid is not there yet for want of leg1: it has the size of the smallest once it is. */
+static void
+test_members_grow_before_their_raid(void)
+{
+	bench_open(2);
+	SPDK_CU_ASSERT_FATAL(create(2, 0) == 0);
+	raid_open();
+	CU_ASSERT(host_write(0, DATA, 0x11) == 0);
+	raid_close();
+
+	ut_disk_unplug(g_legs[1]);
+	CU_ASSERT(spdk_bdev_examine("leg0") == 0);
+	settle_for(100 * 1000);
+	g_raid = raid_bdev_find_by_name("r");
+	SPDK_CU_ASSERT_FATAL(g_raid != NULL && g_raid->state == SPDK_BDEV_RAID_STATE_CONFIGURING);
+	ut_disk_grow(g_legs[0], DATA_OFFSET + 2 * DATA);
+	settle();
+	ut_disk_plug(g_legs[1]);
+	leg_plugged(g_legs[1]);
+	ut_disk_grow(g_legs[1], DATA_OFFSET + 2 * DATA);
+	CU_ASSERT(spdk_bdev_examine("leg1") == 0);
+	settle_for(100 * 1000);
+	raid_open();
+	CU_ASSERT(num_serving() == 2 && g_raid->bdev.blockcnt == 2 * DATA);
+	CU_ASSERT(((struct raid_bdev_superblock *)g_legs[0]->durable)->raid_size == 2 * DATA);
+	g_legs[1]->bdev.write_cache = 1;
+	bench_end();
+}
+
 /* leg1, that waits for its rebuild, is removed as it is written the superblock of a raid that
  * grew: it leaves once it answered. */
 static void
@@ -453,6 +660,33 @@ test_joiner_leaves_under_a_superblock(void)
 	settle();
 	CU_ASSERT(g_rpc.answers == 1 && g_rpc.rc == 0 && leg_is_free(g_legs[1]));
 	bench_end();
+}
+
+/* leg1 comes back and refuses the superblock that says it is no member yet, or does not keep it: it
+ * is given nothing, whoever asks is told, and what it was is there still. */
+static void
+test_joiner_that_does_not_take_its_superblock(void)
+{
+	static uint8_t before[DATA * UT_BLOCKLEN];
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		bench_open_raid(2);
+		CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}") == 0);
+		CU_ASSERT(host_write(4, 8, 0x22) == 0);
+		memcpy(before, leg_data(g_legs[1]), sizeof(before));
+		g_legs[1]->fail_next_writes = i & 1;
+		g_legs[1]->fail[SPDK_BDEV_IO_TYPE_FLUSH] = !(i & 1);
+		CU_ASSERT(rpc(rpc_bdev_raid_add_base_bdev, "{'raid_bdev':'r','base_bdev':'leg1',"
+			      "'write_only':%s}", i & 2 ? "true" : "false") == -EIO);
+		CU_ASSERT(member(g_legs[1]) == NULL && leg_is_free(g_legs[1]));
+		CU_ASSERT(host_write(6, 2, 0x33) == 0);
+		CU_ASSERT(memcmp(before, leg_data(g_legs[1]), sizeof(before)) == 0);
+		CU_ASSERT(TAILQ_EMPTY(&g_raid_rebuild_outcomes));
+		g_legs[1]->fail_next_writes = 0;
+		g_legs[1]->fail[SPDK_BDEV_IO_TYPE_FLUSH] = false;
+		bench_end();
+	}
 }
 
 /* ── A disk goes under an RPC ──────────────────────────────────────── */
@@ -632,6 +866,149 @@ test_leg_comes_back_by_itself(void)
 		CU_ASSERT(serves(g_legs[1]) == (view_epoch == 0));
 		CU_ASSERT(rpc(rpc_bdev_raid_claim, "{'name':'r','incarnation':'ut'}") == 0);
 		bench_close(9);
+	}
+}
+
+/* One comes after the other */
+static void
+examine_legs(void)
+{
+	uint8_t i;
+
+	for (i = 0; i < g_num_legs; i++) {
+		CU_ASSERT(leg_is_free(g_legs[i]));
+		ut_disk_unplug(g_legs[i]);
+	}
+	for (i = 0; i < g_num_legs; i++) {
+		ut_disk_plug(g_legs[i]);
+		leg_plugged(g_legs[i]);
+		g_legs[i]->bdev.write_cache = 1;
+		CU_ASSERT(spdk_bdev_examine(g_legs[i]->name) == 0);
+		settle();
+	}
+	settle_for(100 * 1000);
+	g_raid = raid_bdev_find_by_name("r");
+}
+
+/* A raid that no view of a volume covers is found on its legs, as at a boot, and there is no memory
+ * for a part of it: once it is gone, they are found again. */
+static void
+run_examine(void)
+{
+	bench_open(2);
+	SPDK_CU_ASSERT_FATAL(create(2, 0) == 0);
+	raid_open();
+	CU_ASSERT(host_write(0, DATA, 0x11) == 0);
+	raid_close();
+
+	/* one at a time: short for good, a wait for a bdev_io is refused too, which the bdev layer
+	 * does not do to one that found none */
+	if (g_ut_faults.mode == UT_FAULT_ONCE) {
+		ut_faults_on();
+	}
+	examine_legs();
+	ut_faults_off();
+
+	if (g_raid == NULL || g_raid->state != SPDK_BDEV_RAID_STATE_ONLINE) {
+		CU_ASSERT(ut_fault_fired());
+		CU_ASSERT(g_raid == NULL || raid_delete() == 0);
+		examine_legs();
+	}
+	raid_open();
+	CU_ASSERT(num_serving() > 0);
+	bench_end();
+}
+
+static void
+test_no_memory_for_a_raid_that_is_found(void)
+{
+	CU_ASSERT(ut_each_fault(run_examine) > 5);
+}
+
+/* leg2 alone took the superblock that says that it was rebuilt, and the raid went. The two others
+ * make it again, and leg2 is read last: its superblock is no older than theirs, and says something
+ * else. */
+static void
+test_leg_that_alone_took_the_last_superblock(void)
+{
+	struct raid_bdev_superblock *sb;
+	uint8_t i;
+
+	bench_open(3);
+	SPDK_CU_ASSERT_FATAL(raid_create(SPDK_BDEV_RAID_LEVEL_RAID5F, 8, true) == 0);
+	raid_open();
+	host_fill(0x11);
+	raid_close();
+	for (i = 0; i < 2; i++) {
+		sb = (struct raid_bdev_superblock *)g_legs[i]->data;
+		sb->base_bdevs[2].state = RAID_SB_BASE_BDEV_MISSING;
+		raid_bdev_sb_update_crc(sb);
+	}
+	memset(g_legs[2]->data + DATA_OFFSET * UT_BLOCKLEN, 0x77, DATA * UT_BLOCKLEN);
+
+	ut_disk_unplug(g_legs[2]);
+	CU_ASSERT(spdk_bdev_examine("leg0") == 0);
+	settle_for(100 * 1000);
+	g_raid = raid_bdev_find_by_name("r");
+	raid_open();
+	CU_ASSERT(serves(g_legs[0]) && serves(g_legs[1]));
+	sb = (struct raid_bdev_superblock *)g_legs[2]->data;
+	sb->seq_number = g_raid->sb->seq_number;
+	raid_bdev_sb_update_crc(sb);
+	ut_disk_plug(g_legs[2]);
+	leg_plugged(g_legs[2]);
+	CU_ASSERT(spdk_bdev_examine("leg2") == 0);
+	settle_for(100 * 1000);
+	CU_ASSERT(raid_bdev_find_by_name("r") == g_raid && num_serving() >= 2);
+	/* rebuilt, or out: not taken as it is */
+	if (serves(g_legs[2])) {
+		CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg0'}") == 0);
+	}
+	CU_ASSERT(ut_host_read(&g_host, 0, DATA) == 0 && g_host.buf[0] == 0x11 &&
+		  memcmp(g_host.buf, g_host.buf + 1, DATA * UT_BLOCKLEN - 1) == 0);
+	raid_close();
+	legs_teardown();
+}
+
+/* A raid5f lost two of its three members, one after the other. Before Evariops 0207, the last wrote
+ * that it is alone: a raid is not made of it, but of the two that had every write. */
+static void
+test_raid5f_of_too_few_members(void)
+{
+	struct raid_bdev_superblock *sb;
+	uint8_t i, j, first;
+
+	for (first = 0; first < 3; first += 2) {
+		bench_open(3);
+		SPDK_CU_ASSERT_FATAL(raid_create(SPDK_BDEV_RAID_LEVEL_RAID5F, 8, true) == 0);
+		raid_open();
+		host_fill(0x11);
+		CU_ASSERT(rpc(rpc_bdev_raid_remove_base_bdev, "{'name':'leg1'}") == 0);
+		host_fill(0x22);
+		raid_close();
+		sb = (struct raid_bdev_superblock *)g_legs[0]->data;
+		sb->base_bdevs[2].state = RAID_SB_BASE_BDEV_MISSING;
+		sb->seq_number++;
+		raid_bdev_sb_update_crc(sb);
+
+		for (i = 0; i < 3; i++) {
+			ut_disk_unplug(g_legs[i]);
+		}
+		for (i = 0; i < 3; i++) {
+			j = (first + i) % 3;
+			ut_disk_plug(g_legs[j]);
+			leg_plugged(g_legs[j]);
+			CU_ASSERT(spdk_bdev_examine(g_legs[j]->name) == 0);
+			settle_for(100 * 1000);
+			g_raid = raid_bdev_find_by_name("r");
+			CU_ASSERT(j != 0 || i != 0 || (g_raid == NULL && leg_is_free(g_legs[0])));
+		}
+		raid_open();
+		CU_ASSERT(serves(g_legs[0]) && serves(g_legs[2]));
+		CU_ASSERT(ut_host_read(&g_host, 0, DATA) == 0 && g_host.buf[0] == 0x22 &&
+			  memcmp(g_host.buf, g_host.buf + 1, DATA * UT_BLOCKLEN - 1) == 0);
+		raid_close();
+		legs_teardown();
 	}
 }
 
@@ -834,16 +1211,26 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_target_that_stays_after_its_rebuild_failed);
 	CU_ADD_TEST(suite, test_member_fails_while_it_is_removed);
 	CU_ADD_TEST(suite, test_a_full_leg_is_told_to_the_host);
+	CU_ADD_TEST(suite, test_a_full_leg_without_a_command_for_zeroes);
 	CU_ADD_TEST(suite, test_zeroes_reach_the_legs);
 	CU_ADD_TEST(suite, test_leg_that_takes_no_trim);
+	CU_ADD_TEST(suite, test_leg_that_took_no_trim_is_out);
+	CU_ADD_TEST(suite, test_leg_that_takes_no_flush);
+	CU_ADD_TEST(suite, test_raid_with_a_leg_that_flushes_takes_flushes);
+	CU_ADD_TEST(suite, test_a_leg_brings_a_write_cache);
 	CU_ADD_TEST(suite, test_leg_left_out_keeps_its_own_standing);
 	CU_ADD_TEST(suite, test_members_grow);
+	CU_ADD_TEST(suite, test_members_grow_before_their_raid);
 	CU_ADD_TEST(suite, test_joiner_leaves_under_a_superblock);
+	CU_ADD_TEST(suite, test_joiner_that_does_not_take_its_superblock);
 	CU_ADD_TEST(suite, test_disk_goes_under_an_rpc);
 	CU_ADD_TEST(suite, test_disk_goes_as_the_raid_is_created);
 	CU_ADD_TEST(suite, test_raid_that_is_down_waits_for_its_host);
 	CU_ADD_TEST(suite, test_disk_goes_as_the_raid_closes);
 	CU_ADD_TEST(suite, test_leg_comes_back_by_itself);
+	CU_ADD_TEST(suite, test_no_memory_for_a_raid_that_is_found);
+	CU_ADD_TEST(suite, test_leg_that_alone_took_the_last_superblock);
+	CU_ADD_TEST(suite, test_raid5f_of_too_few_members);
 	CU_ADD_TEST(suite, test_seeds_scattered_over_a_window);
 	CU_ADD_TEST(suite, test_target_that_does_not_keep_its_data);
 	CU_ADD_TEST(suite, test_raid5f_reads_around_a_leg);

@@ -660,6 +660,29 @@ vbdev_cbt_auto_epoch_open(const char *base_bdev_name, const char *member_id)
 	return rc;
 }
 
+int
+vbdev_cbt_mark_dirty(const char *base_bdev_name, uint64_t offset_blocks, uint64_t num_blocks)
+{
+	struct vbdev_cbt *cbt;
+	uint64_t *marks, total_blocks;
+
+	assert(spdk_get_thread() == spdk_thread_get_app_thread());
+
+	cbt = cbt_find_by_base_name(base_bdev_name);
+	if (cbt == NULL) {
+		return -ENODEV;
+	}
+
+	/* While the cbt grows, the bitmap to come, as for a new channel */
+	marks = cbt->growth.bitmap != NULL ? cbt->growth.bitmap : cbt->bitmap;
+	total_blocks = cbt->growth.bitmap != NULL ? cbt->growth.total_blocks : cbt->total_blocks;
+	if (offset_blocks < total_blocks) {
+		cbt_mark_dirty(marks, cbt->chunk_shift, offset_blocks,
+			       spdk_min(num_blocks, total_blocks - offset_blocks));
+	}
+	return 0;
+}
+
 /* Cross-module query — the raid module publishes these facts per member in ITS
  * get_bdevs output (see vbdev_cbt_query.h). Epochs are appended at open and
  * leave the list at close, so the last entry is the most recently opened one. */
@@ -730,7 +753,7 @@ vbdev_cbt_epoch_covers_member(const char *bdev_name, const char *epoch_id,
 		return -EINVAL;
 	}
 	/* The member was not seen to leave (it left another process, or before this cbt), or
-	 * writes it missed were forgotten since. */
+	 * writes that it missed, or may have lost with its power, were forgotten since. */
 	dep = cbt_find_departure(cbt, member_id);
 	if (dep == NULL || ep->covers_since > dep->seq) {
 		return -ENODATA;
@@ -1028,6 +1051,18 @@ static void
 vbdev_cbt_base_bdev_event_cb(enum spdk_bdev_event_type type,
 			     struct spdk_bdev *bdev, void *event_ctx)
 {
+	if (type == SPDK_BDEV_EVENT_WRITE_CACHE) {
+		struct vbdev_cbt *cnode;
+
+		/* 0229: a raid gains one with a member */
+		TAILQ_FOREACH(cnode, &g_cbt_nodes, link) {
+			if (bdev == cnode->base_bdev) {
+				spdk_bdev_notify_write_cache(&cnode->cbt_bdev);
+			}
+		}
+		return;
+	}
+
 	if (type == SPDK_BDEV_EVENT_RESIZE) {
 		/* A live epoch is about a member that left when the bdev was smaller: what it
 		 * is owed is more than a delta. Only a full rebuild is safe. */
@@ -2328,11 +2363,12 @@ cbt_rebuild_finalize(struct cbt_rebuild_ctx *ctx)
 		 * the live bitmap, so a later discard does not merge stale bits back. */
 		if (ctx->epoch->frozen_live_consumed) {
 			ctx->cbt->live_since = spdk_max(ctx->cbt->live_since, ctx->epoch->freeze_seq);
-			ctx->cbt->complete_since = spdk_max(ctx->cbt->complete_since,
-							    ctx->epoch->freeze_seq);
+			/* The members were not flushed: one may lose with its power what is
+			 * forgotten here, until a rotation or a reset flushes them. */
+			ctx->cbt->complete_since = UINT64_MAX;
 		}
 		ctx->epoch->frozen_live_consumed = false;
-		ctx->epoch->covers_since = ctx->epoch->freeze_seq;
+		ctx->epoch->covers_since = UINT64_MAX;
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 		cbt_bitmap_copy(ctx->epoch->bitmap_frozen, ctx->cbt->bitmap,
 				ctx->epoch->frozen_words);
@@ -2718,7 +2754,9 @@ cbt_forget_done(struct cbt_forget_ctx *ctx, int rc)
 	}
 	if (rc == 0) {
 		memset(cbt->bitmap_prev, 0, cbt->bitmap_words * sizeof(*cbt->bitmap_prev));
-		cbt->complete_since = cbt->live_since;
+		/* Now, not when the marks that go were made: the flush was not of the members that
+		 * left before it, and they may have lost those writes with their power. */
+		cbt->complete_since = ++g_freeze_seq;
 		if (ctx->rotate) {
 			cbt_bitmap_take(cbt->bitmap_prev, cbt->bitmap, cbt->bitmap_words);
 			cbt->live_since = ++g_freeze_seq;

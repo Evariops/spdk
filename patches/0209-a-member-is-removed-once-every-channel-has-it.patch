@@ -1,0 +1,141 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index e40ee1c..2c29da5 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3119,9 +3119,10 @@ _raid_bdev_remove_base_bdev(struct raid_base_bdev_info *base_info,
+ 	assert(base_info->desc);
+ 	base_info->remove_scheduled = true;
+ 
+-	if (!base_info->is_configured) {
++	if (!base_info->is_configured || base_info->is_wiring) {
+ 		/* Evariops 0157: it is joining, which ends with its removal. Upstream did not know of
+-		 * it: a disk that went then was never let go of. */
++		 * it: a disk that went then was never let go of.
++		 * Evariops 0209: also while the channels are given it, one by one. */
+ 		base_info->remove_cb = cb_fn;
+ 		base_info->remove_cb_ctx = cb_ctx;
+ 	} else if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE && raid_bdev->registered) {
+@@ -5417,6 +5418,11 @@ raid_bdev_start_seeded_rebuild(struct raid_base_bdev_info *target,
+ 		return -EINVAL;
+ 	}
+ 
++	/* Evariops 0209: not on every channel yet */
++	if (target->is_wiring) {
++		return -EBUSY;
++	}
++
+ 	/* Evariops 0206: it leaves, or the raid does */
+ 	if (target->remove_scheduled || target->raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
+ 		return -ENODEV;
+@@ -5522,6 +5528,31 @@ struct skip_rebuild_ctx {
+ 	int				 err;	/* first failure; drives the unwind path */
+ };
+ 
++/* The channels have the member, or none does and it is to go. Evariops 0209: only then does a
++ * removal asked for meanwhile begin. One that ended first left nothing to remove here, or another
++ * member in the slot. */
++static void
++raid_bdev_skip_rebuild_end(struct skip_rebuild_ctx *sr_ctx, int status)
++{
++	struct raid_base_bdev_info *base_info = sr_ctx->base_info;
++	struct raid_bdev *raid_bdev = base_info->raid_bdev;
++
++	base_info->is_wiring = false;
++	if (sr_ctx->cb_fn) {
++		sr_ctx->cb_fn(sr_ctx->cb_ctx, status);
++	}
++	free(sr_ctx);
++
++	if (base_info->remove_scheduled) {
++		raid_bdev_remove_base_bdev_again(0, raid_bdev, base_info);
++		return;
++	}
++	if (status != 0) {
++		_raid_bdev_remove_base_bdev(base_info, NULL, NULL);
++	}
++	raid_bdev_release(raid_bdev);
++}
++
+ static void
+ raid_bdev_skip_rebuild_write_sb_cb(int status, struct raid_bdev *raid_bdev, void *ctx)
+ {
+@@ -5568,11 +5599,7 @@ raid_bdev_skip_rebuild_unquiesced(void *ctx, int status)
+ 					   raid_bdev_skip_rebuild_write_sb_cb, NULL);
+ 	}
+ 
+-	if (sr_ctx->cb_fn) {
+-		sr_ctx->cb_fn(sr_ctx->cb_ctx, 0);
+-	}
+-	free(sr_ctx);
+-	raid_bdev_release(raid_bdev);
++	raid_bdev_skip_rebuild_end(sr_ctx, 0);
+ }
+ 
+ /* Unwind path for a reactor that failed to open the member's channel: close
+@@ -5584,16 +5611,9 @@ static void
+ raid_bdev_skip_rebuild_fail_unquiesced(void *ctx, int status)
+ {
+ 	struct skip_rebuild_ctx *sr_ctx = ctx;
+-	struct raid_base_bdev_info *base_info = sr_ctx->base_info;
+-	struct raid_bdev *raid_bdev = base_info->raid_bdev;
+ 
+ 	(void)status;
+-	_raid_bdev_remove_base_bdev(base_info, NULL, NULL);
+-	if (sr_ctx->cb_fn) {
+-		sr_ctx->cb_fn(sr_ctx->cb_ctx, sr_ctx->err);
+-	}
+-	free(sr_ctx);
+-	raid_bdev_release(raid_bdev);
++	raid_bdev_skip_rebuild_end(sr_ctx, sr_ctx->err);
+ }
+ 
+ static void
+@@ -5706,12 +5726,7 @@ raid_bdev_skip_rebuild_quiesced(void *ctx, int status)
+ 			    spdk_strerror(-status));
+ 		/* Revert the membership taken in configure_base_bdev_cont —
+ 		 * num_base_bdevs_operational rolls back via the online remove path. */
+-		_raid_bdev_remove_base_bdev(base_info, NULL, NULL);
+-		if (sr_ctx->cb_fn) {
+-			sr_ctx->cb_fn(sr_ctx->cb_ctx, status);
+-		}
+-		free(sr_ctx);
+-		raid_bdev_release(raid_bdev);
++		raid_bdev_skip_rebuild_end(sr_ctx, status);
+ 		return;
+ 	}
+ 
+@@ -5848,6 +5863,7 @@ raid_bdev_configure_base_bdev_cont(struct raid_base_bdev_info *base_info)
+ 				sr_ctx->cb_fn = base_info->configure_cb;
+ 				sr_ctx->cb_ctx = base_info->configure_cb_ctx;
+ 				base_info->configure_cb = NULL;
++				base_info->is_wiring = true;
+ 				raid_bdev_hold(raid_bdev);
+ 				rc = spdk_bdev_quiesce(&raid_bdev->bdev, &g_raid_if,
+ 						       raid_bdev_skip_rebuild_quiesced, sr_ctx);
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index b97649f..b3f7829 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -143,6 +143,10 @@ struct raid_base_bdev_info {
+ 	 * region may still be stale. */
+ 	bool			write_only_pending;
+ 
++	/* Evariops 0209: attached write_only or skip_rebuild, and on its way to every channel,
++	 * under a quiesce. App thread. */
++	bool			is_wiring;
++
+ 	/* Evariops 0099: vbdev_cbt_freeze_seq() when the write-only attach was done,
+ 	 * UINT64_MAX until then. An epoch frozen up to then lacks the writes that came
+ 	 * before it. */
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 4f86091..ead725a 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -5800,6 +5800,7 @@ test_raid_member_that_missed_a_write_is_not_promoted(void)
+ 		raid_bdev->sb->base_bdevs[0].content_generation++;
+ 
+ 		g_ut_hold_quiesce = true;
++		raid_bdev->base_bdev_info[1].is_wiring = attach;
+ 		raid_bdev_fail_base_bdev(&raid_bdev->base_bdev_info[1]);
+ 		if (attach) {
+ 			sr_ctx = calloc(1, sizeof(*sr_ctx));

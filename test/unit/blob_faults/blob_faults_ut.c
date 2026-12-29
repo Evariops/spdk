@@ -167,21 +167,6 @@ static bool g_half_a_snapshot;
 /* The load could not read it, and left it as it is. */
 static bool g_unmended;
 
-/* What a deletion that failed may leave of a snapshot: the volume comes from it no more. */
-static bool
-is_leftover(uint32_t vol)
-{
-	struct spdk_blob *blob = g_vols[VOL].blob;
-
-	if (!g_vols[vol].going || g_vols[vol].blob == NULL) {
-		return false;
-	}
-	while (blob != NULL && blob->id != g_vols[vol].id) {
-		blob = blob_lookup(g_bs, blob->parent_id);
-	}
-	return blob == NULL;
-}
-
 static bool
 has_a_mark(struct spdk_blob *blob)
 {
@@ -191,6 +176,21 @@ has_a_mark(struct spdk_blob *blob)
 	return blob != NULL &&
 	       (blob_get_xattr_value(blob, SNAPSHOT_PENDING_REMOVAL, &value, &len, true) == 0 ||
 		blob_get_xattr_value(blob, SNAPSHOT_IN_PROGRESS, &value, &len, true) == 0);
+}
+
+/* What a deletion that failed may leave of a snapshot: the volume comes from it no more. */
+static bool
+is_leftover(uint32_t vol)
+{
+	struct spdk_blob *blob = g_vols[VOL].blob != NULL ? g_vols[VOL].blob : g_vols[NEWER].blob;
+
+	if (!g_vols[vol].going || blob == NULL || !has_a_mark(g_vols[vol].blob)) {
+		return false;
+	}
+	while (blob != NULL && blob->id != g_vols[vol].id) {
+		blob = blob_lookup(g_bs, blob->parent_id);
+	}
+	return blob == NULL;
 }
 
 static void
@@ -221,8 +221,8 @@ check_owners(bool loaded)
 				owners[bs_lba_to_cluster(bs, blob->active.clusters[i])]++;
 			}
 		}
-		for (i = 0; i < blob->active.num_pages; i++) {
-			pages[blob->active.pages[i]] = 1;
+		for (i = 0; i < blob->clean.num_pages; i++) {
+			pages[blob->clean.pages[i]] = 1;
 		}
 		for (i = 0; i < blob->active.extent_pages_array_size; i++) {
 			pages[blob->active.extent_pages[i]] = 1;
@@ -243,7 +243,8 @@ check_owners(bool loaded)
 		num_quarantined += bs->quarantined_clusters != NULL &&
 				   spdk_bit_array_get(bs->quarantined_clusters, i);
 	}
-	pages[0] = 1;	/* never given: 0 is for none */
+	/* given to no other than the first volume: 0 is for none */
+	pages[0] = spdk_bit_array_get(bs->used_md_pages, 0);
 	for (i = 0; i < bs->md_len; i++) {
 		CU_ASSERT(spdk_bit_array_get(bs->used_md_pages, i) || !pages[i]);
 		num_lost_pages += spdk_bit_array_get(bs->used_md_pages, i) && !pages[i];
@@ -273,8 +274,10 @@ check_volumes(const char *what, const char *const *may, bool loaded)
 	uint32_t i, vol, num_clusters;
 
 	g_what = what;
-	check_blob(g_vols[VOL].blob, may,
-		   spdk_min(VOL_CLUSTERS, g_vols[VOL].blob->active.num_clusters) * UNITS);
+	if (g_vols[VOL].blob != NULL) {
+		check_blob(g_vols[VOL].blob, may,
+			   spdk_min(VOL_CLUSTERS, g_vols[VOL].blob->active.num_clusters) * UNITS);
+	}
 	for (vol = OTHER; vol < NUM_VOLS; vol++) {
 		if (g_vols[vol].blob == NULL || is_leftover(vol)) {
 			continue;
@@ -331,7 +334,9 @@ vols_open(void)
 		poll_threads();
 		/* one that was deleted is not there */
 		CU_ASSERT(g_bserrno == 0 ||
-			  ((i == OTHER || g_vols[i].going) && g_bserrno == -ENOENT));
+			  ((i == OTHER || g_vols[i].going) && g_bserrno == -ENOENT) ||
+			  /* the load that removes it had a fault: as is_there_after_delete() */
+			  (g_unmended && g_vols[i].going && g_bserrno == -ENODATA));
 		g_vols[i].blob = g_bserrno == 0 ? g_blob : NULL;
 		SPDK_CU_ASSERT_FATAL(g_vols[i].blob != NULL || i == OTHER || g_vols[i].going);
 	}
@@ -339,14 +344,45 @@ vols_open(void)
 	channel_get();
 }
 
+/* One that does not open cannot be deleted either: its space is lost. */
+static void
+check_all_open(void)
+{
+	uint32_t page = 0;
+
+	while ((page = spdk_bit_array_find_first_set(g_bs->used_blobids, page)) != UINT32_MAX) {
+		spdk_bs_open_blob(g_bs, bs_page_to_blobid(page), blob_op_with_handle_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		if (g_bserrno == 0) {
+			spdk_blob_close(g_blob, blob_op_complete, NULL);
+			poll_threads();
+		}
+		page++;
+	}
+}
+
+/* Each run makes several channels: as many requests as the tests need. */
+static struct spdk_bs_opts *
+store_opts(void)
+{
+	static struct spdk_bs_opts opts;
+
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	opts.cluster_sz = UNITS * UT_LBA;
+	opts.max_channel_ops = 64;
+	return &opts;
+}
+
 static void
 store_load(void)
 {
 	g_bs = NULL;
-	spdk_bs_load(ut_medium_dev(g_store_blocks), NULL, bs_op_with_handle_complete, NULL);
+	spdk_bs_load(ut_medium_dev(g_store_blocks), store_opts(), bs_op_with_handle_complete, NULL);
 	poll_threads();
 	CU_ASSERT(g_bserrno == 0);
 	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	check_all_open();
 }
 
 static void
@@ -377,20 +413,25 @@ vols_create(void)
 	may_be(3 * UNITS, UNITS, "0", "0");
 }
 
+static int
+store_init(void)
+{
+	g_bs = NULL;
+	spdk_bs_init(ut_medium_dev(BLOCKS), store_opts(), bs_op_with_handle_complete, NULL);
+	poll_threads();
+	return g_bserrno;
+}
+
 static void
 store_setup(void)
 {
-	struct spdk_bs_opts opts;
 	uint32_t i;
 
 	SPDK_STATIC_ASSERT(UT_MEDIUM_BLOCKS >= 2 * BLOCKS, "the store grows");
 	ut_medium_reset();
 	g_store_blocks = BLOCKS;
-	spdk_bs_opts_init(&opts, sizeof(opts));
-	opts.cluster_sz = UNITS * UT_LBA;
-	spdk_bs_init(ut_medium_dev(BLOCKS), &opts, bs_op_with_handle_complete, NULL);
-	poll_threads();
-	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_bs != NULL);
+	CU_ASSERT(store_init() == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
 	for (i = g_bs->total_clusters - g_bs->total_data_clusters; i < g_bs->total_clusters; i++) {
 		ut_medium_fill(i * UNITS, UNITS, 'S');
 	}
@@ -436,14 +477,12 @@ store_unload(void)
 	return wait_done();
 }
 
-/* A clean stop, and a start. Upstream does not flush the lists of what is in use before it writes
- * that they are good: the power stays on until the device has them. */
+/* A clean stop, and a start. The device may still have in its cache what the stop did not flush. */
 static void
 store_restart(void)
 {
 	vols_close();
 	CU_ASSERT(store_unload() == 0);
-	ut_medium_settle();
 	store_load();
 	vols_open();
 }
@@ -726,6 +765,18 @@ prepare_far_clone(void)
 	g_far = true;
 }
 
+/* The volume has grown since its snapshot, and written nothing where that one ends. */
+static void
+prepare_grown_clone(void)
+{
+	prepare_snapshot();
+	prepare_far(1);
+	CU_ASSERT(vol_write(g_vols[VOL].blob, 2 * FAR, UNITS, 'g') == 0);
+	CU_ASSERT(vol_flush() == 0);
+	CU_ASSERT(!g_use_extent_table || g_vols[VOL].blob->active.extent_pages[0] == 0);
+	g_far = true;
+}
+
 static int
 act_snapshot(void)
 {
@@ -747,6 +798,9 @@ act_snapshot(void)
 	if (g_blobid == g_vols[OTHER].id) {
 		/* that one was deleted, and has given its name */
 		g_vols[OTHER].id = 0;
+	}
+	if (g_blobid == g_vols[SNAPSHOT].id) {
+		g_vols[SNAPSHOT].id = 0;
 	}
 	g_vols[NEWER].id = g_blobid;
 	memcpy(g_newer, g_now, sizeof(g_newer));
@@ -794,6 +848,17 @@ prepare_two_snapshots(void)
 	may_be(3, 2, "m", "m");
 }
 
+/* The two have the same content: the volume may come from either. */
+static void
+prepare_same_snapshots(void)
+{
+	prepare_snapshot();
+	CU_ASSERT(act_snapshot() == 0);
+	CU_ASSERT(vol_write(g_vols[VOL].blob, 3, 2, 'm') == 0);
+	CU_ASSERT(vol_flush() == 0);
+	may_be(3, 2, "m", "m");
+}
+
 /* No cluster is left, and the volume has more of them than the metadata of the store. */
 static void
 prepare_full(void)
@@ -813,6 +878,14 @@ prepare_full_clone(void)
 	neighbour_takes_all();
 }
 
+/* A volume that could not be deleted is there, whole. Or the device wrote the zeroes and said that it
+ * failed: nothing is left to open, and asked again the deletion is done. */
+static bool
+is_there_after_delete(int rc)
+{
+	return rc == 0 ? g_bserrno == -ENOENT : g_bserrno == 0 || g_bserrno == -ENODATA;
+}
+
 /* The snapshot goes, what it has goes to the volume. */
 static int
 delete_snapshot(uint32_t vol)
@@ -824,10 +897,12 @@ delete_snapshot(uint32_t vol)
 		return 0;
 	}
 	g_ut_faults.on = false;
-	spdk_blob_close(g_vols[vol].blob, blob_op_complete, NULL);
-	poll_threads();
-	CU_ASSERT(g_bserrno == 0);
-	g_vols[vol].blob = NULL;
+	if (g_vols[vol].blob != NULL) {
+		spdk_blob_close(g_vols[vol].blob, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		g_vols[vol].blob = NULL;
+	}
 	g_vols[vol].going = true;
 	g_half_a_snapshot = true;
 	g_ut_faults.on = on;
@@ -835,15 +910,15 @@ delete_snapshot(uint32_t vol)
 	g_bserrno = 1;
 	spdk_bs_delete_blob(g_bs, g_vols[vol].id, blob_op_complete, NULL);
 	rc = wait_done();
-	CU_ASSERT(g_vols[VOL].blob->frozen_refcnt == 0);
+	CU_ASSERT(g_vols[VOL].blob == NULL || g_vols[VOL].blob->frozen_refcnt == 0);
 
 	g_ut_faults.on = false;
 	spdk_bs_open_blob(g_bs, g_vols[vol].id, blob_op_with_handle_complete, NULL);
 	poll_threads();
-	CU_ASSERT(g_bserrno == -ENOENT || (g_bserrno == 0 && rc != 0));
+	CU_ASSERT(is_there_after_delete(rc) || rc == -ENOENT);
 	g_vols[vol].blob = g_bserrno == 0 ? g_blob : NULL;
 	g_ut_faults.on = on;
-	if (g_vols[vol].blob != NULL) {
+	if (rc != 0) {
 		return rc;
 	}
 	/* another volume may have its name */
@@ -855,6 +930,17 @@ static int
 act_delete_snapshot(void)
 {
 	return delete_snapshot(SNAPSHOT);
+}
+
+/* As one that asks again does, for whom a snapshot that is not there is deleted. */
+static int
+next_delete_snapshot(uint32_t vol)
+{
+	bool gone = g_vols[vol].id != 0 && !spdk_bit_array_get(g_bs->used_blobids,
+			bs_blobid_to_page(g_vols[vol].id));
+	int rc = delete_snapshot(vol);
+
+	return rc == -ENOENT && gone ? 0 : rc;
 }
 
 static int
@@ -890,30 +976,33 @@ expect_flush(int rc)
 	}
 }
 
-/* Its metadata, in more than one page. */
+/* Its metadata, in more than one page after the first. */
 static int
 act_sync(void)
 {
 	static uint8_t value[3000];
 	struct spdk_blob *blob = g_vols[VOL].blob;
+	bool fired = ut_fault_fired();
 
 	CU_ASSERT(spdk_blob_set_xattr(blob, "one", value, sizeof(value)) == 0);
 	CU_ASSERT(spdk_blob_set_xattr(blob, "two", value, sizeof(value)) == 0);
+	CU_ASSERT(spdk_blob_set_xattr(blob, "three", value, sizeof(value)) == 0);
 	g_bserrno = 1;
 	spdk_blob_sync_md(blob, blob_op_complete, NULL);
 	poll_threads();
 	SPDK_CU_ASSERT_FATAL(g_bserrno <= 0);
+	/* a page that was not written is never taken for written */
+	CU_ASSERT(g_bserrno != 0 || fired == ut_fault_fired());
 	return g_bserrno;
 }
 
-/* A shrink that drops a lost cluster. */
 static int
-act_shrink(void)
+resize(uint64_t num_clusters)
 {
 	struct spdk_blob *blob = g_vols[VOL].blob;
 
 	g_bserrno = 1;
-	spdk_blob_resize(blob, 2, blob_op_complete, NULL);
+	spdk_blob_resize(blob, num_clusters, blob_op_complete, NULL);
 	poll_threads();
 	SPDK_CU_ASSERT_FATAL(g_bserrno <= 0);
 	if (g_bserrno == 0) {
@@ -923,6 +1012,20 @@ act_shrink(void)
 		SPDK_CU_ASSERT_FATAL(g_bserrno <= 0);
 	}
 	return g_bserrno;
+}
+
+/* A shrink that drops a lost cluster. */
+static int
+act_shrink(void)
+{
+	return resize(2);
+}
+
+/* The last extent page has more clusters, and there is one more page. */
+static int
+act_grow(void)
+{
+	return resize(SPDK_EXTENTS_PER_EP + 1);
 }
 
 static void
@@ -951,17 +1054,37 @@ act_delete(void)
 	g_bserrno = 1;
 	spdk_bs_delete_blob(g_bs, g_vols[OTHER].id, blob_op_complete, NULL);
 	rc = wait_done();
-	if (rc == 0) {
+	if (rc == 0 || rc == -ENOENT) {
 		return 0;
 	}
-	/* What is left of it: the whole volume, or nothing. */
 	g_ut_faults.on = false;
 	spdk_bs_open_blob(g_bs, g_vols[OTHER].id, blob_op_with_handle_complete, NULL);
 	poll_threads();
-	CU_ASSERT(g_bserrno == 0 || g_bserrno == -ENOENT);
+	CU_ASSERT(is_there_after_delete(rc));
 	g_vols[OTHER].blob = g_bserrno == 0 ? g_blob : NULL;
 	g_ut_faults.on = on;
-	return g_bserrno == 0 ? rc : 0;
+	return rc;
+}
+
+/* Its metadata has more than one page, new ones each time. */
+static int
+sync_long(uint32_t vol)
+{
+	static uint8_t value[3000];
+	struct spdk_blob *blob = g_vols[vol].blob;
+
+	CU_ASSERT(spdk_blob_set_xattr(blob, "one", value, sizeof(value)) == 0);
+	CU_ASSERT(spdk_blob_set_xattr(blob, "two", value, sizeof(value)) == 0);
+	g_bserrno = 1;
+	spdk_blob_sync_md(blob, blob_op_complete, NULL);
+	return wait_done();
+}
+
+static void
+prepare_other_long(void)
+{
+	CU_ASSERT(sync_long(OTHER) == 0);
+	CU_ASSERT(g_vols[OTHER].blob->active.num_pages > 1);
 }
 
 /* The I/O held, and let go. */
@@ -1043,6 +1166,43 @@ act_decouple(void)
 	return rc;
 }
 
+/* It has a cluster everywhere, and no parent. */
+static int
+act_inflate(void)
+{
+	struct spdk_io_channel *ch = spdk_bs_alloc_io_channel(g_bs);
+	bool is_clone = spdk_blob_is_clone(g_vols[VOL].blob);
+	int rc;
+
+	g_bserrno = 1;
+	spdk_bs_inflate_blob(g_bs, ch, g_vols[VOL].id, blob_op_complete, NULL);
+	rc = wait_done();
+	spdk_bs_free_io_channel(ch);
+	poll_threads();
+	CU_ASSERT(g_vols[VOL].blob->frozen_refcnt == 0);
+	CU_ASSERT(rc != 0 || !spdk_blob_is_thin_provisioned(g_vols[VOL].blob));
+	CU_ASSERT(spdk_blob_is_clone(g_vols[VOL].blob) == (rc != 0 && is_clone));
+	return rc;
+}
+
+/* From the newer snapshot to the older one. */
+static int
+act_set_parent(void)
+{
+	struct spdk_blob *blob = g_vols[VOL].blob;
+	int rc;
+
+	if (blob->parent_id == g_vols[SNAPSHOT].id) {
+		return 0;	/* done by the attempt that failed */
+	}
+	g_bserrno = 1;
+	spdk_bs_blob_set_parent(g_bs, blob->id, g_vols[SNAPSHOT].id, blob_op_complete, NULL);
+	rc = wait_done();
+	CU_ASSERT(blob->frozen_refcnt == 0);
+	CU_ASSERT(blob->parent_id == g_vols[rc == 0 ? SNAPSHOT : NEWER].id);
+	return rc;
+}
+
 static const struct act g_acts[] = {
 	{ "move", NULL, act_move, NULL },
 	{ "remap", NULL, act_remap, expect_remap },
@@ -1056,9 +1216,15 @@ static const struct act g_acts[] = {
 	{ "flush", prepare_flush, vol_flush, expect_flush },
 	{ "sync of the metadata", NULL, act_sync, NULL },
 	{ "shrink", prepare_lost, act_shrink, expect_shrink },
+	{ "grow", prepare_lost, act_grow, NULL },
 	{ "delete", NULL, act_delete, NULL },
+	{ "delete, metadata of several pages", prepare_other_long, act_delete, NULL },
 	{ "freeze", NULL, act_freeze, NULL },
 	{ "decouple", prepare_snapshot, act_decouple, NULL },
+	{ "decouple from the newer snapshot", prepare_two_snapshots, act_decouple, NULL },
+	{ "inflate", prepare_snapshot, act_inflate, NULL },
+	{ "inflate, no parent", NULL, act_inflate, NULL },
+	{ "set parent", prepare_same_snapshots, act_set_parent, NULL },
 	{ "snapshot", NULL, act_snapshot, NULL },
 	{ "snapshot of a clone", prepare_far_clone, act_snapshot, NULL },
 	{ "snapshot, no cluster left", prepare_full, act_snapshot, NULL },
@@ -1067,11 +1233,20 @@ static const struct act g_acts[] = {
 	{ "delete the newer snapshot", prepare_two_snapshots, act_delete_newer, NULL },
 	{ "delete the older snapshot", prepare_two_snapshots, act_delete_snapshot, NULL },
 	{ "delete a snapshot, no cluster left", prepare_full_clone, act_delete_snapshot, NULL },
+	{ "delete the snapshot of a grown volume", prepare_grown_clone, act_delete_snapshot, NULL },
 	{ "trim", NULL, act_trim, expect_trim },
 	{ "lost, trimmed", prepare_lost, act_trim_lost, expect_trim_lost },
 };
 
 static const struct act *g_act;
+
+/* It makes a snapshot, or deletes one, of a volume that has extent pages apart. */
+static bool
+is_of_a_far_clone(const struct act *act)
+{
+	return act->prepare == prepare_far_clone || act->prepare == prepare_two_snapshots ||
+	       act->prepare == prepare_grown_clone;
+}
 
 /* ── What comes after it ───────────────────────────────────────────── */
 
@@ -1088,6 +1263,8 @@ enum after {
 	AFTER_SNAPSHOT,
 	/* A clean stop */
 	AFTER_UNLOAD,
+	/* The power cut, but the act is the first change since a clean start */
+	AFTER_CLEAN_START,
 	AFTER_NUM,
 };
 
@@ -1111,7 +1288,7 @@ refuses_writes(void)
 }
 
 static const char *const g_after_names[] = {
-	"cut", "neighbour", "again", "write", "snapshot", "unload"
+	"cut", "neighbour", "again", "write", "snapshot", "unload", "cut, the store being clean"
 };
 
 static void
@@ -1120,6 +1297,227 @@ expect(int rc)
 	if (g_act->expect != NULL) {
 		g_act->expect(rc);
 	}
+}
+
+/* ── What was played already ───────────────────────────────────────── */
+
+/* Most faults, and most of the ways to lose the last writes, end where another has already. What
+ * follows depends on that place alone, and is played once for each: a key says which it is. */
+#define NUM_KEYS	(1u << 16)
+static uint64_t g_keys[NUM_KEYS];
+static uint32_t g_num_keys;
+static uint64_t g_key;
+
+static void
+key_add(const void *data, size_t len)
+{
+	uint64_t word;
+	size_t off, n;
+
+	for (off = 0; off < len; off += n) {
+		n = spdk_min(len - off, sizeof(word));
+		word = 0;
+		memcpy(&word, (const uint8_t *)data + off, n);
+		g_key ^= word;
+		g_key = (g_key << 29 | g_key >> 35) * 0x9e3779b97f4a7c15ULL + 1;
+	}
+}
+
+static void
+key_add_number(uint64_t n)
+{
+	key_add(&n, sizeof(n));
+}
+
+/* Of a pointer, only that there is one: each run has its own addresses. */
+static void
+key_add_struct(const void *data, size_t len)
+{
+	const uint64_t *word = data;
+	size_t i;
+
+	SPDK_CU_ASSERT_FATAL(len % sizeof(*word) == 0);
+	for (i = 0; i < len / sizeof(*word); i++) {
+		key_add_number(word[i] >> 44 != 0 && word[i] >> 47 == 0 ? 1 : word[i]);
+	}
+}
+
+static void
+key_add_bits(const struct spdk_bit_array *bits)
+{
+	uint32_t i;
+
+	key_add_number(spdk_bit_array_capacity(bits));
+	for (i = spdk_bit_array_find_first_set(bits, 0); i != UINT32_MAX;
+	     i = spdk_bit_array_find_first_set(bits, i + 1)) {
+		key_add_number(i);
+	}
+}
+
+static void
+key_add_blob(struct spdk_blob *blob)
+{
+	struct spdk_blob_lost_cluster *lost;
+	struct spdk_xattr_tailq *xattrs[] = { &blob->xattrs, &blob->xattrs_internal };
+	struct spdk_xattr *xattr;
+	size_t i;
+
+	key_add_struct(blob, sizeof(*blob));
+	key_add(blob->active.clusters, blob->active.num_clusters * sizeof(*blob->active.clusters));
+	key_add(blob->active.extent_pages,
+		blob->active.num_extent_pages * sizeof(*blob->active.extent_pages));
+	if (blob->active.pages != NULL) {
+		key_add(blob->active.pages, blob->active.num_pages * sizeof(*blob->active.pages));
+	}
+	if (blob->clean.pages != NULL) {
+		key_add(blob->clean.pages, blob->clean.num_pages * sizeof(*blob->clean.pages));
+	}
+	for (i = 0; i < SPDK_COUNTOF(xattrs); i++) {
+		TAILQ_FOREACH(xattr, xattrs[i], link) {
+			key_add(xattr->name, strlen(xattr->name));
+			key_add(xattr->value, xattr->value_len);
+		}
+	}
+	RB_FOREACH(lost, spdk_blob_lost_tree, &blob->lost_clusters) {
+		key_add_struct(lost, sizeof(*lost));
+		if (lost->written != NULL) {
+			SPDK_STATIC_ASSERT(UNITS <= 64, "one word");
+			key_add(lost->written, sizeof(*lost->written));
+		}
+	}
+}
+
+/* The store, but for what an operation under way holds: none is. */
+static void
+key_add_store(void)
+{
+	const struct spdk_bit_array *bits[] = {
+		g_bs->used_md_pages, g_bs->used_blobids, g_bs->open_blobids, g_bs->unread_blobids,
+		g_bs->quarantined_clusters
+	};
+	struct spdk_bs_unsettled *unsettled;
+	struct spdk_blob_list *snapshot, *clone;
+	struct bs_freed_cluster *freed;
+	struct spdk_blob *blob;
+	uint32_t i;
+
+	key_add_struct(g_bs, sizeof(*g_bs));
+	for (i = 0; i < SPDK_COUNTOF(bits); i++) {
+		if (bits[i] != NULL) {
+			key_add_bits(bits[i]);
+		}
+	}
+	for (i = 0; i < g_bs->total_clusters; i++) {
+		key_add_number(spdk_bit_pool_is_allocated(g_bs->used_clusters, i));
+	}
+	TAILQ_FOREACH(snapshot, &g_bs->snapshots, link) {
+		key_add_struct(snapshot, sizeof(*snapshot));
+		TAILQ_FOREACH(clone, &snapshot->clones, link) {
+			key_add_number(clone->id);
+		}
+	}
+	TAILQ_FOREACH(unsettled, &g_bs->unsettled, link) {
+		key_add_struct(unsettled, sizeof(*unsettled));
+	}
+	TAILQ_FOREACH(freed, &g_bs->freed_clusters, link) {
+		key_add_number(freed->cluster);
+	}
+	RB_FOREACH(blob, spdk_blob_tree, &g_bs->open_blobs) {
+		key_add_blob(blob);
+	}
+}
+
+/* What the test expects from there on */
+static void
+key_add_expected(const char *const *may)
+{
+	uint32_t i;
+
+	for (i = 0; i < VOL_UNITS; i++) {
+		key_add(may[i], strlen(may[i]));
+		if (g_newer[i] != NULL) {
+			key_add(g_newer[i], strlen(g_newer[i]));
+		}
+	}
+	key_add_struct(g_vols, sizeof(g_vols));
+	key_add_number(g_store_blocks);
+	key_add_number(g_neighbour_has);
+	key_add_number(g_use_extent_table);
+	key_add_number(g_far);
+	key_add_number(g_half_a_snapshot);
+	key_add_number(g_unmended);
+	key_add_number(g_bs_recover_md_window_bytes);
+}
+
+/* Is g_key new? It is not any more. */
+static bool
+key_is_new(void)
+{
+	uint32_t i;
+
+	SPDK_CU_ASSERT_FATAL(g_num_keys < NUM_KEYS / 2 && g_key != 0);
+	for (i = g_key % NUM_KEYS; g_keys[i] != 0; i = (i + 1) % NUM_KEYS) {
+		if (g_keys[i] == g_key) {
+			return false;
+		}
+	}
+	g_keys[i] = g_key;
+	g_num_keys++;
+	return true;
+}
+
+/* The faults of an act after which it leaves the store, or the device, as no other has. The first
+ * of the runs of an act finds them, the others play these alone. */
+static bool g_leaves_new[UT_FAULT_FROM_THEN_ON + 1][1000];
+
+static bool
+is_played_already(bool first)
+{
+	SPDK_CU_ASSERT_FATAL(g_ut_faults.at < SPDK_COUNTOF(g_leaves_new[0]));
+	if (first || g_leaves_new[g_ut_faults.mode][g_ut_faults.at]) {
+		return false;
+	}
+	/* as it did */
+	g_ut_faults.fired = true;
+	return true;
+}
+
+/* After the act, for what comes next in this test: 'next' says what. The run without a fault is
+ * always played: it ends ut_each_fault(). */
+static bool
+leaves_new(uint32_t next, int rc)
+{
+	struct ut_medium_write *w;
+	bool is_new;
+
+	g_key = 1;
+	key_add_number(g_act - g_acts);
+	key_add_number(next);
+	key_add_number(rc);
+	key_add_number(ut_fault_fired());
+	key_add(g_medium_hash, sizeof(g_medium_hash));
+	key_add(g_medium_now.hash, sizeof(g_medium_now.hash));
+	TAILQ_FOREACH(w, &g_medium_now.cached, link) {
+		key_add_number(w->lba);
+		key_add_number(w->num_blocks);
+		key_add(w->hash, w->num_blocks * sizeof(w->hash[0]));
+	}
+	key_add_store();
+	key_add_expected(g_now);
+	key_add_expected(g_after_cut);
+	is_new = key_is_new() || !ut_fault_fired();
+	g_leaves_new[g_ut_faults.mode][g_ut_faults.at] = is_new;
+	return is_new;
+}
+
+/* The device, as the power leaves it */
+static bool
+device_is_new(void)
+{
+	g_key = 2;
+	key_add(g_medium_hash, sizeof(g_medium_hash));
+	key_add_expected(g_after_cut);
+	return key_is_new();
 }
 
 /* The power goes, and comes back: the volumes are what they may be, in each way the device can
@@ -1134,6 +1532,9 @@ power_comes_back(void)
 	}
 	for (cut = 0; cut < ut_medium_cuts(); cut++) {
 		ut_medium_power_on(cut);
+		if (!device_is_new()) {
+			continue;
+		}
 		store_load();
 		vols_open();
 		check_volumes("after a power cut", g_after_cut, true);
@@ -1171,15 +1572,29 @@ takes_writes(uint32_t cluster)
 }
 
 static void
+run_stops(void)
+{
+	store_drop();
+	ut_medium_settle();
+}
+
+static void
 run_act(void)
 {
 	unsigned int failures = CU_get_number_of_failures();
+	bool first = g_after == AFTER_CUT || g_after == AFTER_CLEAN_START;
 	uint32_t i;
 	int rc;
 
+	if (is_played_already(first)) {
+		return;
+	}
 	store_setup();
 	if (g_act->prepare != NULL) {
 		g_act->prepare();
+	}
+	if (g_after == AFTER_CLEAN_START) {
+		store_restart();
 	}
 	g_medium.num_landing = g_num_landing;
 	ut_faults_on();
@@ -1190,6 +1605,10 @@ run_act(void)
 	poll_threads();
 	CU_ASSERT(rc == 0 || ut_fault_fired());
 	expect(rc);
+	if (first && !leaves_new(g_after, rc)) {
+		run_stops();
+		return;
+	}
 	check_volumes("after the act", g_now, false);
 
 	switch (g_after) {
@@ -1240,7 +1659,8 @@ run_act(void)
 static void
 test_acts(void)
 {
-	static const uint32_t landing[] = { 0, 1, UINT32_MAX };
+	/* 1 first: some of what comes after is played with it alone */
+	static const uint32_t landing[] = { 1, 0, UINT32_MAX };
 	uint64_t n;
 	uint32_t i;
 	size_t j;
@@ -1251,8 +1671,13 @@ test_acts(void)
 			continue;
 		}
 		n = 0;
-		for (g_after = 0; g_after < AFTER_NUM; g_after++) {
-			for (j = 0; j < SPDK_COUNTOF(landing); j++) {
+		for (j = 0; j < SPDK_COUNTOF(landing); j++) {
+			for (g_after = 0; g_after < AFTER_NUM; g_after++) {
+				if (g_after == AFTER_CLEAN_START &&
+				    g_act->prepare == prepare_lost_half) {
+					/* a stop forgets which blocks of a cluster were written */
+					continue;
+				}
 				if (landing[j] != 1 && (g_after == AFTER_AGAIN || g_after == AFTER_SNAPSHOT ||
 							g_after == AFTER_UNLOAD)) {
 					continue;
@@ -1347,7 +1772,7 @@ run_load_after_cut(void)
 	g_medium.spare_requests = true;	/* as run_load() */
 	ut_faults_on();
 	g_bs = NULL;
-	spdk_bs_load(ut_medium_dev(g_store_blocks), NULL, bs_op_with_handle_complete, NULL);
+	spdk_bs_load(ut_medium_dev(g_store_blocks), store_opts(), bs_op_with_handle_complete, NULL);
 	poll_threads();
 	ut_faults_off();
 	g_medium.spare_requests = false;
@@ -1383,7 +1808,7 @@ test_load_after_cut(void)
 
 	for (i = 0; i < SPDK_COUNTOF(g_acts); i++) {
 		g_act = &g_acts[i];
-		if ((g_act->prepare != prepare_far_clone && g_act->prepare != prepare_two_snapshots) ||
+		if (!is_of_a_far_clone(g_act) ||
 		    (getenv("UT_ACT") != NULL && strcmp(getenv("UT_ACT"), g_act->name) != 0)) {
 			continue;
 		}
@@ -1397,6 +1822,370 @@ test_load_after_cut(void)
 	}
 }
 
+/* ── What is asked next ────────────────────────────────────────────── */
+
+/* The device is well again, the process goes on, and the act may have left something half done, on the
+ * device or in memory. Any other operation on the volume, or on a snapshot of it, does what it says. */
+
+static int
+next_delete_volume(void)
+{
+	if (g_vols[VOL].id == 0) {
+		return 0;
+	}
+	if (g_vols[VOL].blob != NULL) {
+		spdk_blob_close(g_vols[VOL].blob, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		g_vols[VOL].blob = NULL;
+	}
+	g_far = false;
+	g_bserrno = 1;
+	spdk_bs_delete_blob(g_bs, g_vols[VOL].id, blob_op_complete, NULL);
+	g_vols[VOL].id = 0;
+	return wait_done();
+}
+
+/* The extent pages go that a snapshot may name. */
+static int
+next_shrink(void)
+{
+	g_far = false;
+	return resize(VOL_CLUSTERS);
+}
+
+static int
+next_grow(void)
+{
+	if (!spdk_blob_is_thin_provisioned(g_vols[VOL].blob)) {
+		return 0;	/* the store has not that many clusters */
+	}
+	return resize(3 * SPDK_EXTENTS_PER_EP + 2);
+}
+
+/* One more, or the same again. Those the test follows are two. */
+static int
+next_snapshot(void)
+{
+	bool going = g_vols[NEWER].going;
+
+	if (g_vols[NEWER].id != 0) {
+		spdk_bs_create_snapshot(g_bs, g_vols[VOL].id, NULL, blob_op_with_id_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		if (g_bserrno != 0 || (going && g_blobid == g_vols[NEWER].id)) {
+			g_vols[NEWER].going = false;
+			memcpy(g_newer, g_now, sizeof(g_newer));
+			return g_bserrno;
+		}
+		spdk_bs_delete_blob(g_bs, g_blobid, blob_op_complete, NULL);
+		return wait_done();
+	}
+	return act_snapshot();
+}
+
+static uint32_t g_num_clones;
+
+static int
+next_clone(void)
+{
+	int rc;
+
+	if (g_vols[SNAPSHOT].id == 0) {
+		return 0;
+	}
+	rc = act_clone();
+	g_num_clones += rc == 0;
+	/* the volume had all of it already: the rest is done, and there is none to clone */
+	return (rc == -ENOENT || rc == -ENODATA) && g_vols[SNAPSHOT].going ? 0 : rc;
+}
+
+static int
+next_delete_older(void)
+{
+	int rc = next_delete_snapshot(SNAPSHOT);
+
+	if (rc == -EBUSY && g_vols[NEWER].id != 0 && !g_vols[NEWER].going && g_vols[VOL].blob != NULL &&
+	    g_vols[VOL].blob->parent_id == g_vols[SNAPSHOT].id) {
+		/* it has two clones: the volume has left the newer one for it */
+		g_vols[SNAPSHOT].going = false;
+		return 0;
+	}
+	return rc;
+}
+
+static int
+next_delete_newer(void)
+{
+	return next_delete_snapshot(NEWER);
+}
+
+/* What a discard leaves is not told, but a restart does not change it. */
+static int
+next_trim(void)
+{
+	static const char *const one_of[] = { "0", "a", "n" };
+	uint8_t block[UT_LBA];
+	uint32_t i;
+	size_t j;
+	int rc;
+
+	if (refuses_writes()) {
+		return 0;
+	}
+	rc = vol_io(g_vols[VOL].blob, SPDK_BLOB_UNMAP, UNITS, UNITS, NULL);
+	if (rc == 0) {
+		rc = vol_flush();
+	}
+	for (i = UNITS; rc == 0 && i < 2 * UNITS; i++) {
+		CU_ASSERT(vol_io(g_vols[VOL].blob, SPDK_BLOB_READ, i, 1, block) == 0);
+		for (j = 0; j < SPDK_COUNTOF(one_of) && (block[0] == 0 ? '0' : block[0]) != one_of[j][0]; j++) {
+		}
+		SPDK_CU_ASSERT_FATAL(j < SPDK_COUNTOF(one_of));
+		may_be(i, 1, one_of[j], one_of[j]);
+	}
+	return rc;
+}
+
+static const struct {
+	const char	*name;
+	int		(*op)(void);
+	/* It does what is left of the deletion of these first */
+	uint32_t	settles;
+} g_next_ops[] = {
+	{ "delete the snapshot", next_delete_older, 1 << SNAPSHOT | 1 << NEWER },
+	{ "delete the newer snapshot", next_delete_newer, 1 << NEWER },
+	{ "delete the volume", next_delete_volume, 1 << SNAPSHOT | 1 << NEWER },
+	{ "decouple", act_decouple },
+	{ "snapshot", next_snapshot, 1 << SNAPSHOT | 1 << NEWER },
+	{ "clone", next_clone, 1 << SNAPSHOT },
+	{ "shrink", next_shrink, 1 << SNAPSHOT | 1 << NEWER },
+	{ "grow", next_grow },
+	{ "trim", next_trim },
+};
+
+static uint32_t g_next;
+static bool g_next_cut;
+
+/* Nobody has a snapshot open that is being deleted. */
+static void
+going_close(void)
+{
+	uint32_t i;
+
+	for (i = SNAPSHOT; i <= NEWER; i++) {
+		if (g_vols[i].going && g_vols[i].blob != NULL) {
+			spdk_blob_close(g_vols[i].blob, blob_op_complete, NULL);
+			poll_threads();
+			CU_ASSERT(g_bserrno == 0);
+			g_vols[i].blob = NULL;
+		}
+	}
+}
+
+static void
+going_open(void)
+{
+	uint32_t i;
+
+	for (i = SNAPSHOT; i <= NEWER; i++) {
+		if (g_vols[i].going && g_vols[i].id != 0 && g_vols[i].blob == NULL) {
+			spdk_bs_open_blob(g_bs, g_vols[i].id, blob_op_with_handle_complete, NULL);
+			poll_threads();
+			CU_ASSERT(g_bserrno == 0 || g_bserrno == -ENOENT || g_bserrno == -ENODATA);
+			g_vols[i].blob = g_bserrno == 0 ? g_blob : NULL;
+		}
+	}
+}
+
+static void
+run_next(void)
+{
+	unsigned int failures = CU_get_number_of_failures();
+	bool first = g_next == 0 && !g_next_cut;
+	int rc, next_rc;
+
+	if (is_played_already(first)) {
+		return;
+	}
+	store_setup();
+	g_num_clones = 0;
+	if (g_act->prepare != NULL) {
+		g_act->prepare();
+	}
+	g_medium.num_landing = g_num_landing;
+	ut_faults_on();
+	rc = g_act->act();
+	ut_faults_off();
+	spdk_delay_us(SPDK_SEC_TO_USEC);
+	poll_threads();
+
+	if (first && !leaves_new(AFTER_NUM, rc)) {
+		run_stops();
+		return;
+	}
+	going_close();
+	next_rc = g_next_ops[g_next].op();
+	CU_ASSERT(next_rc == 0);
+	going_open();
+	/* whole or gone, but for one that is not of the volume, nor asked for */
+	CU_ASSERT(!is_leftover(NEWER) || !(g_next_ops[g_next].settles & (1 << NEWER)));
+	CU_ASSERT(!is_leftover(SNAPSHOT) || !(g_next_ops[g_next].settles & (1 << SNAPSHOT)) ||
+		  g_vols[NEWER].id != 0);
+	check_volumes("after the next operation", g_now, false);
+	if (g_vols[VOL].blob != NULL && !refuses_writes()) {
+		CU_ASSERT(vol_write(g_vols[VOL].blob, 0, 1, 'w') == 0);
+		CU_ASSERT(vol_io(g_vols[VOL].blob, SPDK_BLOB_UNMAP, 3 * UNITS, UNITS, NULL) == 0);
+		CU_ASSERT(vol_flush() == 0);
+		may_be(0, 1, "w", "w");
+		may_be(3 * UNITS, UNITS, "n0", "n0");
+	}
+	/* what one of them gave up is another volume's at once */
+	neighbour_takes_all();
+	check_volumes("beside a neighbour", g_now, false);
+
+	if (!g_next_cut) {
+		store_restart();
+		check_volumes("loaded", g_now, true);
+		/* and all of it can go */
+		going_close();
+		CU_ASSERT(next_delete_volume() == 0);
+		CU_ASSERT(next_delete_newer() == 0);
+		if (g_num_clones == 0) {
+			CU_ASSERT(next_delete_older() == 0);
+			store_restart();
+			CU_ASSERT(spdk_bit_array_count_set(g_bs->used_blobids) == 2);
+			CU_ASSERT(g_bs->total_data_clusters - spdk_bs_free_cluster_count(g_bs) ==
+				  1 + g_neighbour_has);
+		}
+		going_open();
+		check_volumes("without the volume", g_now, false);
+	}
+	power_cuts();
+	if (CU_get_number_of_failures() != failures) {
+		printf("\n  %s returned %d, %" PRIu32 " landing, then %s returned %d, then %s", g_act->name, rc,
+		       g_num_landing, g_next_ops[g_next].name, next_rc, g_next_cut ? "a cut" : "a restart");
+	}
+}
+
+static void
+test_next_operation(void)
+{
+	uint32_t i;
+
+	for (i = 0; i < SPDK_COUNTOF(g_acts); i++) {
+		g_act = &g_acts[i];
+		if ((!is_of_a_far_clone(g_act) && g_act->act != act_decouple && g_act->act != act_inflate &&
+		     g_act->act != act_set_parent) ||
+		    (getenv("UT_ACT") != NULL && strcmp(getenv("UT_ACT"), g_act->name) != 0)) {
+			continue;
+		}
+		for (g_num_landing = 0; g_num_landing < 2; g_num_landing++) {
+			for (g_next = 0; g_next < SPDK_COUNTOF(g_next_ops); g_next++) {
+				g_next_cut = false;
+				CU_ASSERT(ut_each_fault(run_next) > 0);
+				g_next_cut = true;
+				CU_ASSERT(ut_each_fault(run_next) > 0);
+			}
+		}
+	}
+}
+
+/* The volume could not leave the newer snapshot, and the device may have it as a clone of the older one,
+ * which is to be deleted: the volume is written again first, and that may fail too. */
+static void
+run_settle(void)
+{
+	int rc;
+
+	store_setup();
+	prepare_two_snapshots();
+	/* nothing to copy: the root page alone */
+	CU_ASSERT(vol_write(g_vols[VOL].blob, 0, VOL_UNITS, 'n') == 0);
+	CU_ASSERT(vol_write(g_vols[VOL].blob, FAR, UNITS, 'f') == 0);
+	CU_ASSERT(vol_write(g_vols[VOL].blob, 2 * FAR, UNITS, 'g') == 0);
+	CU_ASSERT(vol_flush() == 0);
+	may_be(0, VOL_UNITS, "n", "n");
+	g_medium.num_landing = g_num_landing;
+	g_medium.fail_lba = bs_md_page_to_lba(g_bs, bs_blobid_to_page(g_vols[VOL].id));
+	CU_ASSERT(act_decouple() == -EIO);
+	CU_ASSERT(g_medium.fail_lba == 0);
+	CU_ASSERT(g_vols[VOL].blob->parent_id == g_vols[NEWER].id);
+	CU_ASSERT(!TAILQ_EMPTY(&g_bs->unsettled));
+
+	ut_faults_on();
+	rc = next_delete_older();
+	ut_faults_off();
+	CU_ASSERT(rc == 0 || ut_fault_fired());
+	CU_ASSERT(next_delete_older() == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_bs->unsettled));
+	check_volumes("without the older snapshot", g_now, false);
+	power_cuts();
+}
+
+static void
+test_settle(void)
+{
+	for (g_num_landing = 0; g_num_landing < 2; g_num_landing++) {
+		CU_ASSERT(ut_each_fault(run_settle) > 0);
+	}
+}
+
+/* Two volumes come from the snapshot. One could not be deleted: it is a clone still, and the snapshot
+ * stays for it. */
+static bool g_cut_before_again;
+
+static void
+run_delete_clone(void)
+{
+	bool deleted;
+	int rc;
+
+	store_setup();
+	CU_ASSERT(act_delete() == 0);
+	prepare_snapshot();
+	g_blobid = SPDK_BLOBID_INVALID;
+	spdk_bs_create_clone(g_bs, g_vols[SNAPSHOT].id, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
+	g_vols[OTHER].id = g_blobid;
+	spdk_bs_open_blob(g_bs, g_blobid, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
+	g_vols[OTHER].blob = g_blob;
+	CU_ASSERT(vol_write(g_blob, 0, UNITS, 'b') == 0);
+	CU_ASSERT(vol_flush() == 0);
+
+	g_medium.num_landing = g_num_landing;
+	ut_faults_on();
+	deleted = act_delete() == 0;
+	ut_faults_off();
+	CU_ASSERT(deleted || ut_fault_fired());
+	rc = act_delete_snapshot();
+	CU_ASSERT(rc == (deleted ? 0 : -EBUSY));
+	check_volumes("after the snapshot", g_now, false);
+	if (!g_cut_before_again) {
+		CU_ASSERT(deleted || act_delete() == 0);
+		CU_ASSERT(act_delete_snapshot() == 0);
+		check_volumes("done again", g_now, false);
+		store_restart();
+		check_volumes("loaded", g_now, true);
+	}
+	power_cuts();
+}
+
+static void
+test_delete_clone(void)
+{
+	uint32_t i;
+
+	for (i = 0; i < 4; i++) {
+		g_cut_before_again = i & 1;
+		g_num_landing = i >> 1;
+		CU_ASSERT(ut_each_fault(run_delete_clone) > 0);
+	}
+}
+
 /* A load has all the volumes, or fails and leaves the device to the next one. */
 static void
 run_clean_load(void)
@@ -1404,12 +2193,11 @@ run_clean_load(void)
 	store_setup();
 	vols_close();
 	CU_ASSERT(store_unload() == 0);
-	ut_medium_settle();
 
 	g_medium.spare_requests = true;	/* as run_load() */
 	ut_faults_on();
 	g_bs = NULL;
-	spdk_bs_load(ut_medium_dev(g_store_blocks), NULL, bs_op_with_handle_complete, NULL);
+	spdk_bs_load(ut_medium_dev(g_store_blocks), store_opts(), bs_op_with_handle_complete, NULL);
 	poll_threads();
 	ut_faults_off();
 	g_medium.spare_requests = false;
@@ -1429,6 +2217,59 @@ static void
 test_clean_load(void)
 {
 	CU_ASSERT(ut_each_fault(run_clean_load) > 0);
+}
+
+/* The load goes on past a blob that it cannot read, and does not know whose clone it is. The volume opens
+ * later: its snapshot was not deleted as one that nobody needs. */
+static bool g_opened_before;
+
+static void
+run_load_then_delete_snapshot(void)
+{
+	int rc = 0;
+
+	store_setup();
+	prepare_far_clone();
+	vols_close();
+	CU_ASSERT(store_unload() == 0);
+	ut_medium_settle();
+
+	g_medium.spare_requests = true;	/* as run_load() */
+	ut_faults_on();
+	g_bs = NULL;
+	spdk_bs_load(ut_medium_dev(g_store_blocks), store_opts(), bs_op_with_handle_complete, NULL);
+	poll_threads();
+	ut_faults_off();
+	g_medium.spare_requests = false;
+	if (g_bserrno != 0) {
+		CU_ASSERT(g_medium_num_devs == 0);
+		store_load();
+	}
+	if (!g_opened_before) {
+		g_vols[SNAPSHOT].going = true;
+		g_half_a_snapshot = true;
+		g_bserrno = 1;
+		spdk_bs_delete_blob(g_bs, g_vols[SNAPSHOT].id, blob_op_complete, NULL);
+		rc = wait_done();
+		CU_ASSERT(rc == 0 || (rc == -EBUSY && ut_fault_fired()));
+	}
+	vols_open();
+	check_volumes("loaded", g_now, false);
+	CU_ASSERT(next_delete_snapshot(SNAPSHOT) == 0);
+	CU_ASSERT(g_vols[VOL].blob->parent_id == SPDK_BLOBID_INVALID);
+	check_volumes("without the snapshot", g_now, false);
+	store_restart();
+	check_volumes("loaded again", g_now, true);
+	power_cuts();
+}
+
+static void
+test_load_then_delete_snapshot(void)
+{
+	g_opened_before = false;
+	CU_ASSERT(ut_each_fault(run_load_then_delete_snapshot) > 0);
+	g_opened_before = true;
+	CU_ASSERT(ut_each_fault(run_load_then_delete_snapshot) > 0);
 }
 
 /* No page is left for the metadata of one more volume. */
@@ -1451,20 +2292,119 @@ test_clone_without_metadata_page(void)
 	ut_medium_settle();
 }
 
-/* On SPDK's own lines, but they are how a volume gets the name of its parent. */
+/* On SPDK's own lines: those that have this in them. */
 static void
-fail_xattrs(bool on)
+fail_lines(const char *what, bool on)
 {
 	struct ut_fault_site **i, *s;
 	char code[512];
 
 	UT_FAULT_FOREACH_SITE(i, s) {
 		ut_fault_source(s, code, sizeof(code));
-		if (strstr(s->file, "lib/blob/blobstore.c") != NULL && strstr(code, "xattr") != NULL) {
+		if (strstr(s->file, "lib/blob/blobstore.c") != NULL && strstr(code, what) != NULL) {
 			/* 0: looked up again */
 			s->in_scope = on ? 1 : 0;
 		}
 	}
+}
+
+/* A clone that is refused is not there. One that is given has its data, and keeps its snapshot. */
+static void
+run_clone(void)
+{
+	spdk_blob_id clone;
+	uint32_t num_blobs;
+	int rc, delete_rc;
+
+	store_setup();
+	prepare_snapshot();
+	num_blobs = spdk_bit_array_count_set(g_bs->used_blobids);
+	g_medium.num_landing = g_num_landing;
+	ut_faults_on();
+	rc = act_clone();
+	ut_faults_off();
+	clone = g_blobid;
+	CU_ASSERT(rc == 0 || ut_fault_fired());
+	CU_ASSERT(spdk_bit_array_count_set(g_bs->used_blobids) == num_blobs + (rc == 0));
+
+	delete_rc = act_delete_snapshot();
+	/* a device that refuses all of it may have the clone after a power cut */
+	CU_ASSERT(delete_rc == (rc == 0 ? -EBUSY : 0) ||
+		  (delete_rc == -EBUSY && g_ut_faults.mode == UT_FAULT_FROM_THEN_ON));
+	check_volumes("after the snapshot", g_now, false);
+	store_restart();
+	if (rc == 0) {
+		spdk_bs_open_blob(g_bs, clone, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+	}
+	if (rc == 0 && g_bserrno == 0) {
+		CU_ASSERT(vol_io(g_blob, SPDK_BLOB_READ, 0, 1, g_buf) == 0 && block_reads(g_buf) == 'a');
+		spdk_blob_close(g_blob, blob_op_complete, NULL);
+		poll_threads();
+	}
+	check_volumes("loaded", g_now, true);
+	power_cuts();
+}
+
+static void
+test_clone(void)
+{
+	/* how the snapshot gets to know its clone */
+	fail_lines("_entry = calloc", true);
+	for (g_num_landing = 0; g_num_landing < 3; g_num_landing++) {
+		CU_ASSERT(ut_each_fault(run_clone) > 0);
+	}
+	fail_lines("_entry = calloc", false);
+}
+
+/* No memory to tell a snapshot of its clone. An operation that is refused for it costs nothing to the
+ * snapshots. One that is done keeps them all, until the next load: closed, the volume holds none. */
+static void
+run_unlisted(void)
+{
+	int rc, newer_rc, older_rc;
+
+	store_setup();
+	g_act->prepare();
+	ut_faults_on();
+	rc = g_act->act();
+	ut_faults_off();
+	spdk_delay_us(SPDK_SEC_TO_USEC);
+	poll_threads();
+
+	spdk_blob_close(g_vols[VOL].blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_vols[VOL].blob = NULL;
+	newer_rc = next_delete_newer();
+	older_rc = next_delete_older();
+	CU_ASSERT(newer_rc == 0 || (rc == 0 && newer_rc == -EBUSY));
+	CU_ASSERT(older_rc == 0 || (rc == 0 && older_rc == -EBUSY));
+
+	store_restart();
+	check_volumes("loaded", g_now, true);
+	CU_ASSERT(next_delete_newer() == 0);
+	CU_ASSERT(next_delete_older() == 0);
+	check_volumes("without the snapshots", g_now, false);
+	power_cuts();
+}
+
+static void
+test_unlisted(void)
+{
+	static const struct act acts[] = {
+		{ "set parent", prepare_same_snapshots, act_set_parent, NULL },
+		{ "snapshot", prepare_far_clone, act_snapshot, NULL },
+	};
+	uint32_t i;
+
+	fail_lines("_entry = calloc", true);
+	for (i = 0; i < SPDK_COUNTOF(acts); i++) {
+		g_act = &acts[i];
+		CU_ASSERT(ut_each_fault(run_unlisted) > 0);
+	}
+	fail_lines("_entry = calloc", false);
 }
 
 /* Whatever happens to a snapshot, the volume has its data: what each has moves to the other. */
@@ -1473,19 +2413,110 @@ test_snapshots_cut_short(void)
 {
 	uint32_t i;
 
-	fail_xattrs(true);
+	/* how a volume gets the name of its parent */
+	fail_lines("xattr", true);
 	for (i = 0; i < SPDK_COUNTOF(g_acts); i++) {
 		g_act = &g_acts[i];
-		if ((g_act->prepare != prepare_far_clone && g_act->prepare != prepare_two_snapshots) ||
+		if (!is_of_a_far_clone(g_act) ||
 		    (getenv("UT_ACT") != NULL && strcmp(getenv("UT_ACT"), g_act->name) != 0)) {
 			continue;
 		}
 		CU_ASSERT(ut_each_fault(run_act_cut_short) > 0);
 	}
-	fail_xattrs(false);
+	fail_lines("xattr", false);
+}
+
+/* The pages that a volume's metadata leaves are the neighbour's at once. It has them no more: neither
+ * the next sync, nor the volume that opens, takes them for its own. */
+static void
+run_sync_long(void)
+{
+	int rc;
+
+	store_setup();
+	prepare_other_long();
+	ut_faults_on();
+	rc = sync_long(OTHER);
+	ut_faults_off();
+	CU_ASSERT(rc == 0 || ut_fault_fired());
+	CU_ASSERT(sync_long(NEIGHBOUR) == 0);
+	CU_ASSERT(sync_long(OTHER) == 0);
+	check_volumes("synced", g_now, false);
+	store_restart();
+	check_volumes("loaded", g_now, true);
+
+	spdk_blob_close(g_vols[OTHER].blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	ut_faults_on();
+	spdk_bs_open_blob(g_bs, g_vols[OTHER].id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	ut_faults_off();
+	if (g_bserrno != 0) {
+		CU_ASSERT(ut_fault_fired());
+		spdk_bs_open_blob(g_bs, g_vols[OTHER].id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+	}
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
+	g_vols[OTHER].blob = g_blob;
+	CU_ASSERT(sync_long(OTHER) == 0);
+	check_volumes("opened, synced", g_now, false);
+	power_cuts();
+}
+
+static void
+test_sync_long(void)
+{
+	fail_lines("active.pages)", true);
+	CU_ASSERT(ut_each_fault(run_sync_long) > 0);
+	fail_lines("active.pages)", false);
 }
 
 /* ── The store goes, and comes back ────────────────────────────────── */
+
+/* A store is created where there was one. It has none of its volumes, whatever comes, or it is refused
+ * and the disk is free. */
+static void
+run_init(void)
+{
+	uint32_t cut;
+	int rc;
+
+	store_setup();
+	store_drop();
+	ut_medium_settle();
+
+	ut_faults_on();
+	rc = store_init();
+	ut_faults_off();
+	if (rc != 0) {
+		CU_ASSERT(ut_fault_fired() && g_bs == NULL);
+		CU_ASSERT(g_medium_num_devs == 0);
+		CU_ASSERT(store_init() == 0);
+	}
+	memset(g_vols, 0, sizeof(g_vols));
+	spdk_bs_create_blob(g_bs, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+
+	ut_medium_power_off();
+	CU_ASSERT(store_unload() == 0);
+	for (cut = 0; cut < ut_medium_cuts(); cut++) {
+		ut_medium_power_on(cut);
+		store_load();
+		CU_ASSERT(spdk_bit_array_count_set(g_bs->used_blobids) == 1);
+		CU_ASSERT(store_unload() == 0);
+	}
+	g_bs = NULL;
+	ut_medium_forget();
+	ut_medium_settle();
+}
+
+static void
+test_init(void)
+{
+	CU_ASSERT(ut_each_fault(run_init) > 0);
+}
 
 /* Clusters set aside by a remap, one a discard just gave up. */
 static void
@@ -1512,13 +2543,27 @@ run_unload(void)
 	CU_ASSERT(rc == 0 || ut_fault_fired());
 	if (rc != 0 && rc != -EIO) {
 		/* It is still there. A device that fails is taken for one that is gone. */
-		rc = store_unload();
-		CU_ASSERT(rc == 0);
-	}
-	if (rc == 0) {
-		ut_medium_settle();	/* as store_restart() */
+		CU_ASSERT(store_unload() == 0);
 	}
 	g_bs = NULL;
+	power_cuts();
+}
+
+/* The store, clean until then, is given more room, and a cluster of a volume goes there. */
+static void
+run_move_in_a_grown_store(void)
+{
+	store_setup();
+	store_restart();
+	g_store_blocks = 2 * BLOCKS;
+	g_bs->dev->blockcnt = g_store_blocks;
+	ut_faults_on();
+	g_bserrno = 1;
+	spdk_bs_grow_live(g_bs, bs_op_complete, NULL);
+	(void)wait_done();
+	CU_ASSERT(act_move() == 0 || ut_fault_fired());
+	ut_faults_off();
+	check_volumes("grown, then moved", g_now, false);
 	power_cuts();
 }
 
@@ -1536,7 +2581,7 @@ run_load(void)
 	g_medium.spare_requests = true;
 	ut_faults_on();
 	g_bs = NULL;
-	spdk_bs_load(ut_medium_dev(BLOCKS), NULL, bs_op_with_handle_complete, NULL);
+	spdk_bs_load(ut_medium_dev(BLOCKS), store_opts(), bs_op_with_handle_complete, NULL);
 	poll_threads();
 	ut_faults_off();
 	CU_ASSERT(g_bserrno == 0 || ut_fault_fired());
@@ -1591,6 +2636,230 @@ run_open_with_stale_list(void)
 	power_cuts();
 }
 
+/* The extent page of the volume has not as many clusters as the volume: it is as a target before 0230
+ * wrote it, or as a resize that was cut short left it. It is put right as the volume opens. */
+static uint32_t g_page_clusters;
+
+static void
+run_open_with_resized_extent(void)
+{
+	struct spdk_blob_md_descriptor_extent_page *desc;
+	struct spdk_blob_md_page *page;
+	uint32_t i;
+	int rc = 1;
+
+	store_setup();
+	page = (void *)(g_medium_data +
+			bs_md_page_to_lba(g_bs, g_vols[VOL].blob->active.extent_pages[0]) * UT_LBA);
+	desc = (void *)page->descriptors;
+	for (i = VOL_CLUSTERS; i < g_page_clusters; i++) {
+		/* since the resize that did not come to its end, they are others' */
+		desc->cluster_idx[i] = bs_lba_to_cluster(g_bs, g_vols[OTHER].blob->active.clusters[0]);
+	}
+	desc->length = sizeof(desc->start_cluster_idx) + g_page_clusters * sizeof(desc->cluster_idx[0]);
+	page->crc = blob_md_page_calc_crc(page);
+	ut_medium_touch(((uint8_t *)page - g_medium_data) / UT_LBA);
+	ut_medium_settle();
+	vols_close();
+
+	for (i = 0; i < 2 && rc != 0; i++) {
+		if (i == 0) {
+			ut_faults_on();
+		}
+		g_blob = NULL;
+		spdk_bs_open_blob(g_bs, g_vols[VOL].id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		ut_faults_off();
+		rc = g_bserrno;
+		CU_ASSERT(rc == 0 || (i == 0 && ut_fault_fired()));
+	}
+	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
+	CU_ASSERT(spdk_blob_get_num_clusters(g_blob) == VOL_CLUSTERS);
+	spdk_blob_close(g_blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	vols_open();
+	CU_ASSERT(vol_write(g_vols[VOL].blob, 3 * UNITS, UNITS, 'n') == 0);
+	CU_ASSERT(vol_flush() == 0);
+	may_be(3 * UNITS, UNITS, "n", "n");
+	check_volumes("opened", g_now, false);
+	CU_ASSERT(desc->length == sizeof(desc->start_cluster_idx) +
+		  VOL_CLUSTERS * sizeof(desc->cluster_idx[0]));
+	power_cuts();
+}
+
+/* A snapshot that was being deleted has the extent page of a volume that was deleted since, as a target
+ * before 0234 did. The snapshot is lost, not the store. */
+enum page_is { PAGE_ZEROES, PAGE_OF_ANOTHER, PAGE_DAMAGED };
+static enum page_is g_page_is;
+
+static void
+run_load_with_half_a_snapshot(void)
+{
+	uint8_t *page, *of_another, whole[UT_LBA];
+	struct spdk_blob *snapshot;
+	int rc;
+
+	store_setup();
+	prepare_far_clone();
+	snapshot = g_vols[SNAPSHOT].blob;
+	page = g_medium_data + bs_md_page_to_lba(g_bs, snapshot->active.extent_pages[0]) * UT_LBA;
+	of_another = g_medium_data +
+		     bs_md_page_to_lba(g_bs, bs_blobid_to_page(g_vols[OTHER].id)) * UT_LBA;
+	spdk_blob_close(g_vols[VOL].blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_vols[VOL].blob = NULL;
+	spdk_bs_delete_blob(g_bs, g_vols[VOL].id, blob_op_complete, NULL);
+	CU_ASSERT(wait_done() == 0);
+	snapshot->md_ro = false;
+	CU_ASSERT(blob_set_xattr(snapshot, SNAPSHOT_PENDING_REMOVAL, &g_vols[VOL].id,
+				 sizeof(spdk_blob_id), true) == 0);
+	g_vols[VOL].id = 0;
+	g_far = false;
+	spdk_blob_sync_md(snapshot, blob_op_complete, NULL);
+	CU_ASSERT(wait_done() == 0);
+	ut_medium_settle();
+	ut_medium_power_off();
+	store_drop();
+	ut_medium_power_on(0);
+	ut_medium_forget();
+
+	memcpy(whole, page, UT_LBA);
+	if (g_page_is == PAGE_ZEROES) {
+		memset(page, 0, UT_LBA);
+	} else if (g_page_is == PAGE_OF_ANOTHER) {
+		memcpy(page, of_another, UT_LBA);
+	} else {
+		page[UT_LBA / 2]++;
+	}
+	ut_medium_touch((page - g_medium_data) / UT_LBA);
+	ut_medium_settle();
+
+	g_medium.spare_requests = true;	/* as run_load() */
+	ut_faults_on();
+	g_bs = NULL;
+	spdk_bs_load(ut_medium_dev(g_store_blocks), store_opts(), bs_op_with_handle_complete, NULL);
+	poll_threads();
+	ut_faults_off();
+	g_medium.spare_requests = false;
+	rc = g_bserrno;
+	CU_ASSERT(rc == 0 || g_medium_num_devs == 0);
+	if (g_page_is == PAGE_DAMAGED) {
+		/* somebody may repair it: nothing is written over it */
+		CU_ASSERT(rc == -EILSEQ || (rc != 0 && ut_fault_fired()));
+		memcpy(page, whole, UT_LBA);
+		ut_medium_touch((page - g_medium_data) / UT_LBA);
+		ut_medium_settle();
+		return;
+	}
+	CU_ASSERT(rc == 0 || ut_fault_fired());
+	if (rc != 0) {
+		store_load();
+	}
+	g_vols[SNAPSHOT].going = true;
+	g_half_a_snapshot = true;
+	vols_open();
+	CU_ASSERT(g_vols[SNAPSHOT].blob == NULL);
+	check_volumes("loaded", g_now, false);
+	/* what the last load leaves is used below */
+	memset(g_keys, 0, sizeof(g_keys));
+	g_num_keys = 0;
+	power_cuts();
+	store_load();
+	vols_open();
+	store_restart();
+	CU_ASSERT(spdk_bit_array_count_set(g_bs->used_blobids) == 2);
+	CU_ASSERT(g_bs->total_data_clusters - spdk_bs_free_cluster_count(g_bs) == 1 + g_neighbour_has);
+	store_drop();
+	ut_medium_settle();
+}
+
+/* The mark of a deletion that failed was still on the snapshot, and a target before 0236 went on: the clone
+ * that the mark names was deleted, or decoupled, and the snapshot has another clone. It is whole, and stays
+ * for that one, which is written again. */
+static bool g_marked_clone_is_gone;
+
+static void
+run_load_with_a_stale_mark(void)
+{
+	struct spdk_blob *snapshot;
+	spdk_blob_id marked;
+
+	store_setup();
+	CU_ASSERT(act_delete() == 0);
+	g_vols[OTHER].id = 0;
+	marked = bs_page_to_blobid(g_bs->md_len - 1);
+	CU_ASSERT(!spdk_bit_array_get(g_bs->used_blobids, bs_blobid_to_page(marked)));
+	prepare_snapshot();
+	snapshot = g_vols[SNAPSHOT].blob;
+	if (!g_marked_clone_is_gone) {
+		/* what the mark names is a volume that has left the snapshot */
+		g_blobid = SPDK_BLOBID_INVALID;
+		spdk_bs_create_clone(g_bs, snapshot->id, NULL, blob_op_with_id_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
+		marked = g_vols[OTHER].id = g_blobid;
+		spdk_bs_blob_decouple_parent(g_bs, g_bs->md_channel, marked, blob_op_complete, NULL);
+		CU_ASSERT(wait_done() == 0);
+		spdk_bs_open_blob(g_bs, marked, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
+		g_vols[OTHER].blob = g_blob;
+		CU_ASSERT(vol_write(g_blob, 0, UNITS, 'b') == 0);
+		CU_ASSERT(vol_flush() == 0);
+	}
+	snapshot->md_ro = false;
+	CU_ASSERT(blob_set_xattr(snapshot, SNAPSHOT_PENDING_REMOVAL, &marked, sizeof(marked), true) == 0);
+	spdk_blob_sync_md(snapshot, blob_op_complete, NULL);
+	CU_ASSERT(wait_done() == 0);
+	ut_medium_settle();
+	ut_medium_power_off();
+	store_drop();
+	ut_medium_power_on(0);
+	ut_medium_forget();
+	ut_medium_settle();
+
+	g_medium.spare_requests = true;	/* as run_load() */
+	ut_faults_on();
+	g_bs = NULL;
+	spdk_bs_load(ut_medium_dev(g_store_blocks), store_opts(), bs_op_with_handle_complete, NULL);
+	poll_threads();
+	ut_faults_off();
+	g_medium.spare_requests = false;
+	spdk_delay_us(SPDK_SEC_TO_USEC);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0 || (ut_fault_fired() && g_medium_num_devs == 0));
+	if (g_bserrno != 0) {
+		store_load();
+	}
+	g_half_a_snapshot = true;
+	vols_open();
+	if (has_a_mark(g_vols[SNAPSHOT].blob)) {
+		/* the fault was there: the next one does it */
+		CU_ASSERT(ut_fault_fired());
+		store_restart();
+	}
+	CU_ASSERT(!has_a_mark(g_vols[SNAPSHOT].blob));
+	CU_ASSERT(vol_write(g_vols[VOL].blob, 0, 1, 'w') == 0);
+	CU_ASSERT(vol_flush() == 0);
+	may_be(0, 1, "w", "w");
+	check_volumes("written", g_now, false);
+	power_cuts();
+}
+
+static void
+test_load_with_half_a_snapshot(void)
+{
+	for (g_page_is = 0; g_use_extent_table && g_page_is <= PAGE_DAMAGED; g_page_is++) {
+		CU_ASSERT(ut_each_fault(run_load_with_half_a_snapshot) > 0);
+	}
+	g_marked_clone_is_gone = false;
+	CU_ASSERT(ut_each_fault(run_load_with_a_stale_mark) > 0);
+	g_marked_clone_is_gone = true;
+	CU_ASSERT(ut_each_fault(run_load_with_a_stale_mark) > 0);
+}
+
 static void
 test_unload_load_open(void)
 {
@@ -1598,6 +2867,7 @@ test_unload_load_open(void)
 	uint32_t i;
 
 	CU_ASSERT(ut_each_fault(run_unload) > 0);
+	CU_ASSERT(ut_each_fault(run_move_in_a_grown_store) > 0);
 	/* one window, then several */
 	for (i = 0; i < 2; i++) {
 		CU_ASSERT(ut_each_fault(run_load) > 0);
@@ -1605,6 +2875,9 @@ test_unload_load_open(void)
 	}
 	g_bs_recover_md_window_bytes = window_bytes;
 	CU_ASSERT(ut_each_fault(run_open_with_stale_list) > 0);
+	for (g_page_clusters = 3; g_use_extent_table && g_page_clusters <= 6; g_page_clusters += 3) {
+		CU_ASSERT(ut_each_fault(run_open_with_resized_extent) > 0);
+	}
 }
 
 /* ── What no fault is needed for ───────────────────────────────────── */
@@ -2212,23 +3485,41 @@ test_growth_waits_for_its_extent_page(void)
 	}
 }
 
+/* Where the extent of a cluster of the volume is written */
+static uint64_t
+extent_lba(uint32_t cluster)
+{
+	uint32_t page = bs_blobid_to_page(g_vols[VOL].id);
+
+	if (g_use_extent_table) {
+		page = *bs_cluster_to_extent_page(g_vols[VOL].blob, cluster);
+		if (page == 0) {
+			page = spdk_bit_array_find_first_clear(g_bs->used_md_pages, 1);
+		}
+	}
+	return bs_md_page_to_lba(g_bs, page);
+}
+
 /* Two writes to a cluster the volume does not have, from two threads: neither is acknowledged before
- * the extent is written, or a flush would cover the write and not the extent. */
+ * the extent is written, or a flush would cover the write and not the extent. The device may refuse
+ * the extent of the first one: the second then writes its own. */
 static void
-run_write_waits_for_extent(void (*prepare)(void))
+run_write_waits_for_extent(void (*prepare)(void), int first_rc)
 {
 	static uint8_t buf[UT_LBA];
 	struct spdk_io_channel *ch;
-	uint32_t extent_page;
 
 	store_setup();
 	if (prepare != NULL) {
 		prepare();
 	}
 	ch = spdk_bs_alloc_io_channel(g_bs);
-	extent_page = *bs_cluster_to_extent_page(g_vols[VOL].blob, 3);
-	g_medium.hold_lba = bs_md_page_to_lba(g_bs, extent_page != 0 ? extent_page :
-					      spdk_bit_array_find_first_clear(g_bs->used_md_pages, 1));
+	g_medium.hold_lba = extent_lba(3);
+	if (first_rc != 0) {
+		/* done all the same */
+		g_medium.fail_lba = g_medium.hold_lba;
+		g_medium.num_landing = 1;
+	}
 	write_start(VOL, 3 * UNITS, 1, 'n', &g_write_rc);
 	memset(buf, 'o', sizeof(buf));
 	g_next_rc = 1;
@@ -2237,9 +3528,11 @@ run_write_waits_for_extent(void (*prepare)(void))
 	CU_ASSERT(g_write_rc == 1 && g_next_rc == 1);
 	CU_ASSERT(ut_medium_release() == 1);
 	poll_threads();
-	CU_ASSERT(g_write_rc == 0 && g_next_rc == 0);
+	CU_ASSERT(g_write_rc == first_rc && g_next_rc == 0);
 	CU_ASSERT(vol_flush() == 0);
-	may_be(3 * UNITS, 1, "n", "n");
+	if (first_rc == 0) {
+		may_be(3 * UNITS, 1, "n", "n");
+	}
 	may_be(3 * UNITS + 4, 1, "o", "o");
 	spdk_bs_free_io_channel(ch);
 	check_volumes("written", g_now, false);
@@ -2249,10 +3542,58 @@ run_write_waits_for_extent(void (*prepare)(void))
 static void
 test_write_waits_for_its_extent(void)
 {
-	if (g_use_extent_table) {
-		run_write_waits_for_extent(NULL);
-		run_write_waits_for_extent(prepare_snapshot);
+	run_write_waits_for_extent(NULL, 0);
+	run_write_waits_for_extent(prepare_snapshot, 0);
+	run_write_waits_for_extent(NULL, -EIO);
+	run_write_waits_for_extent(prepare_snapshot, -EIO);
+}
+
+/* The volume gets clusters, the last one first, while the first extent is being written: the others
+ * are written after it, in whatever order they came. So does the write to a cluster that is being
+ * discarded. */
+static void
+test_extents_wait_for_each_other(void)
+{
+	int rcs[VOL_CLUSTERS];
+	uint32_t i;
+
+	store_setup();
+	prepare_snapshot();
+	g_medium.hold_lba = extent_lba(VOL_CLUSTERS - 1);
+	for (i = VOL_CLUSTERS; i-- > 0;) {
+		write_start(VOL, i * UNITS, 1, 'k' + i, &rcs[i]);
 	}
+	for (i = 0; i < VOL_CLUSTERS; i++) {
+		CU_ASSERT(rcs[i] == 1);
+	}
+	CU_ASSERT(ut_medium_release() == 1);
+	poll_threads();
+	for (i = 0; i < VOL_CLUSTERS; i++) {
+		static const char *const written[VOL_CLUSTERS] = { "k", "l", "m", "n" };
+
+		CU_ASSERT(rcs[i] == 0);
+		may_be(i * UNITS, 1, written[i], written[i]);
+	}
+	CU_ASSERT(vol_flush() == 0);
+	check_volumes("written", g_now, false);
+	power_cuts();
+
+	store_setup();
+	g_medium.hold_lba = extent_lba(1);
+	set_thread(1);
+	g_op_rc = 1;
+	spdk_blob_io_unmap(g_vols[VOL].blob, g_ch, UNITS, UNITS, rc_done, &g_op_rc);
+	poll_threads();
+	write_start(VOL, UNITS, 1, 'n', &g_write_rc);
+	CU_ASSERT(g_op_rc == 1 && g_write_rc == 1);
+	CU_ASSERT(ut_medium_release() == 1);
+	poll_threads();
+	CU_ASSERT(g_op_rc == 0 && g_write_rc == 0);
+	may_be(UNITS, UNITS, "0", "0");
+	may_be(UNITS, 1, "n", "n");
+	CU_ASSERT(vol_flush() == 0);
+	check_volumes("discarded, then written", g_now, false);
+	power_cuts();
 }
 
 /* A cluster discarded with a write to it still in flight: another volume gets it once that write has
@@ -2409,9 +3750,18 @@ main(int argc, char **argv)
 		suite = CU_add_suite(names[i], configs[i], NULL);
 		CU_ADD_TEST(suite, test_acts);
 		CU_ADD_TEST(suite, test_snapshots_cut_short);
+		CU_ADD_TEST(suite, test_sync_long);
 		CU_ADD_TEST(suite, test_load_after_cut);
+		CU_ADD_TEST(suite, test_next_operation);
+		CU_ADD_TEST(suite, test_settle);
+		CU_ADD_TEST(suite, test_delete_clone);
 		CU_ADD_TEST(suite, test_clean_load);
+		CU_ADD_TEST(suite, test_load_then_delete_snapshot);
 		CU_ADD_TEST(suite, test_clone_without_metadata_page);
+		CU_ADD_TEST(suite, test_clone);
+		CU_ADD_TEST(suite, test_unlisted);
+		CU_ADD_TEST(suite, test_load_with_half_a_snapshot);
+		CU_ADD_TEST(suite, test_init);
 		CU_ADD_TEST(suite, test_unload_load_open);
 		CU_ADD_TEST(suite, test_quarantine_after_grow);
 		CU_ADD_TEST(suite, test_move_waits_for_its_extent_page);
@@ -2425,6 +3775,7 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite, test_inflate_step_counts_once);
 		CU_ADD_TEST(suite, test_growth_waits_for_its_extent_page);
 		CU_ADD_TEST(suite, test_write_waits_for_its_extent);
+		CU_ADD_TEST(suite, test_extents_wait_for_each_other);
 		CU_ADD_TEST(suite, test_discarded_cluster_waits_for_io_in_flight);
 		CU_ADD_TEST(suite, test_no_extent_page_at_0);
 		CU_ADD_TEST(suite, test_read_past_parent);

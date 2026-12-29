@@ -16,6 +16,7 @@ from stack import BLOCK, MIB
 
 ICREQ, ICRESP, CMD, RSP, H2C_DATA, C2H_DATA, R2T = 0, 1, 4, 5, 6, 7, 9
 FLUSH, WRITE, READ, WRITE_ZEROES, DSM = 0x00, 0x01, 0x02, 0x08, 0x09
+KEEP_ALIVE = 0x18
 FABRICS = 0x7f
 IN_CAPSULE = 16384
 
@@ -151,7 +152,7 @@ class Host:
         return self.admin.wait(self.admin.submit(sqe)) & 1
 
     def start(self, opcode, offset, length, data=None, nsid=1):
-        assert length <= MIB, "more than a host may send in one command"
+        assert length <= MIB or opcode == DSM, "more than a host may send in one command"
         sqe = Queue.sqe(opcode, nsid)
         if opcode == DSM:
             data = struct.pack("<IIQ", 0, length // BLOCK, offset // BLOCK)
@@ -198,11 +199,11 @@ class Host:
             q.close()
 
 
-def export(tgt, port, nqn, bdev_name, uid=None, listen=True, addr="127.0.0.1"):
+def export(tgt, port, nqn, bdev_name, uid=None, listen=True, addr="127.0.0.1", **opts):
     """Serves the bdev as namespace 1 of a subsystem of its own, over TCP."""
     if not any(t["trtype"] == "TCP" for t in tgt.rpc("nvmf_get_transports")):
         tgt.rpc("nvmf_create_transport", trtype="TCP", max_io_size=1048576)
-    tgt.rpc("nvmf_create_subsystem", nqn=nqn, allow_any_host=True, max_namespaces=2)
+    tgt.rpc("nvmf_create_subsystem", nqn=nqn, allow_any_host=True, max_namespaces=2, **opts)
     ns = {"bdev_name": bdev_name, "nsid": 1}
     if uid is not None:
         # An identity of its own: a bdev_nvme of the same process registers it as a name

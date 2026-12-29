@@ -1,0 +1,110 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 396364e..c685f51 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -2796,7 +2796,10 @@ blob_persist_clear_clusters_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserr
+ 	struct spdk_blob_store		*bs = blob->bs;
+ 	size_t				i;
+ 
+-	if (bserrno != 0) {
++	/* Evariops 0256: an unmap only tells the device what it may forget. These clusters are the
++	 * blob's no more, on the media: to stop at one that failed kept them from any other blob until
++	 * the next load. */
++	if (bserrno != 0 && blob->clear_method == BLOB_CLEAR_WITH_WRITE_ZEROES) {
+ 		blob_persist_complete(seq, ctx, bserrno);
+ 		return;
+ 	}
+diff --git a/module/bdev/uring/bdev_uring.c b/module/bdev/uring/bdev_uring.c
+index c1044fb..60c62c7 100644
+--- a/module/bdev/uring/bdev_uring.c
++++ b/module/bdev/uring/bdev_uring.c
+@@ -454,6 +454,13 @@ bdev_uring_zero_next(struct bdev_uring_io_channel *uring_ch)
+ 		uring = uring_from_bdev(bdev_io->bdev);
+ 		mode = bdev_io->type == SPDK_BDEV_IO_TYPE_UNMAP ? URING_PUNCH_HOLE : URING_ZERO_RANGE;
+ 		if (__atomic_load_n(&uring->zeroing_refused, __ATOMIC_RELAXED) == mode) {
++			/* Evariops 0256: a drive that makes no hole has the kernel write each zero. It
++			 * does for an unmap that was sent before it was known, not for a large range. */
++			if (mode == URING_PUNCH_HOLE &&
++			    bdev_io->u.bdev.num_blocks >= bdev_io->bdev->max_unmap) {
++				spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_FAILED);
++				continue;
++			}
+ 			mode = mode == URING_ZERO_RANGE ? URING_PUNCH_HOLE : URING_ZERO_RANGE;
+ 		}
+ 
+@@ -496,6 +503,11 @@ bdev_uring_zeroing_refused(struct bdev_uring *uring, int mode)
+ {
+ 	int none = 0;
+ 
++	if (mode == URING_PUNCH_HOLE) {
++		/* Evariops 0256: the bdev layer asked what the bdev takes once, at its registration */
++		__atomic_fetch_and(&uring->bdev.io_type_supported, ~(1u << SPDK_BDEV_IO_TYPE_UNMAP),
++				   __ATOMIC_RELAXED);
++	}
+ 	if (__atomic_compare_exchange_n(&uring->zeroing_refused, &none, mode, false,
+ 					__ATOMIC_RELAXED, __ATOMIC_RELAXED) || none == mode) {
+ 		return SPDK_BDEV_IO_STATUS_NOMEM;
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 46ccae1..4716f00 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -6885,6 +6885,51 @@ blob_md_page_not_written_fails_the_sync(void)
+ 	CU_ASSERT(value_len == sizeof(value) && *(const uint8_t *)read_value == 'a');
+ }
+ 
++static void
++ut_dev_clear_failing(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, uint64_t lba,
++		     uint64_t lba_count, struct spdk_bs_dev_cb_args *cb_args)
++{
++	spdk_thread_send_msg(spdk_get_thread(), ut_dev_write_failed, cb_args);
++}
++
++/* Evariops 0256: a device that fails its unmaps loses no cluster of the blobs that are shrunk or
++ * deleted. One that does not write the zeroes it is asked for fails the deletion. */
++static void
++blob_delete_with_unmaps_that_fail(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	spdk_blob_id blobid;
++	uint64_t free_clusters = spdk_bs_free_cluster_count(bs);
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.num_clusters = 8;
++	blob = ut_blob_create_and_open(bs, &opts);
++	bs->dev->unmap = ut_dev_clear_failing;
++	spdk_blob_resize(blob, 5, blob_op_complete, NULL);
++	poll_threads();
++	spdk_blob_sync_md(blob, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 5);
++	ut_blob_close_and_delete(bs, blob);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++	bs->dev->unmap = dev_unmap;
++
++	opts.clear_method = BLOB_CLEAR_WITH_WRITE_ZEROES;
++	opts.use_extent_table = false;
++	blob = ut_blob_create_and_open(bs, &opts);
++	blobid = spdk_blob_get_id(blob);
++	spdk_blob_close(blob, blob_op_complete, NULL);
++	poll_threads();
++	bs->dev->write_zeroes = ut_dev_clear_failing;
++	spdk_bs_delete_blob(bs, blobid, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -EIO);
++	bs->dev->write_zeroes = dev_write_zeroes;
++}
++
+ /*
+  * Evariops 0091: power is cut during a metadata sync, on a device that has kept, of the writes
+  * since its last flush, the root page alone, or all of them but the root page. The blob is found
+@@ -13932,6 +13977,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_blob, blob_sync_md_reports_errors);
+ 		CU_ADD_TEST(suite_blob, blob_md_chain_survives_a_power_cut);
+ 		CU_ADD_TEST(suite_blob, blob_md_page_not_written_fails_the_sync);
++		CU_ADD_TEST(suite_bs, blob_delete_with_unmaps_that_fail);
+ 		CU_ADD_TEST(suite_bs, blob_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_resized_clone_outlives_its_snapshot);
+ 		CU_ADD_TEST(suite_bs, blob_resized_chain_outlives_its_snapshots);
