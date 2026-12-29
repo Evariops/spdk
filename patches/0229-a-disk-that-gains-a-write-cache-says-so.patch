@@ -1,0 +1,503 @@
+diff --git a/include/spdk/bdev.h b/include/spdk/bdev.h
+index 042ad86..7aacf73 100644
+--- a/include/spdk/bdev.h
++++ b/include/spdk/bdev.h
+@@ -42,6 +42,8 @@ enum spdk_bdev_event_type {
+ 	SPDK_BDEV_EVENT_REMOVE,
+ 	SPDK_BDEV_EVENT_RESIZE,
+ 	SPDK_BDEV_EVENT_MEDIA_MANAGEMENT,
++	/* Evariops 0229: the bdev has a volatile write cache from now on */
++	SPDK_BDEV_EVENT_WRITE_CACHE,
+ };
+ 
+ /** Media management event details */
+diff --git a/include/spdk/bdev_module.h b/include/spdk/bdev_module.h
+index 87bc273..fdfa2e1 100644
+--- a/include/spdk/bdev_module.h
++++ b/include/spdk/bdev_module.h
+@@ -1514,6 +1514,16 @@ bool spdk_bdev_io_hide_metadata(struct spdk_bdev_io *bdev_io);
+  */
+ int spdk_bdev_notify_blockcnt_change(struct spdk_bdev *bdev, uint64_t size);
+ 
++/**
++ * Evariops 0229: the bdev has a volatile write cache, which it did not have as it was registered.
++ *
++ * Whoever has it open gets SPDK_BDEV_EVENT_WRITE_CACHE, unless it had one already. It can only be
++ * called on a registered bdev, before the cache gets a write.
++ *
++ * \param bdev Block device to change.
++ */
++void spdk_bdev_notify_write_cache(struct spdk_bdev *bdev);
++
+ /**
+  * Translates NVMe status codes to SCSI status information.
+  *
+diff --git a/lib/bdev/bdev.c b/lib/bdev/bdev.c
+index c154b20..3681351 100644
+--- a/lib/bdev/bdev.c
++++ b/lib/bdev/bdev.c
+@@ -5322,7 +5322,7 @@ spdk_bdev_get_optimal_io_boundary(const struct spdk_bdev *bdev)
+ bool
+ spdk_bdev_has_write_cache(const struct spdk_bdev *bdev)
+ {
+-	return bdev->write_cache;
++	return __atomic_load_n(&bdev->write_cache, __ATOMIC_RELAXED);
+ }
+ 
+ const struct spdk_uuid *
+@@ -5840,6 +5840,32 @@ spdk_bdev_notify_blockcnt_change(struct spdk_bdev *bdev, uint64_t size)
+ 	return ret;
+ }
+ 
++static void
++_write_cache_notify(void *ctx)
++{
++	struct spdk_bdev_desc *desc = ctx;
++
++	_event_notify(desc, SPDK_BDEV_EVENT_WRITE_CACHE);
++}
++
++/* Evariops 0229 */
++void
++spdk_bdev_notify_write_cache(struct spdk_bdev *bdev)
++{
++	struct spdk_bdev_desc *desc;
++
++	if (spdk_bdev_has_write_cache(bdev)) {
++		return;
++	}
++
++	__atomic_store_n(&bdev->write_cache, 1, __ATOMIC_RELAXED);
++	spdk_spin_lock(&bdev->internal.spinlock);
++	TAILQ_FOREACH(desc, &bdev->internal.open_descs, link) {
++		event_notify(desc, _write_cache_notify);
++	}
++	spdk_spin_unlock(&bdev->internal.spinlock);
++}
++
+ /*
+  * Convert I/O offset and length from bytes to blocks.
+  *
+diff --git a/lib/bdev/spdk_bdev.map b/lib/bdev/spdk_bdev.map
+index f865dfd..ef13651 100644
+--- a/lib/bdev/spdk_bdev.map
++++ b/lib/bdev/spdk_bdev.map
+@@ -173,6 +173,7 @@
+ 	spdk_bdev_io_get_io_channel;
+ 	spdk_bdev_io_get_submit_tsc;
+ 	spdk_bdev_notify_blockcnt_change;
++	spdk_bdev_notify_write_cache;
+ 	spdk_scsi_nvme_translate;
+ 	spdk_bdev_module_list_add;
+ 	spdk_bdev_module_list_find;
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index a0c8615..9d0da3f 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -267,6 +267,23 @@ vbdev_lvs_hotremove_cb(struct spdk_bdev *bdev)
+ 	}
+ }
+ 
++/* Evariops 0229: its volumes have the cache of the disk, see _create_lvol_disk */
++static void
++vbdev_lvs_gained_cache(struct spdk_bdev *bdev)
++{
++	struct lvol_store_bdev *lvs_bdev = vbdev_get_lvs_bdev_by_bdev(bdev);
++	struct spdk_lvol *lvol;
++
++	if (lvs_bdev == NULL) {
++		return;
++	}
++	TAILQ_FOREACH(lvol, &lvs_bdev->lvs->lvols, link) {
++		if (lvol->bdev != NULL) {
++			spdk_bdev_notify_write_cache(lvol->bdev);
++		}
++	}
++}
++
+ static void
+ vbdev_lvs_base_bdev_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev,
+ 			     void *event_ctx)
+@@ -275,6 +292,9 @@ vbdev_lvs_base_bdev_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *b
+ 	case SPDK_BDEV_EVENT_REMOVE:
+ 		vbdev_lvs_hotremove_cb(bdev);
+ 		break;
++	case SPDK_BDEV_EVENT_WRITE_CACHE:
++		vbdev_lvs_gained_cache(bdev);
++		break;
+ 	default:
+ 		SPDK_NOTICELOG("Unsupported bdev event: type %d\n", type);
+ 		break;
+diff --git a/module/bdev/nvme/bdev_nvme.c b/module/bdev/nvme/bdev_nvme.c
+index aee0f60..9732f3f 100644
+--- a/module/bdev/nvme/bdev_nvme.c
++++ b/module/bdev/nvme/bdev_nvme.c
+@@ -3586,7 +3586,7 @@ _bdev_nvme_submit_request(struct nvme_bdev_channel *nbdev_ch, struct spdk_bdev_i
+ 
+ 	case SPDK_BDEV_IO_TYPE_FLUSH:
+ 		/* No need to send flush if Volatile Write Cache is disabled */
+-		if (!bdev->write_cache || !g_opts.enable_flush) {
++		if (!spdk_bdev_has_write_cache(bdev) || !g_opts.enable_flush) {
+ 			bdev_nvme_io_complete(nbdev_io, 0);
+ 			return;
+ 		}
+@@ -5308,6 +5308,16 @@ bdev_nvme_add_io_path_done(struct nvme_bdev *nbdev, void *ctx, int status)
+ 	}
+ }
+ 
++/* Evariops 0229: a subsystem may have a cache as the host connects again, or by another path: the
++ * disk behind it changed, or the target. It was asked once, and no flush was sent there. */
++static void
++nvme_bdev_update_write_cache(struct nvme_bdev *nbdev, struct nvme_ctrlr *nvme_ctrlr)
++{
++	if (spdk_nvme_ctrlr_get_data(nvme_ctrlr->ctrlr)->vwc.present) {
++		spdk_bdev_notify_write_cache(&nbdev->disk);
++	}
++}
++
+ static int
+ nvme_bdev_add_ns(struct nvme_bdev *nbdev, struct nvme_ns *nvme_ns)
+ {
+@@ -5337,6 +5347,7 @@ nvme_bdev_add_ns(struct nvme_bdev *nbdev, struct nvme_ns *nvme_ns)
+ 	pthread_mutex_unlock(&nbdev->mutex);
+ 
+ 	nvme_ns->bdev = nbdev;
++	nvme_bdev_update_write_cache(nbdev, nvme_ns->ctrlr);
+ 
+ 	/* Add nvme_io_path to nvme_bdev_channels dynamically. */
+ 	nvme_bdev_for_each_channel(nbdev,
+@@ -5466,6 +5477,7 @@ nvme_ctrlr_update_ns(struct nvme_ctrlr *nvme_ctrlr, struct nvme_ns *nvme_ns,
+ 		num_sectors = spdk_nvme_ns_get_num_sectors(ns);
+ 		nbdev = nvme_ns->bdev;
+ 		assert(nbdev != NULL);
++		nvme_bdev_update_write_cache(nbdev, nvme_ctrlr);
+ 		if (nbdev->disk.blockcnt != num_sectors) {
+ 			NVME_NS_NOTICELOG(nvme_ns, "NSID is resized: old size %" PRIu64 ", new size %" PRIu64 "\n",
+ 					  nbdev->disk.blockcnt, num_sectors);
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index 5477bff..7a0d60d 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -3677,6 +3677,18 @@ raid_bdev_resize_base_bdev(struct spdk_bdev *base_bdev)
+ 	}
+ }
+ 
++/* Evariops 0229: a member with a cache may join a raid that had none, or have one as its target
++ * comes back: the hosts of the raid have to flush it. */
++static void
++raid_bdev_take_write_cache(struct raid_bdev *raid_bdev, const struct spdk_bdev *bdev)
++{
++	if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
++		raid_bdev->bdev.write_cache |= bdev->write_cache;
++	} else if (spdk_bdev_has_write_cache(bdev)) {
++		spdk_bdev_notify_write_cache(&raid_bdev->bdev);
++	}
++}
++
+ /*
+  * brief:
+  * raid_bdev_event_base_bdev function is called by below layers when base_bdev
+@@ -3716,6 +3728,12 @@ raid_bdev_event_base_bdev(enum spdk_bdev_event_type type, struct spdk_bdev *bdev
+ 	case SPDK_BDEV_EVENT_RESIZE:
+ 		raid_bdev_resize_base_bdev(bdev);
+ 		break;
++	case SPDK_BDEV_EVENT_WRITE_CACHE:
++		base_info = raid_bdev_find_base_info_by_bdev(bdev);
++		if (base_info != NULL) {
++			raid_bdev_take_write_cache(base_info->raid_bdev, bdev);
++		}
++		break;
+ 	default:
+ 		SPDK_NOTICELOG("Unsupported bdev event: type %d\n", type);
+ 		break;
+@@ -6866,7 +6884,7 @@ raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info, bool existi
+ 	/* Evariops 0086: a member with a volatile write cache gives the raid one. Announced above
+ 	 * (an NVMe-oF namespace's VWC), it brings the hosts' flushes down, and the raid sends them
+ 	 * to every member: an fsync on a replicated volume reaches every replica's drive. */
+-	raid_bdev->bdev.write_cache |= bdev->write_cache;
++	raid_bdev_take_write_cache(raid_bdev, bdev);
+ 
+ 	raid_bdev_update_no_unmap(raid_bdev);
+ 
+diff --git a/test/unit/lib/bdev/bdev.c/bdev_ut.c b/test/unit/lib/bdev/bdev.c/bdev_ut.c
+index d78dc5e..fb051a3 100644
+--- a/test/unit/lib/bdev/bdev.c/bdev_ut.c
++++ b/test/unit/lib/bdev/bdev.c/bdev_ut.c
+@@ -1225,6 +1225,38 @@ num_blocks_test(void)
+ 	CU_ASSERT_EQUAL(g_event_type1, 0xFF);
+ }
+ 
++/* Evariops 0229: whoever has the bdev open hears that it has a volatile write cache, once. */
++static void
++write_cache_gained_test(void)
++{
++	struct spdk_bdev *bdev;
++	struct spdk_bdev_desc *desc = NULL, *closed = NULL;
++
++	ut_init_bdev(NULL);
++	bdev = allocate_bdev("cached");
++	CU_ASSERT(spdk_bdev_open_ext("cached", false, bdev_open_cb1, &desc, &desc) == 0);
++	CU_ASSERT(spdk_bdev_open_ext("cached", false, bdev_open_cb2, &closed, &closed) == 0);
++	CU_ASSERT(!spdk_bdev_has_write_cache(bdev));
++
++	g_event_type1 = 0xFF;
++	g_event_type2 = 0xFF;
++	spdk_bdev_notify_write_cache(bdev);
++	CU_ASSERT(spdk_bdev_has_write_cache(bdev));
++	spdk_bdev_close(closed);
++	poll_threads();
++	CU_ASSERT(g_event_type1 == SPDK_BDEV_EVENT_WRITE_CACHE);
++	CU_ASSERT(g_event_type2 == 0xFF);
++
++	g_event_type1 = 0xFF;
++	spdk_bdev_notify_write_cache(bdev);
++	poll_threads();
++	CU_ASSERT(spdk_bdev_has_write_cache(bdev) && g_event_type1 == 0xFF);
++
++	spdk_bdev_close(desc);
++	free_bdev(bdev);
++	ut_fini_bdev();
++}
++
+ static void
+ io_valid_test(void)
+ {
+@@ -9029,6 +9061,7 @@ main(int argc, char **argv)
+ 
+ 	CU_ADD_TEST(suite, bytes_to_blocks_test);
+ 	CU_ADD_TEST(suite, num_blocks_test);
++	CU_ADD_TEST(suite, write_cache_gained_test);
+ 	CU_ADD_TEST(suite, io_valid_test);
+ 	CU_ADD_TEST(suite, open_write_test);
+ 	CU_ADD_TEST(suite, claim_test);
+diff --git a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+index 5717cef..cd89780 100644
+--- a/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
++++ b/test/unit/lib/bdev/nvme/bdev_nvme.c/bdev_nvme_ut.c
+@@ -1475,6 +1475,18 @@ spdk_bdev_notify_blockcnt_change(struct spdk_bdev *bdev, uint64_t size)
+ 	return 0;
+ }
+ 
++bool
++spdk_bdev_has_write_cache(const struct spdk_bdev *bdev)
++{
++	return bdev->write_cache;
++}
++
++void
++spdk_bdev_notify_write_cache(struct spdk_bdev *bdev)
++{
++	bdev->write_cache = 1;
++}
++
+ struct spdk_io_channel *
+ spdk_bdev_io_get_io_channel(struct spdk_bdev_io *bdev_io)
+ {
+@@ -7691,6 +7703,69 @@ test_ns_remove_during_reset(void)
+ 	CU_ASSERT(nvme_ctrlr_get_by_name("nvme0") == NULL);
+ }
+ 
++/* Evariops 0229: the subsystem says that it has a volatile write cache as the host connects again,
++ * or by a second path: the flushes go to it. */
++static void
++test_write_cache_gained(void)
++{
++	struct spdk_bdev_nvme_path_id path[2] = {};
++	struct spdk_bdev_nvme_ctrlr_opts opts;
++	struct spdk_nvme_ctrlr_opts dopts = {.hostnqn = UT_HOSTNQN};
++	struct spdk_nvme_ctrlr *ctrlr[2];
++	struct nvme_ctrlr *nvme_ctrlr;
++	struct nvme_bdev_ctrlr *nbdev_ctrlr;
++	struct nvme_bdev *nbdev;
++	const char *names[32];
++	struct spdk_uuid uuid = { .u.raw = { 0x1 } };
++	bool second_path;
++	int i;
++
++	ut_init_trid(&path[0].trid);
++	ut_init_trid2(&path[1].trid);
++	spdk_bdev_nvme_get_default_ctrlr_opts(&opts);
++	opts.multipath = true;
++	set_thread(0);
++
++	for (second_path = false;; second_path = true) {
++		for (i = 0; i <= (int)second_path; i++) {
++			ctrlr[i] = ut_attach_ctrlr(&path[i].trid, 1, true, true);
++			SPDK_CU_ASSERT_FATAL(ctrlr[i] != NULL);
++			ctrlr[i]->ns[0].uuid = &uuid;
++			ctrlr[i]->cdata.vwc.present = i;
++			g_ut_attach_ctrlr_status = 0;
++			g_ut_attach_bdev_count = 1;
++			CU_ASSERT(spdk_bdev_nvme_create(&path[i].trid, "nvme0", names, 32, attach_ctrlr_done,
++							NULL, &dopts, &opts) == 0);
++			ut_complete_async_attach();
++			nbdev_ctrlr = nvme_bdev_ctrlr_get_by_name("nvme0");
++			SPDK_CU_ASSERT_FATAL(nbdev_ctrlr != NULL);
++			nbdev = nvme_bdev_ctrlr_get_bdev(nbdev_ctrlr, 1);
++			SPDK_CU_ASSERT_FATAL(nbdev != NULL);
++			CU_ASSERT(nbdev->disk.write_cache == i);
++		}
++
++		if (!second_path) {
++			nvme_ctrlr = nvme_bdev_ctrlr_get_ctrlr(nbdev_ctrlr, &path[0].trid, UT_HOSTNQN);
++			SPDK_CU_ASSERT_FATAL(nvme_ctrlr != NULL);
++			for (i = 0; i < 2; i++) {
++				ctrlr[0]->cdata.vwc.present = i;
++				CU_ASSERT(bdev_nvme_reset_ctrlr(nvme_ctrlr) == 0);
++				poll_threads();
++				spdk_delay_us(g_opts.nvme_adminq_poll_period_us);
++				poll_threads();
++				CU_ASSERT(!nvme_ctrlr->resetting && nbdev->disk.write_cache == i);
++			}
++		}
++
++		CU_ASSERT(spdk_bdev_nvme_delete("nvme0", &g_any_path, NULL, NULL) == 0);
++		ut_complete_async_delete();
++		CU_ASSERT(nvme_bdev_ctrlr_get_by_name("nvme0") == NULL);
++		if (second_path) {
++			break;
++		}
++	}
++}
++
+ static void
+ test_io_path_is_current(void)
+ {
+@@ -8998,6 +9073,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_bdev_nvme_ctrlr_iterators);
+ 	CU_ADD_TEST(suite, test_nvme_rpc_io_cmd_needs_a_connected_qpair);
+ 	CU_ADD_TEST(suite, test_nvme_rpc_cmd_times_out);
++	CU_ADD_TEST(suite, test_write_cache_gained);
+ 	CU_ADD_TEST(suite, test_add_secondary_trid_detaches_async);
+ 	CU_ADD_TEST(suite, test_discovery_over_local_is_refused);
+ 	CU_ADD_TEST(suite, test_io_timeout_over_fabrics_reads_no_register);
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 8f2f4c0..0873b2c 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -322,6 +322,22 @@ DEFINE_STUB(spdk_bdev_get_dif_type, enum spdk_dif_type, (const struct spdk_bdev
+ 	    SPDK_DIF_DISABLE);
+ DEFINE_STUB(spdk_bdev_is_dif_head_of_md, bool, (const struct spdk_bdev *bdev), false);
+ DEFINE_STUB(spdk_bdev_notify_blockcnt_change, int, (struct spdk_bdev *bdev, uint64_t size), 0);
++
++bool
++spdk_bdev_has_write_cache(const struct spdk_bdev *bdev)
++{
++	return bdev->write_cache;
++}
++
++static uint32_t g_ut_write_cache_events;
++
++void
++spdk_bdev_notify_write_cache(struct spdk_bdev *bdev)
++{
++	bdev->write_cache = 1;
++	g_ut_write_cache_events++;
++}
++
+ DEFINE_STUB(spdk_json_write_named_uuid, int, (struct spdk_json_write_ctx *w, const char *name,
+ 		const struct spdk_uuid *val), 0);
+ /* Evariops 0095: a raid's superblock starts empty, unless the test has the writes
+@@ -1679,7 +1695,8 @@ test_create_raid(void)
+ 	reset_globals();
+ }
+ 
+-/* Evariops 0086: the raid has a volatile write cache when one of its members has one. */
++/* Evariops 0086: the raid has a volatile write cache when one of its members has one.
++ * Evariops 0229: once it serves, those who have it open hear of it. */
+ static void
+ test_raid_write_cache_from_members(void)
+ {
+@@ -1698,6 +1715,13 @@ test_raid_write_cache_from_members(void)
+ 	pbdev = raid_bdev_find_by_name("raid1");
+ 	SPDK_CU_ASSERT_FATAL(pbdev != NULL);
+ 	CU_ASSERT(pbdev->bdev.write_cache == 0);
++	bdev = spdk_bdev_desc_get_bdev(pbdev->base_bdev_info[0].desc);
++	raid_bdev_event_base_bdev(SPDK_BDEV_EVENT_WRITE_CACHE, bdev, NULL);
++	CU_ASSERT(pbdev->bdev.write_cache == 0 && g_ut_write_cache_events == 0);
++	bdev->write_cache = 1;
++	raid_bdev_event_base_bdev(SPDK_BDEV_EVENT_WRITE_CACHE, bdev, NULL);
++	CU_ASSERT(pbdev->bdev.write_cache == 1 && g_ut_write_cache_events == 1);
++	bdev->write_cache = 0;
+ 	free_test_req(&req);
+ 	create_raid_bdev_delete_req(&delete_req, "raid1", 0);
+ 	ut_rpc_delete();
+@@ -1714,7 +1738,8 @@ test_raid_write_cache_from_members(void)
+ 	CU_ASSERT(g_rpc_err == 0);
+ 	pbdev = raid_bdev_find_by_name("raid2");
+ 	SPDK_CU_ASSERT_FATAL(pbdev != NULL);
+-	CU_ASSERT(pbdev->bdev.write_cache == 1);
++	/* it is not registered yet */
++	CU_ASSERT(pbdev->bdev.write_cache == 1 && g_ut_write_cache_events == 1);
+ 	free_test_req(&req);
+ 	create_raid_bdev_delete_req(&delete_req, "raid2", 0);
+ 	ut_rpc_delete();
+diff --git a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+index 8c175ac..6ab4749 100644
+--- a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+@@ -614,6 +614,12 @@ spdk_bdev_notify_blockcnt_change(struct spdk_bdev *bdev, uint64_t size)
+ 	return 0;
+ }
+ 
++void
++spdk_bdev_notify_write_cache(struct spdk_bdev *bdev)
++{
++	bdev->write_cache = 1;
++}
++
+ uint64_t
+ spdk_bs_get_cluster_size(struct spdk_blob_store *bs)
+ {
+@@ -1322,6 +1328,43 @@ ut_lvol_hotremove(void)
+ 
+ }
+ 
++/* Evariops 0229: the disk of the store has a volatile write cache from now on, and so have its
++ * volumes, but the one whose bdev is gone while its blob is deleted. */
++static void
++ut_lvol_write_cache_gained(void)
++{
++	struct spdk_lvol *lvol[2];
++	int i;
++
++	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
++	CU_ASSERT(vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
++				   lvol_store_op_with_handle_complete, NULL) == 0);
++	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
++	for (i = 0; i < 2; i++) {
++		CU_ASSERT(vbdev_lvol_create(g_lvol_store, i ? "b" : "a", 10, false,
++					    LVOL_CLEAR_WITH_DEFAULT, vbdev_lvol_create_complete,
++					    NULL) == 0);
++		SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
++		lvol[i] = g_lvol;
++		CU_ASSERT(lvol[i]->bdev->write_cache == 0);
++	}
++	spdk_bdev_unregister(lvol[1]->bdev, lvol_store_op_complete, NULL);
++
++	g_bdev.write_cache = 1;
++	vbdev_lvs_base_bdev_event_cb(SPDK_BDEV_EVENT_WRITE_CACHE, &g_bdev, NULL);
++	CU_ASSERT(lvol[0]->bdev->write_cache == 1);
++	CU_ASSERT(lvol[1]->bdev == NULL);
++
++	/* a disk without a store */
++	vbdev_lvs_base_bdev_event_cb(SPDK_BDEV_EVENT_WRITE_CACHE, NULL, NULL);
++
++	spdk_lvol_destroy(lvol[1], lvol_store_op_complete, NULL);
++	vbdev_lvs_unload(g_lvol_store, lvol_store_op_complete, NULL);
++	CU_ASSERT(g_lvserrno == 0);
++	CU_ASSERT(g_lvol_store == NULL);
++	g_lvol = NULL;
++}
++
+ static void
+ ut_lvol_examine_config(void)
+ {
+@@ -2303,6 +2346,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, ut_lvol_resize);
+ 	CU_ADD_TEST(suite, ut_lvol_set_read_only);
+ 	CU_ADD_TEST(suite, ut_lvol_hotremove);
++	CU_ADD_TEST(suite, ut_lvol_write_cache_gained);
+ 	CU_ADD_TEST(suite, ut_vbdev_lvol_get_io_channel);
+ 	CU_ADD_TEST(suite, ut_vbdev_lvol_io_type_supported);
+ 	CU_ADD_TEST(suite, ut_lvol_read_write);

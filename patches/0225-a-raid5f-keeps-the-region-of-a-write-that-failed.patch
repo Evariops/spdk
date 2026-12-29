@@ -1,0 +1,182 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index ef93cad..af4ec26 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -910,6 +910,9 @@ raid_bdev_io_complete(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status sta
+ 
+ 	/* Evariops 0166 */
+ 	if (raid_io->wib_writes != NULL) {
++		if (spdk_unlikely(status == SPDK_BDEV_IO_STATUS_FAILED)) {
++			raid_bdev_wib_write_failed(raid_io);
++		}
+ 		(*raid_io->wib_writes)--;
+ 		raid_io->wib_writes = NULL;
+ 	}
+@@ -2709,6 +2712,7 @@ raid_bdev_remove_base_bdev_done(struct raid_base_bdev_info *base_info, int statu
+ 			raid_bdev_deconfigure(raid_bdev, remove_cb, base_info->remove_cb_ctx);
+ 			return;
+ 		}
++		raid_bdev_wib_member_left(raid_bdev);
+ 	}
+ 
+ 	if (status != 0) {
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 6a8a0ae..d41c818 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -1036,6 +1036,9 @@ void raid_bdev_wib_free(struct raid_bdev *raid_bdev);
+ void raid_bdev_wib_open_channel(struct raid_bdev *raid_bdev, struct raid_wib_channel *ch);
+ /* Whether the write waits for the map; it is submitted once that is on the members. */
+ bool raid_bdev_wib_hold_write(struct raid_wib_channel *ch, struct raid_bdev_io *raid_io);
++/* Evariops 0225: a write of the host ends so, and a member is no more of the raid */
++void raid_bdev_wib_write_failed(struct raid_bdev_io *raid_io);
++void raid_bdev_wib_member_left(struct raid_bdev *raid_bdev);
+ /* Whether the members may differ there since the raid's node stopped */
+ bool raid_bdev_wib_is_suspect(struct raid_bdev *raid_bdev, uint64_t offset_blocks,
+ 			      uint64_t num_blocks);
+diff --git a/module/bdev/raid/bdev_raid_wib.c b/module/bdev/raid/bdev_raid_wib.c
+index 648e4a0..4470df7 100644
+--- a/module/bdev/raid/bdev_raid_wib.c
++++ b/module/bdev/raid/bdev_raid_wib.c
+@@ -70,6 +70,9 @@ struct raid_bdev_wib {
+ 	/* where the members may differ since the raid was last assembled */
+ 	uint64_t		*suspect;
+ 	uint64_t		num_suspects;
++	/* Evariops 0225: where a write of a raid5f failed since the last look, and that there are some */
++	uint64_t		*failed;
++	bool			any_failed;
+ 	/* Evariops 0223: periods to wait for the next resync, and how many after the one that failed
+ 	 * last; the members that it was about, and what it left */
+ 	uint32_t		resync_wait;
+@@ -186,6 +189,26 @@ raid_bdev_wib_hold_write(struct raid_wib_channel *ch, struct raid_bdev_io *raid_
+ 	return true;
+ }
+ 
++/* Evariops 0225: before the write is counted as over. A region that is not on the maps is one that the
++ * members refused, and the write was never sent. */
++void
++raid_bdev_wib_write_failed(struct raid_bdev_io *raid_io)
++{
++	struct raid_bdev_wib *wib = raid_io->raid_bdev->wib;
++	uint64_t region = raid_wib_region(wib, raid_io->offset_blocks);
++	uint64_t last = raid_wib_region(wib, raid_io->offset_blocks + raid_io->num_blocks - 1);
++
++	if (raid_io->raid_bdev->level != SPDK_BDEV_RAID_LEVEL_RAID5F) {
++		return;
++	}
++	for (; region <= last; region++) {
++		if (raid_wib_test(wib->on_disk, region)) {
++			raid_wib_set(wib->failed, region);
++			__atomic_store_n(&wib->any_failed, true, __ATOMIC_RELEASE);
++		}
++	}
++}
++
+ void
+ raid_bdev_wib_open_channel(struct raid_bdev *raid_bdev, struct raid_wib_channel *ch)
+ {
+@@ -428,6 +451,26 @@ raid_wib_content_flushed(int status, struct raid_bdev *raid_bdev, void *ctx)
+ 	}
+ }
+ 
++/* Evariops 0225: some members have such a write and others do not, the parity among them. No member
++ * leaves for it, and its stripes would be made up from that parity once another one does. */
++static void
++raid_wib_suspect_failed(struct raid_bdev_wib *wib)
++{
++	uint64_t failed;
++	uint32_t i;
++
++	if (!__atomic_exchange_n(&wib->any_failed, false, __ATOMIC_ACQ_REL)) {
++		return;
++	}
++	for (i = 0; i < wib->num_words; i++) {
++		failed = __atomic_exchange_n(&wib->failed[i], 0, __ATOMIC_RELAXED) & ~wib->suspect[i];
++		wib->suspect[i] |= failed;
++		wib->num_suspects += __builtin_popcountll(failed);
++	}
++	/* a scan under way went by them before that */
++	wib->raid_bdev->verify_clean_legs = 0;
++}
++
+ /* The writes of the period before this one are all answered, or status says not. */
+ static void
+ raid_wib_drained(struct spdk_io_channel_iter *i, int status)
+@@ -436,6 +479,7 @@ raid_wib_drained(struct spdk_io_channel_iter *i, int status)
+ 	struct raid_bdev *raid_bdev = wib->raid_bdev;
+ 	uint32_t w;
+ 
++	raid_wib_suspect_failed(wib);
+ 	/* Evariops 0098: nor is one answered that a member missed, until the superblock says so */
+ 	if (status != 0 ||
+ 	    __atomic_load_n(&raid_bdev->num_unrecorded_misses, __ATOMIC_ACQUIRE) != 0) {
+@@ -484,11 +528,21 @@ raid_wib_check_members(struct raid_bdev_wib *wib)
+ 	    raid_bdev->num_base_bdevs_operational == raid_bdev->num_base_bdevs) {
+ 		return;
+ 	}
+-	SPDK_ERRLOG("raid bdev '%s' stopped with writes under way and lacks a member: what that "
+-		    "one held of these stripes is lost\n", raid_bdev->bdev.name);
++	SPDK_ERRLOG("raid bdev '%s' has stripes that were written in part and lacks a member: what "
++		    "that one held of them is lost\n", raid_bdev->bdev.name);
+ 	raid_bdev_wib_doubt(raid_bdev);
+ }
+ 
++/* Evariops 0225: at once: the one that takes its place may be rebuilt before the period ends. */
++void
++raid_bdev_wib_member_left(struct raid_bdev *raid_bdev)
++{
++	if (raid_bdev->wib != NULL) {
++		raid_wib_suspect_failed(raid_bdev->wib);
++		raid_wib_check_members(raid_bdev->wib);
++	}
++}
++
+ /* Nothing was written lately, and the maps of the members say so. */
+ static bool
+ raid_wib_at_rest(const struct raid_bdev_wib *wib)
+@@ -536,6 +590,7 @@ raid_wib_close(struct raid_bdev_wib *wib)
+ 	raid_bdev_write_sb_cb stopped_cb = wib->stopped_cb;
+ 	struct raid_bdev *raid_bdev = wib->raid_bdev;
+ 
++	raid_wib_suspect_failed(wib);
+ 	if (wib->closing || raid_wib_at_rest(wib) || raid_bdev->num_unrecorded_misses != 0) {
+ 		wib->stopped_cb = NULL;
+ 		stopped_cb(0, raid_bdev, NULL);
+@@ -704,7 +759,7 @@ raid_bdev_wib_init(struct raid_bdev *raid_bdev)
+ 	map_size = SPDK_ALIGN_CEIL(map_size, spdk_max(blocklen, 4096u));
+ 	num_words = (map_size - sizeof(struct raid_wib_map)) / sizeof(uint64_t);
+ 
+-	wib = calloc(1, sizeof(*wib) + 4 * num_words * sizeof(uint64_t));
++	wib = calloc(1, sizeof(*wib) + 5 * num_words * sizeof(uint64_t));
+ 	if (wib == NULL) {
+ 		return -ENOMEM;
+ 	}
+@@ -718,6 +773,7 @@ raid_bdev_wib_init(struct raid_bdev *raid_bdev)
+ 	wib->suspect = bitmap + num_words;
+ 	wib->written[0] = bitmap + 2 * num_words;
+ 	wib->written[1] = bitmap + 3 * num_words;
++	wib->failed = bitmap + 4 * num_words;
+ 	wib->map = spdk_dma_zmalloc(map_size, 4096, NULL);
+ 	wib->join_map = spdk_dma_zmalloc(map_size, 4096, NULL);
+ 	wib->loaded = spdk_dma_zmalloc(raid_bdev->num_base_bdevs * 2 * RAID_WIB_MAX_SIZE, 4096, NULL);
+@@ -790,6 +846,7 @@ raid_bdev_wib_resynced(struct raid_bdev *raid_bdev, uint64_t offset_blocks, uint
+ 			wib->stale = true;
+ 		}
+ 	}
++	wib->doubted &= wib->num_suspects != 0;
+ }
+ 
+ void
+diff --git a/test/unit/lib/bdev/raid/wib_stubs.h b/test/unit/lib/bdev/raid/wib_stubs.h
+index 36d062a..d475a5a 100644
+--- a/test/unit/lib/bdev/raid/wib_stubs.h
++++ b/test/unit/lib/bdev/raid/wib_stubs.h
+@@ -27,6 +27,8 @@ DEFINE_STUB_V(raid_bdev_wib_resync_skipped, (struct raid_bdev *raid_bdev, uint64
+ DEFINE_STUB_V(raid_bdev_wib_resync_ended, (struct raid_bdev *raid_bdev, uint32_t membership_version,
+ 		bool all, int rc));
+ DEFINE_STUB_V(raid_bdev_wib_doubt, (struct raid_bdev *raid_bdev));
++DEFINE_STUB_V(raid_bdev_wib_write_failed, (struct raid_bdev_io *raid_io));
++DEFINE_STUB_V(raid_bdev_wib_member_left, (struct raid_bdev *raid_bdev));
+ DEFINE_STUB_V(raid_bdev_wib_verified, (struct raid_bdev *raid_bdev, bool all));
+ DEFINE_STUB(raid_bdev_wib_seed_suspects, int, (struct raid_bdev *raid_bdev,
+ 		struct raid_bdev_seed_range **ranges, uint32_t *num_ranges), 0);

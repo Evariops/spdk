@@ -1,0 +1,282 @@
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index f61906f..3c5a0eb 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -5951,6 +5951,8 @@ raid_bdev_configure_base_bdev_cont(struct raid_base_bdev_info *base_info)
+ 	}
+ 
+ 	base_info->is_configured = true;
++	/* Evariops 0220: the next one goes to it as well, but there may be none for long */
++	base_info->map_due = raid_bdev->state == SPDK_BDEV_RAID_STATE_ONLINE && raid_bdev->wib != NULL;
+ 	raid_bdev_base_bdev_state_touch(base_info);
+ 
+ 	raid_bdev->membership_version++;
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index 60a76c4..fb04af7 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -116,6 +116,10 @@ struct raid_base_bdev_info {
+ 	/* Evariops 0207: the superblock says that it left, and is not written to it any more. */
+ 	bool			left_sb;
+ 
++	/* Evariops 0220: it joined a raid in service, and has not been given the write-intent map
++	 * yet: it is, ahead of the next superblock. App thread only. */
++	bool			map_due;
++
+ 	/* callback for base bdev configuration */
+ 	raid_bdev_action_cb	configure_cb;
+ 
+@@ -1003,6 +1007,7 @@ void raid_bdev_drain_sb_writes(struct raid_bdev *raid_bdev, raid_bdev_write_sb_c
+ /* On each member, between the superblock and the data: two maps of up to RAID_WIB_MAX_SIZE */
+ #define RAID_WIB_OFFSET		(RAID_BDEV_MIN_DATA_OFFSET_SIZE / 2)
+ #define RAID_WIB_MAX_SIZE	(RAID_BDEV_MIN_DATA_OFFSET_SIZE / 16)
++SPDK_STATIC_ASSERT(RAID_BDEV_SB_MAX_LENGTH <= RAID_WIB_OFFSET, "the superblock reaches the maps");
+ /* in bytes, unless the raid is too large for the map */
+ #define RAID_WIB_REGION_SIZE	(64u * 1024 * 1024)
+ 
+@@ -1023,6 +1028,8 @@ void raid_bdev_submit_held_write(struct raid_bdev_io *raid_io);
+ int raid_bdev_wib_init(struct raid_bdev *raid_bdev);
+ void *raid_bdev_wib_get_load_buf(struct raid_bdev *raid_bdev);
+ void raid_bdev_wib_loaded(struct raid_bdev *raid_bdev, int status);
++/* Evariops 0220: the map for a member that joins, for both of its slots, and its size. */
++void *raid_bdev_wib_get_join_map(struct raid_bdev *raid_bdev, uint64_t *num_blocks);
+ /* Once the raid has no channel any more; cb is always told 0. */
+ void raid_bdev_wib_stop(struct raid_bdev *raid_bdev, raid_bdev_write_sb_cb cb);
+ void raid_bdev_wib_free(struct raid_bdev *raid_bdev);
+diff --git a/module/bdev/raid/bdev_raid_sb.c b/module/bdev/raid/bdev_raid_sb.c
+index d8b1e40..db191cc 100644
+--- a/module/bdev/raid/bdev_raid_sb.c
++++ b/module/bdev/raid/bdev_raid_sb.c
+@@ -15,7 +15,10 @@
+ /* Evariops 0098: a superblock vouches for its members' content: with a volatile write cache,
+  * that content is flushed before it is written, and itself before it is answered for. */
+ enum raid_bdev_write_sb_step {
+-	RAID_BDEV_WRITE_SB_READ_MAP = -1,	/* Evariops 0166: ahead of the first write */
++	RAID_BDEV_WRITE_SB_READ_MAP = -3,	/* Evariops 0166: ahead of the first write */
++	/* Evariops 0220: to each slot of the members that joined since */
++	RAID_BDEV_WRITE_SB_GIVE_MAP_0,
++	RAID_BDEV_WRITE_SB_GIVE_MAP_1,
+ 	RAID_BDEV_WRITE_SB_FLUSH_CONTENT,
+ 	RAID_BDEV_WRITE_SB_WRITE,
+ 	RAID_BDEV_WRITE_SB_FLUSH,
+@@ -457,8 +460,8 @@ raid_bdev_write_sb_step(struct raid_bdev_write_sb_ctx *ctx, enum raid_bdev_write
+ 	for (i = 0; i < ctx->raid_bdev->num_base_bdevs; i++) {
+ 		ctx->members[i].ctx = ctx;
+ 		ctx->members[i].taken = false;
+-		/* one that failed to flush its content, or the write, is asked no more */
+-		ctx->members[i].failed &= step > RAID_BDEV_WRITE_SB_FLUSH_CONTENT;
++		/* one that failed to take the map, to flush its content, or the write, is asked no more */
++		ctx->members[i].failed &= step > RAID_BDEV_WRITE_SB_GIVE_MAP_0;
+ 	}
+ 	ctx->step = step;
+ 	ctx->submitted = 0;
+@@ -592,9 +595,13 @@ raid_bdev_write_superblock_cb(struct spdk_bdev_io *bdev_io, bool success, void *
+ 	if (!success) {
+ 		SPDK_ERRLOG("Failed to %s %s on bdev %s\n",
+ 			    ctx->step == RAID_BDEV_WRITE_SB_READ_MAP ? "read the write-intent map with the" :
++			    ctx->step < RAID_BDEV_WRITE_SB_FLUSH_CONTENT ? "save the write-intent map with the" :
+ 			    ctx->step == RAID_BDEV_WRITE_SB_WRITE ? "save" : "flush for the",
+ 			    ctx->map ? "write-intent map" : "superblock", bdev_io->bdev->name);
+ 		status = raid_bdev_write_sb_member_failed(member, -EIO);
++	} else if (ctx->step == RAID_BDEV_WRITE_SB_GIVE_MAP_1) {
++		/* it is flushed with the content, ahead of the superblock */
++		ctx->raid_bdev->base_bdev_info[member - ctx->members].map_due = false;
+ 	}
+ 	member->taken = success;
+ 
+@@ -637,12 +644,27 @@ _raid_bdev_write_superblock(void *_ctx)
+ 			continue;
+ 		}
+ 
++		if ((ctx->step == RAID_BDEV_WRITE_SB_GIVE_MAP_0 ||
++		     ctx->step == RAID_BDEV_WRITE_SB_GIVE_MAP_1) && !base_info->map_due) {
++			/* Evariops 0220: one that does not take it leaves, as this one goes on */
++			ctx->members[i].taken = true;
++			raid_bdev_write_sb_base_bdev_done(0, ctx);
++			ctx->submitted++;
++			continue;
++		}
++
+ 		if (ctx->step == RAID_BDEV_WRITE_SB_READ_MAP) {
+ 			rc = spdk_bdev_read_blocks(base_info->desc, base_info->app_thread_ch,
+ 						   ctx->map_buf + i * 2 * RAID_WIB_MAX_SIZE,
+ 						   RAID_WIB_OFFSET / raid_bdev->bdev.blocklen,
+ 						   2 * RAID_WIB_MAX_SIZE / raid_bdev->bdev.blocklen,
+ 						   raid_bdev_write_superblock_cb, &ctx->members[i]);
++		} else if (ctx->step < RAID_BDEV_WRITE_SB_FLUSH_CONTENT) {
++			rc = spdk_bdev_write_blocks(base_info->desc, base_info->app_thread_ch, ctx->map_buf,
++						    (RAID_WIB_OFFSET + (ctx->step - RAID_BDEV_WRITE_SB_GIVE_MAP_0) *
++						     RAID_WIB_MAX_SIZE) / raid_bdev->bdev.blocklen,
++						    ctx->map_blocks, raid_bdev_write_superblock_cb,
++						    &ctx->members[i]);
+ 		} else if (ctx->step != RAID_BDEV_WRITE_SB_WRITE) {
+ 			rc = raid_bdev_flush_base_bdev(base_info->desc, base_info->app_thread_ch,
+ 						       raid_bdev_write_superblock_cb, &ctx->members[i]);
+@@ -692,6 +714,7 @@ raid_bdev_write_sb_start(struct raid_bdev_write_sb_ctx *ctx)
+ {
+ 	struct raid_bdev *raid_bdev = ctx->raid_bdev;
+ 	struct raid_bdev_superblock *sb = raid_bdev->sb;
++	struct raid_base_bdev_info *base_info;
+ 	void *sb_buf = sb;
+ 	uint32_t i;
+ 
+@@ -733,8 +756,20 @@ raid_bdev_write_sb_start(struct raid_bdev_write_sb_ctx *ctx)
+ 	}
+ 
+ 	ctx->map_buf = ctx->clear ? NULL : raid_bdev_wib_get_load_buf(raid_bdev);
+-	raid_bdev_write_sb_step(ctx, ctx->map_buf != NULL ? RAID_BDEV_WRITE_SB_READ_MAP :
+-				RAID_BDEV_WRITE_SB_FLUSH_CONTENT);
++	if (ctx->map_buf != NULL) {
++		raid_bdev_write_sb_step(ctx, RAID_BDEV_WRITE_SB_READ_MAP);
++		return;
++	}
++	/* Evariops 0220: a superblock that counts a member in is not on it without the map: the raid
++	 * may be assembled from members that all joined since the map last changed. */
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		if (!ctx->clear && base_info->is_configured && base_info->map_due) {
++			ctx->map_buf = raid_bdev_wib_get_join_map(raid_bdev, &ctx->map_blocks);
++			raid_bdev_write_sb_step(ctx, RAID_BDEV_WRITE_SB_GIVE_MAP_0);
++			return;
++		}
++	}
++	raid_bdev_write_sb_step(ctx, RAID_BDEV_WRITE_SB_FLUSH_CONTENT);
+ }
+ 
+ static void
+diff --git a/module/bdev/raid/bdev_raid_wib.c b/module/bdev/raid/bdev_raid_wib.c
+index 5272a8a..a4188ae 100644
+--- a/module/bdev/raid/bdev_raid_wib.c
++++ b/module/bdev/raid/bdev_raid_wib.c
+@@ -77,7 +77,9 @@ struct raid_bdev_wib {
+ 	bool			doubted;
+ 	uint64_t		seq_number;
+ 	uint32_t		map_size;
++	/* the one written last, or on its way; and the one for a member that joins */
+ 	struct raid_wib_map	*map;
++	struct raid_wib_map	*join_map;
+ 	/* the maps of the members, while they are read */
+ 	void			*loaded;
+ 	struct spdk_poller	*poller;
+@@ -245,6 +247,23 @@ raid_wib_written(int status, struct raid_bdev *raid_bdev, void *ctx)
+ 	spdk_for_each_channel(raid_bdev, raid_wib_release_writes, wib, raid_wib_released);
+ }
+ 
++/* What the members have to have on their maps */
++static uint64_t
++raid_wib_wanted(const struct raid_bdev_wib *wib, uint32_t i)
++{
++	return wib->on_disk[i] | wib->suspect[i] |
++	       __atomic_load_n(&wib->written[0][i], __ATOMIC_RELAXED) |
++	       __atomic_load_n(&wib->written[1][i], __ATOMIC_RELAXED);
++}
++
++static void
++raid_wib_seal(struct raid_wib_map *map, uint64_t seq_number)
++{
++	map->seq_number = seq_number;
++	map->crc = 0;
++	map->crc = spdk_crc32c_update(map, map->length, 0);
++}
++
+ static void
+ raid_wib_write(struct raid_bdev_wib *wib)
+ {
+@@ -256,9 +275,7 @@ raid_wib_write(struct raid_bdev_wib *wib)
+ 	wib->busy = true;
+ 	wib->again = false;
+ 	for (i = 0; i < wib->num_words; i++) {
+-		map->regions[i] = wib->on_disk[i] | wib->suspect[i] |
+-				  __atomic_load_n(&wib->written[0][i], __ATOMIC_RELAXED) |
+-				  __atomic_load_n(&wib->written[1][i], __ATOMIC_RELAXED);
++		map->regions[i] = raid_wib_wanted(wib, i);
+ 		more |= map->regions[i] != wib->on_disk[i];
+ 	}
+ 	if (!more && !wib->stale) {
+@@ -266,14 +283,30 @@ raid_wib_write(struct raid_bdev_wib *wib)
+ 		return;
+ 	}
+ 
+-	map->seq_number = ++wib->seq_number;
+-	map->crc = 0;
+-	map->crc = spdk_crc32c_update(map, map->length, 0);
++	raid_wib_seal(map, ++wib->seq_number);
+ 	raid_bdev_submit_map_io(wib->raid_bdev, map,
+ 				(RAID_WIB_OFFSET + (map->seq_number % 2) * RAID_WIB_MAX_SIZE) / blocklen,
+ 				map->length / blocklen, raid_wib_written, wib);
+ }
+ 
++/* Evariops 0220: with what a period that is ending took off the map, too: the others still have it,
++ * and a write may be on its way by it. Both slots get this one: the member may have been in another
++ * raid, whose map would be the newer of the two. */
++void *
++raid_bdev_wib_get_join_map(struct raid_bdev *raid_bdev, uint64_t *num_blocks)
++{
++	struct raid_bdev_wib *wib = raid_bdev->wib;
++	uint32_t i;
++
++	for (i = 0; i < wib->num_words; i++) {
++		wib->join_map->regions[i] = wib->map->regions[i] | raid_wib_wanted(wib, i);
++	}
++	raid_wib_seal(wib->join_map, wib->seq_number);
++	*num_blocks = wib->join_map->length / raid_bdev->bdev.blocklen;
++
++	return wib->join_map;
++}
++
+ static void
+ raid_wib_asked(void *ctx)
+ {
+@@ -493,6 +526,7 @@ raid_bdev_wib_free(struct raid_bdev *raid_bdev)
+ 		spdk_poller_unregister(&wib->poller);
+ 		spdk_dma_free(wib->loaded);
+ 		spdk_dma_free(wib->map);
++		spdk_dma_free(wib->join_map);
+ 		free(wib);
+ 	}
+ }
+@@ -626,9 +660,10 @@ raid_bdev_wib_init(struct raid_bdev *raid_bdev)
+ 	wib->written[0] = bitmap + 2 * num_words;
+ 	wib->written[1] = bitmap + 3 * num_words;
+ 	wib->map = spdk_dma_zmalloc(map_size, 4096, NULL);
++	wib->join_map = spdk_dma_zmalloc(map_size, 4096, NULL);
+ 	wib->loaded = spdk_dma_zmalloc(raid_bdev->num_base_bdevs * 2 * RAID_WIB_MAX_SIZE, 4096, NULL);
+ 	wib->poller = SPDK_POLLER_REGISTER(raid_wib_poll, wib, RAID_WIB_PERIOD_US);
+-	if (wib->map == NULL || wib->loaded == NULL || wib->poller == NULL ||
++	if (wib->map == NULL || wib->join_map == NULL || wib->loaded == NULL || wib->poller == NULL ||
+ 	    raid_bdev_alloc_map_io(raid_bdev) != 0) {
+ 		raid_bdev_wib_free(raid_bdev);
+ 		return -ENOMEM;
+@@ -636,6 +671,7 @@ raid_bdev_wib_init(struct raid_bdev *raid_bdev)
+ 	memcpy(wib->map->signature, RAID_WIB_SIG, sizeof(wib->map->signature));
+ 	wib->map->length = map_size;
+ 	wib->map->region_size = (uint64_t)blocklen << shift;
++	memcpy(wib->join_map, wib->map, sizeof(*wib->map));
+ 
+ 	return 0;
+ }
+diff --git a/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c b/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
+index d7af9a7..ddfb61c 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid_sb.c/bdev_raid_sb_ut.c
+@@ -13,6 +13,8 @@
+ 
+ /* of the write-intent map: test/evariops/unit/raid_wib */
+ DEFINE_STUB(raid_bdev_wib_get_load_buf, void *, (struct raid_bdev *raid_bdev), NULL);
++DEFINE_STUB(raid_bdev_wib_get_join_map, void *, (struct raid_bdev *raid_bdev, uint64_t *num_blocks),
++	    NULL);
+ DEFINE_STUB_V(raid_bdev_wib_loaded, (struct raid_bdev *raid_bdev, int status));
+ DEFINE_STUB(spdk_bdev_read_blocks, int, (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+ 		void *buf, uint64_t offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
+diff --git a/test/unit/lib/bdev/raid/wib_stubs.h b/test/unit/lib/bdev/raid/wib_stubs.h
+index adf8ac9..af275a0 100644
+--- a/test/unit/lib/bdev/raid/wib_stubs.h
++++ b/test/unit/lib/bdev/raid/wib_stubs.h
+@@ -7,6 +7,8 @@
+ 
+ DEFINE_STUB(raid_bdev_wib_init, int, (struct raid_bdev *raid_bdev), 0);
+ DEFINE_STUB(raid_bdev_wib_get_load_buf, void *, (struct raid_bdev *raid_bdev), NULL);
++DEFINE_STUB(raid_bdev_wib_get_join_map, void *, (struct raid_bdev *raid_bdev, uint64_t *num_blocks),
++	    NULL);
+ DEFINE_STUB_V(raid_bdev_wib_loaded, (struct raid_bdev *raid_bdev, int status));
+ DEFINE_STUB_V(raid_bdev_wib_free, (struct raid_bdev *raid_bdev));
+ DEFINE_STUB_V(raid_bdev_wib_open_channel, (struct raid_bdev *raid_bdev,
