@@ -88,6 +88,7 @@ test_requests_that_do_not_decode(void)
 			rpc_bdev_raid_set_read_preference, "{'name':'r','bdev':'leg1'}", INVALID,
 			"Invalid parameters"
 		},
+		{ rpc_bdev_raid_settle, "{'name':'r','force':true}", INVALID, "Invalid parameters" },
 		{ rpc_bdev_raid_delete, "{'name':'r','force':true}", PARSE, "decode" },
 		{
 			rpc_bdev_raid_add_base_bdev, "{'raid_bdev':'r','bdev':'leg2'}", INTERNAL,
@@ -147,6 +148,7 @@ test_requests_for_another_raid(void)
 			"No such raid"
 		},
 		{ rpc_bdev_raid_set_read_preference, "{'name':'x'}", -ENODEV, "No such raid" },
+		{ rpc_bdev_raid_settle, "{'name':'x'}", -ENODEV, "No such raid" },
 		{ rpc_bdev_raid_delete, "{'name':'x'}", -ENODEV, "not found" },
 		{
 			rpc_bdev_raid_add_base_bdev, "{'raid_bdev':'x','base_bdev':'leg2'}",

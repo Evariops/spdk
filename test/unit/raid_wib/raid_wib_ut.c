@@ -817,6 +817,178 @@ test_clean_stop(void)
 	close_legs();
 }
 
+static int
+settle_map(void)
+{
+	return rpc(rpc_bdev_raid_settle, "{'name':'r'}");
+}
+
+/* Evariops 0309: the writer of a volume moves to another node. What it wrote lately is not on the
+ * maps as the next raid is assembled over the members, with no wait for the periods to end, and
+ * without the caches of the members. */
+static void
+settled_for_the_next(enum spdk_bdev_raid_level level, uint8_t num_legs)
+{
+	uint64_t looked_at;
+	uint8_t i;
+
+	open_raid(level, num_legs);
+	time_goes_by(3);
+	CU_ASSERT(do_write(0, DATA, 0x11) == 0);
+	CU_ASSERT(all_mapped(0) && all_mapped(DATA - 1));
+	looked_at = spdk_get_ticks();
+	CU_ASSERT(settle_map() == 0);
+	CU_ASSERT(spdk_get_ticks() - looked_at < PERIOD_US * spdk_get_ticks_hz() / SPDK_SEC_TO_USEC);
+	for (i = 0; i < num_legs; i++) {
+		CU_ASSERT(!mapped(g_legs[i], 0) && !mapped(g_legs[i], DATA - 1));
+		CU_ASSERT(memcmp(g_legs[i]->durable + DATA_OFFSET * UT_BLOCKLEN, leg_data(g_legs[i]),
+				 DATA * UT_BLOCKLEN) == 0);
+	}
+	/* there is nothing left to do, and it is right all the same */
+	g_map_writes = 0;
+	CU_ASSERT(settle_map() == 0 && g_map_writes == 0);
+
+	/* the one before is still there: it stops after that */
+	save_legs();
+	raid_close();
+	restore_legs();
+	SPDK_CU_ASSERT_FATAL(assemble(num_legs, 2) == 0);
+	raid_open();
+	CU_ASSERT(g_raid->wib->num_suspects == 0);
+	raid_close();
+	close_legs();
+}
+
+static void
+test_settled_for_the_next(void)
+{
+	settled_for_the_next(SPDK_BDEV_RAID_LEVEL_RAID1, 3);
+	settled_for_the_next(SPDK_BDEV_RAID_LEVEL_RAID5F, 3);
+}
+
+/* A write under way keeps its region there, and one that comes after has it put back first. */
+static void
+test_settle_beside_writes(void)
+{
+	uint32_t i;
+
+	open_raid(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
+	for (i = 0; i < 2; i++) {
+		time_goes_by(3);
+		g_slow_leg = g_legs[1];
+		start(SPDK_BDEV_IO_TYPE_WRITE, 0, 1, 0x11);
+		settle();
+		CU_ASSERT(g_legs[1]->held == 1 && all_mapped(0));
+		if (i == 1) {
+			/* of the period before */
+			time_goes_by(1);
+		}
+		CU_ASSERT(settle_map() == -EBUSY);
+		CU_ASSERT(all_mapped(0) && g_host.outstanding == 1);
+		g_slow_leg = NULL;
+		leg_release(g_legs[1]);
+		settle();
+		CU_ASSERT(g_host.outstanding == 0);
+		CU_ASSERT(settle_map() == 0 && !mapped(g_legs[0], 0) && !mapped(g_legs[1], 0));
+
+		g_slow_leg = g_legs[1];
+		start(SPDK_BDEV_IO_TYPE_WRITE, 0, 1, 0x22);
+		settle();
+		CU_ASSERT(g_legs[1]->held == 1 && differ(0) && all_mapped(0));
+		g_slow_leg = NULL;
+		leg_release(g_legs[1]);
+		settle();
+	}
+	raid_close();
+	close_legs();
+}
+
+/* Where the members may differ since a crash is told to the next raid. */
+static void
+test_settle_keeps_the_suspects(void)
+{
+	open_raid(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
+	time_goes_by(3);
+	g_slow_leg = g_legs[1];
+	start(SPDK_BDEV_IO_TYPE_WRITE, 0, 1, 0x11);
+	settle();
+	CU_ASSERT(differ(0));
+	save_legs();
+	g_slow_leg = NULL;
+	leg_release(g_legs[1]);
+	settle();
+	raid_close();
+	restore_legs();
+	SPDK_CU_ASSERT_FATAL(assemble(2, 2) == 0);
+	raid_open();
+	CU_ASSERT(suspect(0) && differ(0));
+	CU_ASSERT(do_write(REGION, 1, 0x22) == 0 && all_mapped(REGION));
+	CU_ASSERT(settle_map() == 0);
+	CU_ASSERT(suspect(0) && all_mapped(0));
+	CU_ASSERT(!mapped(g_legs[0], REGION) && !mapped(g_legs[1], REGION));
+	/* and once they are made alike, it is not */
+	time_goes_by(1);
+	settle_for(100 * 1000);
+	CU_ASSERT(!suspect(0) && !differ(0));
+	CU_ASSERT(settle_map() == 0 && !mapped(g_legs[0], 0) && !mapped(g_legs[1], 0));
+	raid_close();
+	close_legs();
+}
+
+/* It is answered once whatever comes in between: a period that ends, another who asks, members that
+ * do not take the map, or the end of the raid. */
+static void
+test_settle_is_answered(void)
+{
+	struct spdk_jsonrpc_request second;
+	uint32_t i;
+
+	for (i = 0; i < 2; i++) {
+		open_raid(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
+		time_goes_by(3);
+		CU_ASSERT(do_write(0, 1, 0x11) == 0);
+		time_goes_by(1);
+		g_slow_flush = g_legs[0];
+		time_goes_by(1);
+		CU_ASSERT(g_legs[0]->held == 1);
+		rpc_start(&g_rpc, rpc_bdev_raid_settle, "{'name':'r'}");
+		settle();
+		CU_ASSERT(g_rpc.answers == 0);
+		rpc_start(&second, rpc_bdev_raid_settle, "{'name':'r'}");
+		CU_ASSERT(second.answers == 1 && second.rc == -EBUSY);
+		if (i == 1) {
+			ut_host_close(&g_host);
+			rpc_start(&second, rpc_bdev_raid_delete, "{'name':'r'}");
+			settle();
+			CU_ASSERT(g_rpc.answers == 0 && second.answers == 0);
+		}
+		g_slow_flush = NULL;
+		leg_release(g_legs[0]);
+		settle_for(100 * 1000);
+		CU_ASSERT(g_rpc.answers == 1 && g_rpc.rc == (i == 0 ? 0 : -ENODEV));
+		if (i == 0) {
+			CU_ASSERT(!mapped(g_legs[0], 0) && !mapped(g_legs[1], 0));
+			raid_close();
+		} else {
+			CU_ASSERT(second.answers == 1 && second.rc == 0);
+			CU_ASSERT(raid_bdev_find_by_name("r") == NULL);
+			g_raid = NULL;
+		}
+		close_legs();
+	}
+
+	/* a raid that lost its members to another writer */
+	open_raid(SPDK_BDEV_RAID_LEVEL_RAID1, 2);
+	time_goes_by(3);
+	CU_ASSERT(do_write(0, 1, 0x11) == 0);
+	g_refuse_map[0] = g_refuse_map[1] = true;
+	CU_ASSERT(settle_map() != 0);
+	CU_ASSERT(mapped(g_legs[0], 0));
+	g_refuse_map[0] = g_refuse_map[1] = false;
+	raid_close();
+	close_legs();
+}
+
 /* ── Members that fail ─────────────────────────────────────────────── */
 
 /* One that does not take the map is failed, as for the superblock, and the write is done without
@@ -2298,6 +2470,10 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_writes_of_the_map);
 	CU_ADD_TEST(suite, test_slow_member);
 	CU_ADD_TEST(suite, test_clean_stop);
+	CU_ADD_TEST(suite, test_settled_for_the_next);
+	CU_ADD_TEST(suite, test_settle_beside_writes);
+	CU_ADD_TEST(suite, test_settle_keeps_the_suspects);
+	CU_ADD_TEST(suite, test_settle_is_answered);
 	CU_ADD_TEST(suite, test_period_goes_by_the_load);
 	CU_ADD_TEST(suite, test_no_map);
 	CU_ADD_TEST(suite, test_map_refused);

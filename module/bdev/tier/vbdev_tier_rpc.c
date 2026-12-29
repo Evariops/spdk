@@ -677,6 +677,7 @@ static const char *g_evariops_methods[] = {
 	"bdev_raid_claim", "bdev_raid_clear_superblock", "bdev_raid_journal_view_epoch",
 	"bdev_raid_get_envelopes", "bdev_raid_set_envelopes",
 	"bdev_raid_set_read_preference",
+	"bdev_raid_settle",
 	"vbdev_nexus_enable_heat", "vbdev_nexus_disable_heat", "vbdev_nexus_get_heat",
 	"nvmf_subsystem_pause", "nvmf_subsystem_resume",
 	"ublk_get_target", "ublk_quiesce_disk",

@@ -105,6 +105,8 @@ class Raid(ContractTest):
         self.assertEqual({n: m["read_preferred"] for n, m in self.members().items()},
                          {"a": False, "b": False})
 
+        self.ask("bdev_raid_settle", name, {}, [UNKNOWN])
+
         # ── What it serves ──
         vol = self.serve("r")
         self.refused(errno.ENODEV, self.tgt, "vbdev_nexus_get_heat", **name)
