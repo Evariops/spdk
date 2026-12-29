@@ -5,6 +5,7 @@ node of the volume joins its own over LOCAL and the other over TCP, in a raid1 w
 top, which it exports to the host. Then its parts are lost, one after the other."""
 
 import errno
+import time
 import unittest
 import uuid
 
@@ -26,6 +27,8 @@ class ReplicatedVolume(StackTest):
             n.format()
             n.create_lvol("leg", SIZE // MIB)
         self.view = 0
+        # how long the raid waits for a leg that is lost
+        self.patience = {"ctrlr_loss_timeout_sec": 1, "fast_io_fail_timeout_sec": 0}
         # the raid keeps the first MiB of each leg for its superblock
         self.vol = Volume(SIZE - MIB, self.rng)
         self.serve_leg(self.a)
@@ -54,8 +57,8 @@ class ReplicatedVolume(StackTest):
         """Joins the leg of a node. Its bdev takes the name <node>n1."""
         where = self.address if node is self.a else {
             "trtype": "TCP", "adrfam": "IPv4", "traddr": "127.0.0.1", "trsvcid": str(self.port_b)}
-        self.rpc("bdev_nvme_attach_controller", name=node.name, ctrlr_loss_timeout_sec=1,
-                 reconnect_delay_sec=1, fast_io_fail_timeout_sec=0,
+        self.rpc("bdev_nvme_attach_controller", name=node.name, reconnect_delay_sec=1,
+                 **self.patience,
                  subnqn=f"nqn.2026-12.io.evariops:leg.{node.name}", **where)
         self.until(f"the leg of {node.name}", lambda: bdev(self.a.tgt, node.name + "n1"))
 
@@ -303,6 +306,20 @@ class ReplicatedVolume(StackTest):
     def test_a_stop_during_a_rebuild(self):
         """An orderly stop finds a rebuild under way, and the leg it copies from is served by
         the process that stops."""
+        self.stop_during_a_rebuild()
+
+    def test_a_stop_waits_for_no_leg(self):
+        """The same, on a raid that waits 15 s for a leg to come back. That one goes with the process
+        that stops, which has 5 s to end its threads: past them, SPDK aborts."""
+        self.patience = {"ctrlr_loss_timeout_sec": 30, "fast_io_fail_timeout_sec": 15}
+        self.a.tgt.stop()
+        self.a.reassemble()
+        self.serve_leg(self.a)
+        self.create()
+        self.assertLess(self.stop_during_a_rebuild(), 10)
+
+    def stop_during_a_rebuild(self):
+        """Returns how long the stop took, in seconds."""
         self.vol.write_some(100)
         self.rpc("bdev_raid_remove_base_bdev", name="bn1")
         self.vol.write_some(5)
@@ -310,13 +327,16 @@ class ReplicatedVolume(StackTest):
         self.rpc("bdev_raid_add_base_bdev", raid_bdev="r", base_bdev="bn1")
         self.until("the rebuild runs", lambda:
                    bdev(self.a.tgt, "r")["driver_specific"]["raid"].get("process"))
+        began = time.monotonic()
         self.a.tgt.stop()
+        took = time.monotonic() - began
         self.a.reassemble()
         self.serve_leg(self.a)
         self.create()
         # the leg half copied is not taken for a good one
         self.assertEqual(self.members(), {"an1": "configured"})
         self.vol.check(self)
+        return took
 
 
 if __name__ == "__main__":
