@@ -1,0 +1,183 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 8f5fd60..44e6974 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -4858,6 +4858,7 @@ bs_dev_destroy(void *io_device)
+ 	spdk_bit_array_free(&bs->used_md_pages);
+ 	spdk_bit_pool_free(&bs->used_clusters);
+ 	spdk_bit_array_free(&bs->quarantined_clusters);
++	spdk_bit_array_free(&bs->unread_blobids);
+ 	/*
+ 	 * If this function is called for any reason except a successful unload,
+ 	 * the unload_cpl type will be NONE and this will be a nop.
+@@ -4915,6 +4916,47 @@ bs_blob_list_add(struct spdk_blob *blob)
+ 	return 0;
+ }
+ 
++/*
++ * Evariops 0235: a blob that the load could not read, for a reason that passes, may be the clone of any
++ * snapshot, and is in no list. The snapshot looked like one that nobody needs: it was deleted with success,
++ * and the blob, which opened by then, did not open any more. No snapshot goes until the blob is opened,
++ * and listed, or the store loaded again.
++ */
++static int
++bs_blob_unread(struct spdk_blob_store *bs, uint32_t page_num, int bserrno)
++{
++	if (bserrno == -EINVAL || bserrno == -ENOENT || bserrno == -ENODATA) {
++		/* It never opens: that saves nothing. */
++		return 0;
++	}
++	if (bs->unread_blobids == NULL) {
++		bs->unread_blobids = spdk_bit_array_create(spdk_bit_array_capacity(bs->used_blobids));
++		if (bs->unread_blobids == NULL) {
++			return -ENOMEM;
++		}
++	}
++	spdk_bit_array_set(bs->unread_blobids, page_num);
++	return 0;
++}
++
++static void
++bs_blob_read(struct spdk_blob *blob)
++{
++	uint32_t page_num = bs_blobid_to_page(blob->id);
++
++	if (blob->bs->unread_blobids != NULL && spdk_bit_array_get(blob->bs->unread_blobids, page_num) &&
++	    bs_blob_list_add(blob) == 0) {
++		spdk_bit_array_clear(blob->bs->unread_blobids, page_num);
++	}
++}
++
++static bool
++bs_has_unread_blobs(struct spdk_blob_store *bs)
++{
++	return bs->unread_blobids != NULL &&
++	       spdk_bit_array_find_first_set(bs->unread_blobids, 0) != UINT32_MAX;
++}
++
+ static void
+ bs_blob_list_remove(struct spdk_blob *blob)
+ {
+@@ -5448,6 +5490,7 @@ blob_give_back(struct blob_give_back *ctx, bool write_root)
+ }
+ 
+ static void bs_load_iter(void *arg, struct spdk_blob *blob, int bserrno);
++static void bs_load_ctx_fail(struct spdk_bs_load_ctx *ctx, int bserrno);
+ static void bs_iter_after(struct spdk_blob_store *bs, int64_t page_num,
+ 			  spdk_blob_op_with_handle_complete cb_fn, void *cb_arg);
+ 
+@@ -5654,22 +5697,16 @@ bs_load_iter(void *arg, struct spdk_blob *blob, int bserrno)
+ 		/* Open clone to check if we are able to fix this blob or should we remove it */
+ 		spdk_bs_open_blob(ctx->bs, *(spdk_blob_id *)value, bs_examine_clone, ctx);
+ 		return;
+-	} else if (bserrno == -ENOENT) {
+-		bserrno = 0;
+-	} else {
+-		/*
+-		 * This case needs to be looked at further.  Same problem
+-		 *  exists with applications that rely on explicit blob
+-		 *  iteration.  We should just skip the blob that failed
+-		 *  to load and continue on to the next one.
+-		 */
+-		SPDK_ERRLOG("Error in iterating blobs\n");
+ 	}
+ 
+ 	ctx->iter_cb_fn = NULL;
+-
++	if (bserrno != -ENOENT) {
++		SPDK_ERRLOG("Error in iterating blobs\n");
++		bs_load_ctx_fail(ctx, bserrno);
++		return;
++	}
+ 	spdk_free(ctx->super);
+-	bs_sequence_finish(ctx->seq, bserrno);
++	bs_sequence_finish(ctx->seq, 0);
+ 	free(ctx);
+ }
+ 
+@@ -5679,6 +5716,7 @@ static void
+ bs_load_complete(struct spdk_bs_load_ctx *ctx)
+ {
+ 	ctx->bs->used_clusters = spdk_bit_pool_create_from_array(ctx->used_clusters);
++	ctx->used_clusters = NULL;
+ 	if (ctx->dumping) {
+ 		bs_dump_read_md_page(ctx->seq, ctx);
+ 		return;
+@@ -5735,6 +5773,7 @@ bs_load_used_blobids_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 
+ 	spdk_bit_array_load_mask(ctx->bs->used_blobids, ctx->mask->mask);
+ 	spdk_free(ctx->mask);
++	ctx->mask = NULL;
+ 
+ 	bs_load_complete(ctx);
+ }
+@@ -10411,6 +10450,13 @@ bs_is_blob_deletable(struct spdk_blob *blob, bool *update_clone)
+ 	struct spdk_blob *clone = NULL;
+ 	bool has_one_clone = false;
+ 
++	if (spdk_blob_is_read_only(blob) && bs_has_unread_blobs(blob->bs)) {
++		SPDK_ERRLOG("Cannot remove snapshot 0x%" PRIx64 ": blob 0x%" PRIx64 " could not be read, "
++			    "and may be its clone\n", blob->id,
++			    bs_page_to_blobid(spdk_bit_array_find_first_set(blob->bs->unread_blobids, 0)));
++		return -EBUSY;
++	}
++
+ 	/* Check if this is a snapshot with clones */
+ 	snapshot_entry = bs_get_snapshot_entry(blob->bs, blob->id);
+ 	if (snapshot_entry != NULL) {
+@@ -10636,6 +10682,7 @@ bs_open_blob_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 
+ 	spdk_bit_array_set(blob->bs->open_blobids, blob->id);
+ 	RB_INSERT(spdk_blob_tree, &blob->bs->open_blobs, blob);
++	bs_blob_read(blob);
+ 
+ 	if (blob->state == SPDK_BLOB_STATE_DIRTY) {
+ 		blob_sync_md(blob, bs_open_blob_synced, seq);
+@@ -12120,6 +12167,26 @@ struct spdk_bs_iter_ctx {
+ 	void *cb_arg;
+ };
+ 
++static void bs_iter_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno);
++
++static void
++bs_iter_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
++{
++	struct spdk_bs_iter_ctx *ctx = cb_arg;
++	int rc;
++
++	/* Evariops 0235: the load alone makes the lists */
++	if (bserrno != 0 && ctx->cb_fn == bs_load_iter) {
++		rc = bs_blob_unread(ctx->bs, ctx->page_num, bserrno);
++		if (rc != 0) {
++			ctx->cb_fn(ctx->cb_arg, NULL, rc);
++			free(ctx);
++			return;
++		}
++	}
++	bs_iter_cpl(ctx, _blob, bserrno);
++}
++
+ static void
+ bs_iter_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ {
+@@ -12143,7 +12210,7 @@ bs_iter_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 
+ 	id = bs_page_to_blobid(ctx->page_num);
+ 
+-	spdk_bs_open_blob(bs, id, bs_iter_cpl, ctx);
++	spdk_bs_open_blob(bs, id, bs_iter_open_cpl, ctx);
+ }
+ 
+ /* Evariops 0196: from the blob at page_num on, which may be gone. */
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index ace84d4..8c0d7ef 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -208,6 +208,7 @@ struct spdk_blob_store {
+ 	struct spdk_bit_pool		*used_clusters;		/* Protected by used_lock */
+ 	struct spdk_bit_array		*used_blobids;
+ 	struct spdk_bit_array		*open_blobids;
++	struct spdk_bit_array		*unread_blobids;	/* Evariops 0235: NULL for none */
+ 
+ 	struct spdk_spinlock		used_lock;
+ 

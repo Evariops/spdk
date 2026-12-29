@@ -1,0 +1,1628 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 44e6974..2c80274 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -2126,6 +2126,22 @@ blob_md_page_calc_crc(void *page)
+ 
+ }
+ 
++/* Of a snapshot that is being taken, or deleted. It names its clone. */
++static bool
++blob_has_mark(struct spdk_blob *blob, spdk_blob_id *clone)
++{
++	const void *value;
++	size_t len;
++
++	if (blob_get_xattr_value(blob, SNAPSHOT_PENDING_REMOVAL, &value, &len, true) != 0 &&
++	    blob_get_xattr_value(blob, SNAPSHOT_IN_PROGRESS, &value, &len, true) != 0) {
++		return false;
++	}
++	assert(len == sizeof(*clone));
++	*clone = *(const spdk_blob_id *)value;
++	return true;
++}
++
+ /*
+  * Evariops 0230: written again as they should be, as after a resize, when the blob opens: an older
+  * target reads them no better than before. Not those of a blob of a later version, nor of a snapshot
+@@ -2134,13 +2150,11 @@ blob_md_page_calc_crc(void *page)
+ static bool
+ blob_can_write_resized_extents(struct spdk_blob *blob)
+ {
+-	const void *value;
+-	size_t len;
++	spdk_blob_id clone;
+ 
+ 	return (blob->data_ro_flags & ~SPDK_BLOB_DATA_RO_FLAGS_MASK) == 0 &&
+ 	       (blob->md_ro_flags & ~SPDK_BLOB_MD_RO_FLAGS_MASK) == 0 &&
+-	       blob_get_xattr_value(blob, SNAPSHOT_PENDING_REMOVAL, &value, &len, true) != 0 &&
+-	       blob_get_xattr_value(blob, SNAPSHOT_IN_PROGRESS, &value, &len, true) != 0;
++	       !blob_has_mark(blob, &clone);
+ }
+ 
+ static void
+@@ -2176,13 +2190,21 @@ blob_load_final(struct spdk_blob_load_ctx *ctx, int bserrno)
+ 	free(ctx);
+ }
+ 
++static void
++blob_refuse_writes_until_settled(struct spdk_blob *blob)
++{
++	if (!blob->data_ro) {
++		blob->data_ro = true;
++		blob->data_ro_until_settled = true;
++	}
++}
++
+ static void
+ blob_load_snapshot_cpl(void *cb_arg, struct spdk_blob *snapshot, int bserrno)
+ {
+ 	struct spdk_blob_load_ctx	*ctx = cb_arg;
+ 	struct spdk_blob		*blob = ctx->blob;
+-	const void			*value;
+-	size_t				len;
++	spdk_blob_id			clone;
+ 
+ 	if (bserrno == 0) {
+ 		blob->back_bs_dev = bs_create_blob_bs_dev(snapshot);
+@@ -2192,11 +2214,10 @@ blob_load_snapshot_cpl(void *cb_arg, struct spdk_blob *snapshot, int bserrno)
+ 	}
+ 	if (bserrno != 0) {
+ 		SPDK_ERRLOG("Snapshot fail\n");
+-	} else if (blob_get_xattr_value(snapshot, SNAPSHOT_PENDING_REMOVAL, &value, &len, true) == 0 ||
+-		   blob_get_xattr_value(snapshot, SNAPSHOT_IN_PROGRESS, &value, &len, true) == 0) {
++	} else if (blob_has_mark(snapshot, &clone)) {
+ 		/* Evariops 0196: the load has not put the snapshot right, or not yet. The two may have
+ 		 * clusters in common: one that the clone writes, or gives up, is the snapshot's too. */
+-		blob->data_ro = true;
++		blob_refuse_writes_until_settled(blob);
+ 	}
+ 
+ 	blob_load_final(ctx, bserrno);
+@@ -4939,13 +4960,15 @@ bs_blob_unread(struct spdk_blob_store *bs, uint32_t page_num, int bserrno)
+ 	return 0;
+ }
+ 
++static int bs_blob_list_add_marked(struct spdk_blob *blob);
++
+ static void
+ bs_blob_read(struct spdk_blob *blob)
+ {
+ 	uint32_t page_num = bs_blobid_to_page(blob->id);
+ 
+ 	if (blob->bs->unread_blobids != NULL && spdk_bit_array_get(blob->bs->unread_blobids, page_num) &&
+-	    bs_blob_list_add(blob) == 0) {
++	    bs_blob_list_add_marked(blob) == 0) {
+ 		spdk_bit_array_clear(blob->bs->unread_blobids, page_num);
+ 	}
+ }
+@@ -4957,6 +4980,27 @@ bs_has_unread_blobs(struct spdk_blob_store *bs)
+ 	       spdk_bit_array_find_first_set(bs->unread_blobids, 0) != UINT32_MAX;
+ }
+ 
++/* Evariops 0236: the blob may have another parent than the lists have. */
++static int
++bs_blob_list_put(struct spdk_blob *blob)
++{
++	struct spdk_blob_list *snapshot_entry, *clone_entry, *tmp;
++
++	TAILQ_FOREACH(snapshot_entry, &blob->bs->snapshots, link) {
++		if (snapshot_entry->id == blob->parent_id) {
++			continue;
++		}
++		TAILQ_FOREACH_SAFE(clone_entry, &snapshot_entry->clones, link, tmp) {
++			if (clone_entry->id == blob->id) {
++				TAILQ_REMOVE(&snapshot_entry->clones, clone_entry, link);
++				free(clone_entry);
++				snapshot_entry->clone_count--;
++			}
++		}
++	}
++	return bs_blob_list_add(blob);
++}
++
+ static void
+ bs_blob_list_remove(struct spdk_blob *blob)
+ {
+@@ -5025,7 +5069,13 @@ bs_blob_list_free(struct spdk_blob_store *bs)
+ static void
+ bs_free(struct spdk_blob_store *bs)
+ {
++	struct spdk_bs_unsettled *u;
++
+ 	bs_blob_list_free(bs);
++	while ((u = TAILQ_FIRST(&bs->unsettled)) != NULL) {
++		TAILQ_REMOVE(&bs->unsettled, u, link);
++		free(u);
++	}
+ 
+ 	bs_unregister_md_thread(bs);
+ 	spdk_io_device_unregister(bs, bs_dev_destroy);
+@@ -5109,6 +5159,8 @@ struct blob_give_back {
+ 	uint32_t			next_extent;
+ 	/* The extents after that one were never written */
+ 	uint32_t			num_written;
++	/* Evariops 0236: what was given back in memory may not be on the device */
++	bool				write_all;
+ 	uint64_t			num_clusters;
+ 	/* The root page of the clone was to be written, and may be there or not */
+ 	bool				in_doubt;
+@@ -5148,11 +5200,10 @@ struct spdk_bs_load_ctx {
+ 	spdk_bs_sequence_t			*seq;
+ 	spdk_blob_op_with_handle_complete	iter_cb_fn;
+ 	void					*iter_cb_arg;
+-	struct spdk_blob			*blob;
+ 	spdk_blob_id				blobid;
++	int					iter_errno;
+ 
+ 	bool					force_recover;
+-	struct blob_give_back			give_back;	/* Evariops 0196 */
+ 
+ 	/* These fields are used in the spdk_bs_dump path. */
+ 	bool					dumping;
+@@ -5226,6 +5277,7 @@ bs_alloc(struct spdk_bs_dev *dev, struct spdk_bs_opts *opts, struct spdk_blob_st
+ 
+ 	RB_INIT(&bs->open_blobs);
+ 	TAILQ_INIT(&bs->snapshots);
++	TAILQ_INIT(&bs->unsettled);
+ 	TAILQ_INIT(&bs->freed_clusters);
+ 	TAILQ_INIT(&bs->flushing_clusters);
+ 	TAILQ_INIT(&bs->freed_waiters);
+@@ -5435,11 +5487,12 @@ blob_give_back_extents(void *cb_arg, int bserrno)
+ 	struct blob_give_back *ctx = cb_arg;
+ 	struct spdk_blob_mut_data *clone = &ctx->clone->active;
+ 	uint32_t i;
++	bool write;
+ 
+ 	while (ctx->next_extent < clone->num_extent_pages) {
+ 		i = ctx->next_extent++;
+-		if (blob_give_back_extent(ctx, i) != 0 && bserrno == 0 && i < ctx->num_written &&
+-		    clone->extent_pages[i] != 0) {
++		write = blob_give_back_extent(ctx, i) != 0 || ctx->write_all;
++		if (write && bserrno == 0 && i < ctx->num_written && clone->extent_pages[i] != 0) {
+ 			blob_write_extent_page(ctx->clone, clone->extent_pages[i],
+ 					       (uint64_t)i * SPDK_EXTENTS_PER_EP, ctx->page,
+ 					       blob_give_back_extents, ctx);
+@@ -5489,36 +5542,6 @@ blob_give_back(struct blob_give_back *ctx, bool write_root)
+ 	blob_sync_md(ctx->clone, blob_give_back_root_cpl, ctx);
+ }
+ 
+-static void bs_load_iter(void *arg, struct spdk_blob *blob, int bserrno);
+-static void bs_load_ctx_fail(struct spdk_bs_load_ctx *ctx, int bserrno);
+-static void bs_iter_after(struct spdk_blob_store *bs, int64_t page_num,
+-			  spdk_blob_op_with_handle_complete cb_fn, void *cb_arg);
+-
+-static void
+-bs_delete_corrupted_blob_cpl(void *cb_arg, int bserrno)
+-{
+-	struct spdk_bs_load_ctx *ctx = cb_arg;
+-
+-	/* Iterate to next blob (we can't use spdk_bs_iter_next function as our
+-	 * last blob has been removed */
+-	bs_iter_after(ctx->bs, bs_blobid_to_page(ctx->blobid), bs_load_iter, ctx);
+-}
+-
+-static void
+-bs_delete_corrupted_close_cb(void *cb_arg, int bserrno)
+-{
+-	struct spdk_bs_load_ctx *ctx = cb_arg;
+-
+-	if (bserrno != 0) {
+-		/* Evariops 0196: closed all the same, ctx->blob is no more. */
+-		SPDK_ERRLOG("Failed to close corrupted blob\n");
+-		bs_delete_corrupted_blob_cpl(ctx, bserrno);
+-		return;
+-	}
+-
+-	spdk_bs_delete_blob(ctx->bs, ctx->blobid, bs_delete_corrupted_blob_cpl, ctx);
+-}
+-
+ static void
+ bs_forget_snapshot_map(struct spdk_blob *blob)
+ {
+@@ -5540,69 +5563,213 @@ bs_forget_snapshot_map(struct spdk_blob *blob)
+ 	blob_set_thin_provision(blob);
+ }
+ 
+-static void
+-bs_delete_corrupted_blob(void *cb_arg, int bserrno)
++/*
++ * Evariops 0236: a snapshot that is being taken, or deleted, has a mark on the device, which names its
++ * clone. The next load keeps it if it is the parent of the clone, and removes it if it is not. An
++ * operation that ends before the mark is gone, for the power went or the device refused a write, leaves
++ * that to be done; and the mark tells the truth only as long as nothing else has changed the clone, its
++ * snapshot, or the parent of the snapshot. So bs->unsettled has an entry from before the mark is written
++ * until it is gone, and an operation on a blob that an entry names settles it first, or is refused.
++ */
++struct bs_settle_ctx {
++	struct spdk_blob_store		*bs;
++	/* What asks for it: a blob, or the load, for all of them */
++	spdk_blob_id			blobid;
++	bool				deletion;
++	struct spdk_bs_load_ctx		*load;
++	uint32_t			num_settled;
++	spdk_blob_op_complete		cb_fn;
++	void				*cb_arg;
++
++	struct spdk_bs_unsettled	*u;
++	struct spdk_blob		*clone;
++	struct spdk_blob		*snapshot;
++	struct blob_give_back		give_back;
++	int				bserrno;
++};
++
++static struct spdk_bs_unsettled *
++bs_unsettled_add(struct spdk_blob_store *bs, spdk_blob_id clone, spdk_blob_id snapshot,
++		 spdk_blob_id parent)
+ {
+-	struct spdk_bs_load_ctx *ctx = cb_arg;
++	struct spdk_bs_unsettled *u;
+ 
+-	if (bserrno != 0) {
+-		SPDK_ERRLOG("Failed to close clone of a corrupted blob\n");
+-		spdk_bs_iter_next(ctx->bs, ctx->blob, bs_load_iter, ctx);
++	u = calloc(1, sizeof(*u));
++	if (u != NULL) {
++		u->clone = clone;
++		u->snapshot = snapshot;
++		u->parent = parent;
++		u->busy = true;
++		TAILQ_INSERT_TAIL(&bs->unsettled, u, link);
++	}
++	return u;
++}
++
++/* The operation is over. */
++static void
++bs_unsettled_end(struct spdk_blob_store *bs, struct spdk_bs_unsettled *u, bool settled)
++{
++	if (u == NULL) {
++		return;
++	}
++	if (!settled) {
++		u->busy = false;
+ 		return;
+ 	}
++	TAILQ_REMOVE(&bs->unsettled, u, link);
++	free(u);
++}
++
++/* A blob that is read for the first time. It may have the mark of an operation that nobody will end. */
++static int
++bs_blob_list_add_marked(struct spdk_blob *blob)
++{
++	struct spdk_bs_unsettled *u;
++	spdk_blob_id clone;
++
++	if (blob_has_mark(blob, &clone)) {
++		u = bs_unsettled_add(blob->bs, clone, blob->id, blob->parent_id);
++		if (u == NULL) {
++			return -ENOMEM;
++		}
++		bs_unsettled_end(blob->bs, u, false);
++	}
++	return bs_blob_list_add(blob);
++}
+ 
+-	ctx->blob->md_ro = false;
+-	bs_forget_snapshot_map(ctx->blob);
++/* The deletion of a blob changes its clone too, and leaves without a parent what names it on the device. */
++static struct spdk_bs_unsettled *
++bs_get_unsettled(struct spdk_blob_store *bs, spdk_blob_id blobid, bool deletion,
++		 const struct spdk_bs_unsettled *but)
++{
++	struct spdk_bs_unsettled *u;
++	struct spdk_blob_list *snapshot_entry, *clone_entry;
+ 
+-	ctx->blobid = ctx->blob->id;
++	TAILQ_FOREACH(u, &bs->unsettled, link) {
++		if (u == but) {
++			continue;
++		}
++		if (u->clone == blobid || u->snapshot == blobid || (deletion && u->parent == blobid)) {
++			return u;
++		}
++		snapshot_entry = deletion ? bs_get_snapshot_entry(bs, blobid) : NULL;
++		if (snapshot_entry == NULL) {
++			continue;
++		}
++		TAILQ_FOREACH(clone_entry, &snapshot_entry->clones, link) {
++			if (clone_entry->id == u->clone) {
++				return u;
++			}
++		}
++	}
++	return NULL;
++}
+ 
+-	spdk_blob_close(ctx->blob, bs_delete_corrupted_close_cb, ctx);
++/* rc: what its opening returned */
++static bool
++bs_blob_is_gone(struct spdk_blob_store *bs, spdk_blob_id blobid, int rc)
++{
++	return rc == -ENODATA || !spdk_bit_array_get(bs->used_blobids, bs_blobid_to_page(blobid));
+ }
+ 
++static void bs_settle_next(struct bs_settle_ctx *ctx);
++static void bs_delete_blob(struct spdk_blob_store *bs, spdk_blob_id blobid, bool settling,
++			   spdk_blob_op_complete cb_fn, void *cb_arg);
++
+ static void
+-bs_update_corrupted_blob(void *cb_arg, int bserrno)
++bs_settle_clone_closed(void *cb_arg, int bserrno)
+ {
+-	struct spdk_bs_load_ctx *ctx = cb_arg;
++	struct bs_settle_ctx *ctx = cb_arg;
++	struct spdk_bs_unsettled *u = ctx->u;
+ 
+-	if (bserrno != 0) {
+-		SPDK_ERRLOG("Failed to close clone of a corrupted blob\n");
+-		spdk_bs_iter_next(ctx->bs, ctx->blob, bs_load_iter, ctx);
+-		return;
++	if (ctx->bserrno == 0) {
++		ctx->bserrno = bserrno;
+ 	}
++	if (ctx->bserrno != 0) {
++		SPDK_ERRLOG("Blob 0x%" PRIx64 ": what was left to do of its snapshot 0x%" PRIx64 " cannot be "
++			    "done (%s), it will be before anything else changes one of them\n", u->clone,
++			    u->snapshot, spdk_strerror(-ctx->bserrno));
++	} else {
++		ctx->num_settled++;
++	}
++	ctx->u = TAILQ_NEXT(u, link);
++	bs_unsettled_end(ctx->bs, u, ctx->bserrno == 0);
++	bs_settle_next(ctx);
++}
+ 
+-	ctx->blob->md_ro = false;
+-	blob_remove_xattr(ctx->blob, SNAPSHOT_PENDING_REMOVAL, true);
+-	blob_remove_xattr(ctx->blob, SNAPSHOT_IN_PROGRESS, true);
+-	spdk_blob_set_read_only(ctx->blob);
+-
+-	if (ctx->iter_cb_fn) {
+-		ctx->iter_cb_fn(ctx->iter_cb_arg, ctx->blob, 0);
++static void
++bs_settle_close(struct bs_settle_ctx *ctx, int bserrno)
++{
++	spdk_free(ctx->give_back.page);
++	ctx->give_back.page = NULL;
++	ctx->bserrno = bserrno;
++	if (ctx->clone == NULL) {
++		bs_settle_clone_closed(ctx, 0);
++		return;
+ 	}
+-	bs_blob_list_add(ctx->blob);
++	spdk_blob_close(ctx->clone, bs_settle_clone_closed, ctx);
++}
++
++static void
++bs_settle_snapshot_closed(void *cb_arg, int bserrno)
++{
++	struct bs_settle_ctx *ctx = cb_arg;
+ 
+-	spdk_bs_iter_next(ctx->bs, ctx->blob, bs_load_iter, ctx);
++	bs_settle_close(ctx, ctx->bserrno != 0 ? ctx->bserrno : bserrno);
+ }
+ 
+ static void
+-bs_skip_corrupted_blob(void *cb_arg, int bserrno)
++bs_settle_close_snapshot(struct bs_settle_ctx *ctx, int bserrno)
+ {
+-	struct spdk_bs_load_ctx *ctx = cb_arg;
++	ctx->bserrno = bserrno;
++	spdk_blob_close(ctx->snapshot, bs_settle_snapshot_closed, ctx);
++}
+ 
+-	spdk_bs_iter_next(ctx->bs, ctx->blob, bs_load_iter, ctx);
++/* Evariops 0196: writes were refused to it as long as it could have clusters of its parent. */
++static void
++blob_give_writes_back(struct spdk_blob *blob)
++{
++	if (blob != NULL && blob->data_ro_until_settled) {
++		blob->data_ro_until_settled = false;
++		blob->data_ro = false;
++	}
+ }
+ 
+ static void
+-bs_clone_gave_back(void *cb_arg, int bserrno)
++bs_settle_snapshot_kept(void *cb_arg, int bserrno)
+ {
+-	struct spdk_bs_load_ctx *ctx = cb_arg;
++	struct bs_settle_ctx *ctx = cb_arg;
++	struct spdk_blob *snapshot = ctx->snapshot;
++	struct spdk_blob_list *snapshot_entry, *clone_entry;
+ 
+-	spdk_free(ctx->give_back.page);
+-	if (bserrno != 0) {
+-		SPDK_ERRLOG("Blob 0x%" PRIx64 ": its deletion, cut short, cannot be undone (%s): it is left "
+-			    "out until the next load\n", ctx->blob->id, spdk_strerror(-bserrno));
++	snapshot->md_ro = true;
++	if (bserrno == 0) {
++		snapshot_entry = bs_get_snapshot_entry(ctx->bs, snapshot->id);
++		if (snapshot_entry != NULL) {
++			TAILQ_FOREACH(clone_entry, &snapshot_entry->clones, link) {
++				blob_give_writes_back(blob_lookup(ctx->bs, clone_entry->id));
++			}
++		}
++		if (ctx->load != NULL && ctx->load->iter_cb_fn) {
++			ctx->load->iter_cb_fn(ctx->load->iter_cb_arg, snapshot, 0);
++		}
+ 	}
+-	spdk_blob_close(ctx->give_back.clone,
+-			bserrno == 0 ? bs_update_corrupted_blob : bs_skip_corrupted_blob, ctx);
++	bs_settle_close_snapshot(ctx, bserrno);
++}
++
++static void
++bs_settle_snapshot_removed(void *cb_arg, int bserrno)
++{
++	bs_settle_close(cb_arg, bserrno);
++}
++
++static void
++bs_settle_snapshot_forgotten(void *cb_arg, int bserrno)
++{
++	struct bs_settle_ctx *ctx = cb_arg;
++
++	/* Closed all the same: what could not be written of it goes now. */
++	bs_delete_blob(ctx->bs, ctx->u->snapshot, true, bs_settle_snapshot_removed, ctx);
+ }
+ 
+ static bool
+@@ -5625,92 +5792,181 @@ bs_snapshot_map_is_in_clone(struct spdk_blob *snapshot, struct spdk_blob *clone)
+ 	return true;
+ }
+ 
++static bool
++bs_snapshot_shares_with_clone(struct spdk_blob *snapshot, struct spdk_blob *clone)
++{
++	struct spdk_blob_mut_data *s = &snapshot->active, *c = &clone->active;
++	uint64_t i;
++
++	for (i = 0; i < spdk_min(s->num_clusters, c->num_clusters); i++) {
++		if (s->clusters[i] != 0 && s->clusters[i] == c->clusters[i]) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* The device has the clone as it is: what is left is the snapshot. */
+ static void
+-bs_examine_clone(void *cb_arg, struct spdk_blob *blob, int bserrno)
++bs_settle_snapshot(void *cb_arg, int bserrno)
+ {
+-	struct spdk_bs_load_ctx *ctx = cb_arg;
++	struct bs_settle_ctx *ctx = cb_arg;
++	struct spdk_blob *clone = ctx->clone, *snapshot = ctx->snapshot;
++	struct spdk_blob_list *snapshot_entry;
++	bool is_parent, has_clones;
+ 
++	if (bserrno == 0 && clone != NULL) {
++		bserrno = bs_blob_list_put(clone);
++	}
++	if (snapshot == NULL) {
++		if (bserrno == 0 && spdk_bit_array_get(ctx->bs->used_blobids,
++						       bs_blobid_to_page(ctx->u->snapshot))) {
++			/* Its root page is zeroes: it is not deleted before its parent has it no more. */
++			bs_delete_blob(ctx->bs, ctx->u->snapshot, true, bs_settle_snapshot_removed, ctx);
++			return;
++		}
++		bs_settle_close(ctx, bserrno);
++		return;
++	}
++	if (bserrno == 0) {
++		bserrno = bs_blob_list_put(snapshot);
++	}
+ 	if (bserrno != 0) {
+-		SPDK_ERRLOG("Failed to open clone of a corrupted blob\n");
+-		spdk_bs_iter_next(ctx->bs, ctx->blob, bs_load_iter, ctx);
++		bs_settle_close_snapshot(ctx, bserrno);
++		return;
++	}
++
++	snapshot_entry = bs_get_snapshot_entry(ctx->bs, snapshot->id);
++	has_clones = snapshot_entry != NULL && snapshot_entry->clone_count != 0;
++	is_parent = clone != NULL && clone->parent_id == snapshot->id;
++	if (is_parent || (has_clones && (clone == NULL || !bs_snapshot_shares_with_clone(snapshot, clone)))) {
++		snapshot->md_ro = false;
++		blob_remove_xattr(snapshot, SNAPSHOT_PENDING_REMOVAL, true);
++		blob_remove_xattr(snapshot, SNAPSHOT_IN_PROGRESS, true);
++		spdk_blob_set_read_only(snapshot);
++		blob_sync_md(snapshot, bs_settle_snapshot_kept, ctx);
++		return;
++	}
++	if (has_clones || snapshot->open_ref > 1 || bs_has_unread_blobs(ctx->bs) ||
++	    bs_get_unsettled(ctx->bs, snapshot->id, true, ctx->u) != NULL) {
++		SPDK_ERRLOG("Blob 0x%" PRIx64 ": it cannot be removed, another blob needs it\n", snapshot->id);
++		bs_settle_close_snapshot(ctx, -EBUSY);
+ 		return;
+ 	}
+ 
+-	if (blob->parent_id == ctx->blob->id) {
+-		/* Power failure occurred before updating clone (snapshot delete case)
+-		 * or after updating clone (creating snapshot case) - keep snapshot */
++	/* Evariops 0196: what the snapshot alone names is its own, or was the clone's and has been
++	 * given to a volume since. The next load tells. */
++	if (clone == NULL ? snapshot->active.num_allocated_clusters != 0 :
++	    !bs_snapshot_map_is_in_clone(snapshot, clone)) {
++		ctx->bs->replay_at_load = true;
++	}
++	bs_forget_snapshot_map(snapshot);
++	spdk_blob_close(snapshot, bs_settle_snapshot_forgotten, ctx);
++}
++
++static void
++bs_settle_snapshot_opened(void *cb_arg, struct spdk_blob *snapshot, int bserrno)
++{
++	struct bs_settle_ctx *ctx = cb_arg;
++	struct spdk_blob *clone = ctx->clone;
++
++	if (bserrno != 0 && !bs_blob_is_gone(ctx->bs, ctx->u->snapshot, bserrno)) {
++		bs_settle_close(ctx, bserrno);
++		return;
++	}
++	ctx->snapshot = snapshot;
++
++	if (clone != NULL && snapshot != NULL && clone->parent_id == snapshot->id) {
+ 		ctx->give_back = (struct blob_give_back) {
+-			.clone = blob, .snapshot = ctx->blob, .num_written = UINT32_MAX,
+-			.cb_fn = bs_clone_gave_back, .cb_arg = ctx,
++			.clone = clone, .snapshot = snapshot, .num_written = UINT32_MAX,
++			.write_all = ctx->u->clone_in_doubt, .cb_fn = bs_settle_snapshot, .cb_arg = ctx,
+ 			.page = spdk_zmalloc(ctx->bs->md_page_size, 0, NULL, SPDK_ENV_NUMA_ID_ANY,
+ 					     SPDK_MALLOC_DMA),
+ 		};
+ 		if (ctx->give_back.page == NULL) {
+-			bs_clone_gave_back(ctx, -ENOMEM);
++			bs_settle_snapshot(ctx, -ENOMEM);
+ 			return;
+ 		}
++		if (ctx->u->clone_in_doubt) {
++			clone->state = SPDK_BLOB_STATE_DIRTY;
++		}
+ 		blob_give_back(&ctx->give_back, true);
++	} else if (clone != NULL && ctx->u->clone_in_doubt) {
++		clone->state = SPDK_BLOB_STATE_DIRTY;
++		blob_sync_md(clone, bs_settle_snapshot, ctx);
+ 	} else {
+-		/* Evariops 0196: what the snapshot alone names is its own, or was the clone's and has been
+-		 * given to a volume since. The next load tells. */
+-		if (!bs_snapshot_map_is_in_clone(ctx->blob, blob)) {
+-			ctx->bs->replay_at_load = true;
+-		}
+-
+-		/* Power failure occurred after updating clone (snapshot delete case)
+-		 * or before updating clone (creating snapshot case) - remove snapshot */
+-		spdk_blob_close(blob, bs_delete_corrupted_blob, ctx);
++		bs_settle_snapshot(ctx, 0);
+ 	}
+ }
+ 
+ static void
+-bs_load_iter(void *arg, struct spdk_blob *blob, int bserrno)
++bs_settle_clone_opened(void *cb_arg, struct spdk_blob *clone, int bserrno)
+ {
+-	struct spdk_bs_load_ctx *ctx = arg;
+-	const void *value;
+-	size_t len;
+-	int rc = 0;
++	struct bs_settle_ctx *ctx = cb_arg;
+ 
+-	if (bserrno == 0) {
+-		/* Examine blob if it is corrupted after power failure. Fix
+-		 * the ones that can be fixed and remove any other corrupted
+-		 * ones. If it is not corrupted just process it */
+-		rc = blob_get_xattr_value(blob, SNAPSHOT_PENDING_REMOVAL, &value, &len, true);
+-		if (rc != 0) {
+-			rc = blob_get_xattr_value(blob, SNAPSHOT_IN_PROGRESS, &value, &len, true);
+-			if (rc != 0) {
+-				/* Not corrupted - process it and continue with iterating through blobs */
+-				if (ctx->iter_cb_fn) {
+-					ctx->iter_cb_fn(ctx->iter_cb_arg, blob, 0);
+-				}
+-				bs_blob_list_add(blob);
+-				spdk_bs_iter_next(ctx->bs, blob, bs_load_iter, ctx);
+-				return;
+-			}
++	if (bserrno != 0 && !bs_blob_is_gone(ctx->bs, ctx->u->clone, bserrno)) {
++		bs_settle_close(ctx, bserrno);
++		return;
++	}
++	ctx->clone = clone;
++	spdk_bs_open_blob(ctx->bs, ctx->u->snapshot, bs_settle_snapshot_opened, ctx);
++}
++
++static void
++bs_settle_next(struct bs_settle_ctx *ctx)
++{
++	int bserrno = ctx->bserrno;
+ 
++	if (ctx->load != NULL) {
++		/* One that is not settled may wait for another: again, as long as that serves. */
++		if (ctx->u == NULL && ctx->num_settled != 0) {
++			ctx->num_settled = 0;
++			ctx->u = TAILQ_FIRST(&ctx->bs->unsettled);
+ 		}
++		bserrno = 0;
++	} else if (bserrno == 0) {
++		ctx->u = bs_get_unsettled(ctx->bs, ctx->blobid, ctx->deletion, NULL);
++		bserrno = ctx->u != NULL && ctx->u->busy ? -EBUSY : 0;
++	}
++	if (ctx->u == NULL || bserrno != 0) {
++		ctx->cb_fn(ctx->cb_arg, bserrno);
++		free(ctx);
++		return;
++	}
+ 
+-		assert(len == sizeof(spdk_blob_id));
++	ctx->u->busy = true;
++	ctx->bserrno = 0;
++	ctx->clone = NULL;
++	ctx->snapshot = NULL;
++	spdk_bs_open_blob(ctx->bs, ctx->u->clone, bs_settle_clone_opened, ctx);
++}
+ 
+-		ctx->blob = blob;
++/* Before anything is made of this blob. It costs a look at an empty list. */
++static void
++bs_settle(struct spdk_blob_store *bs, spdk_blob_id blobid, bool deletion,
++	  spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	struct bs_settle_ctx *ctx;
+ 
+-		/* Open clone to check if we are able to fix this blob or should we remove it */
+-		spdk_bs_open_blob(ctx->bs, *(spdk_blob_id *)value, bs_examine_clone, ctx);
++	if (bs_get_unsettled(bs, blobid, deletion, NULL) == NULL) {
++		cb_fn(cb_arg, 0);
+ 		return;
+ 	}
+-
+-	ctx->iter_cb_fn = NULL;
+-	if (bserrno != -ENOENT) {
+-		SPDK_ERRLOG("Error in iterating blobs\n");
+-		bs_load_ctx_fail(ctx, bserrno);
++	ctx = calloc(1, sizeof(*ctx));
++	if (ctx == NULL) {
++		cb_fn(cb_arg, -ENOMEM);
+ 		return;
+ 	}
+-	spdk_free(ctx->super);
+-	bs_sequence_finish(ctx->seq, 0);
+-	free(ctx);
++	ctx->bs = bs;
++	ctx->blobid = blobid;
++	ctx->deletion = deletion;
++	ctx->cb_fn = cb_fn;
++	ctx->cb_arg = cb_arg;
++	bs_settle_next(ctx);
+ }
+ 
+ static void bs_dump_read_md_page(spdk_bs_sequence_t *seq, void *cb_arg);
++static void bs_load_iter(void *arg, struct spdk_blob *blob, int bserrno);
+ 
+ static void
+ bs_load_complete(struct spdk_bs_load_ctx *ctx)
+@@ -5741,6 +5997,72 @@ bs_load_ctx_fail(struct spdk_bs_load_ctx *ctx, int bserrno)
+ 	free(ctx);
+ }
+ 
++static void
++bs_load_done(void *cb_arg, int bserrno)
++{
++	struct spdk_bs_load_ctx *ctx = cb_arg;
++
++	if (bserrno != 0) {
++		SPDK_ERRLOG("Error in iterating blobs\n");
++		bs_load_ctx_fail(ctx, bserrno);
++		return;
++	}
++	spdk_free(ctx->super);
++	bs_sequence_finish(ctx->seq, 0);
++	free(ctx);
++}
++
++static void bs_iter_after(struct spdk_blob_store *bs, int64_t page_num,
++			  spdk_blob_op_with_handle_complete cb_fn, void *cb_arg);
++
++static void
++bs_load_iter_closed(void *cb_arg, int bserrno)
++{
++	struct spdk_bs_load_ctx *ctx = cb_arg;
++
++	if (ctx->iter_errno != 0) {
++		bs_load_done(ctx, ctx->iter_errno);
++		return;
++	}
++	bs_iter_after(ctx->bs, bs_blobid_to_page(ctx->blobid), bs_load_iter, ctx);
++}
++
++static void
++bs_load_iter(void *arg, struct spdk_blob *blob, int bserrno)
++{
++	struct spdk_bs_load_ctx *ctx = arg;
++	struct bs_settle_ctx *settle;
++	spdk_blob_id clone;
++
++	if (bserrno == 0) {
++		ctx->blobid = blob->id;
++		/* Evariops 0236: without it the parent could be deleted. The blobs that a power failure left
++		 * in the middle of an operation are examined once all are known. */
++		ctx->iter_errno = bs_blob_list_add_marked(blob);
++		if (ctx->iter_cb_fn && !blob_has_mark(blob, &clone)) {
++			ctx->iter_cb_fn(ctx->iter_cb_arg, blob, 0);
++		}
++		spdk_blob_close(blob, bs_load_iter_closed, ctx);
++		return;
++	}
++	if (bserrno != -ENOENT || TAILQ_EMPTY(&ctx->bs->unsettled)) {
++		bs_load_done(ctx, bserrno == -ENOENT ? 0 : bserrno);
++		return;
++	}
++
++	settle = calloc(1, sizeof(*settle));
++	if (settle == NULL) {
++		bs_load_done(ctx, -ENOMEM);
++		return;
++	}
++	settle->bs = ctx->bs;
++	settle->load = ctx;
++	settle->u = TAILQ_FIRST(&ctx->bs->unsettled);
++	settle->cb_fn = bs_load_done;
++	settle->cb_arg = ctx;
++	bs_settle_next(settle);
++}
++
+ static void
+ bs_load_used_blobids_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+@@ -8112,6 +8434,8 @@ struct spdk_clone_snapshot_ctx {
+ 	/* Current cluster for inflate operation */
+ 	uint64_t cluster;
+ 	bool touched;	/* its copy was asked for */
++	struct spdk_blob_store *bs;
++	struct spdk_bs_unsettled *unsettled;	/* Evariops 0236: the snapshot, while it has its mark */
+ 
+ 	/* For inflation force allocation of all unallocated clusters and remove
+ 	 * thin-provisioning. Otherwise only decouple parent and keep clone thin. */
+@@ -8149,6 +8473,7 @@ bs_clone_snapshot_cleanup_finish(void *cb_arg, int bserrno)
+ 			ctx->bserrno = bserrno;
+ 		}
+ 	}
++	bs_unsettled_end(ctx->bs, ctx->unsettled, false);
+ 
+ 	switch (cpl->type) {
+ 	case SPDK_BS_CPL_TYPE_BLOBID:
+@@ -8276,7 +8601,7 @@ bs_snapshot_copy_xattr(struct spdk_blob *toblob, struct spdk_blob *fromblob, con
+ }
+ 
+ /* The snapshot has nothing any more. With an error, the device may have the volume as its clone: what
+- * the device has of the snapshot stays, and the next load sorts it out. */
++ * the device has of the snapshot stays, and is sorted out once it takes the volume (bs_settle()). */
+ static void
+ bs_snapshot_undone(void *cb_arg, int bserrno)
+ {
+@@ -8292,6 +8617,7 @@ bs_snapshot_undone(void *cb_arg, int bserrno)
+ 		blob_set_thin_provision(newblob);
+ 	} else {
+ 		newblob->state = SPDK_BLOB_STATE_CLEAN;
++		ctx->unsettled->clone_in_doubt = true;
+ 	}
+ 	bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
+ }
+@@ -8320,6 +8646,25 @@ bs_snapshot_undo(struct spdk_clone_snapshot_ctx *ctx, int bserrno, bool root_wri
+ 	}
+ }
+ 
++/* Evariops 0236: the snapshot is taken, and a load keeps it, whether or not its mark could be removed. */
++static void
++bs_snapshot_unmarked(void *cb_arg, int bserrno)
++{
++	struct spdk_clone_snapshot_ctx *ctx = cb_arg;
++	struct spdk_blob *newblob = ctx->new.blob;
++
++	if (bserrno != 0) {
++		SPDK_ERRLOG("Blob 0x%" PRIx64 ": the snapshot is taken, its metadata is to be written again "
++			    "(%s)\n", newblob->id, spdk_strerror(-bserrno));
++		newblob->data_ro = true;
++		newblob->md_ro = true;
++	} else {
++		bs_unsettled_end(ctx->bs, ctx->unsettled, true);
++		ctx->unsettled = NULL;
++	}
++	bs_clone_snapshot_origblob_cleanup(ctx, 0);
++}
++
+ static void
+ bs_snapshot_origblob_sync_cpl(void *cb_arg, int bserrno)
+ {
+@@ -8352,7 +8697,7 @@ bs_snapshot_origblob_sync_cpl(void *cb_arg, int bserrno)
+ 	spdk_blob_set_read_only(newblob);
+ 
+ 	/* sync snapshot metadata */
+-	spdk_blob_sync_md(newblob, bs_clone_snapshot_origblob_cleanup, ctx);
++	spdk_blob_sync_md(newblob, bs_snapshot_unmarked, ctx);
+ }
+ 
+ static void
+@@ -8457,44 +8802,6 @@ bs_snapshot_freeze_cpl(void *cb_arg, int rc)
+ 	spdk_blob_sync_md(newblob, bs_snapshot_newblob_sync_cpl, ctx);
+ }
+ 
+-/*
+- * Evariops 0196: a snapshot that is being taken or deleted has a mark, which names its clone. The next
+- * load keeps it if it is the parent of the clone, and deletes it if it is not. When the device refused
+- * to have the mark removed, the clone must not get another parent, a snapshot that depends on this one.
+- */
+-static void
+-blob_settle_parent(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg)
+-{
+-	struct spdk_blob *parent = blob_lookup(blob->bs, blob->parent_id);
+-	const void *value;
+-	size_t len;
+-
+-	if (parent == NULL) {
+-		cb_fn(cb_arg, 0);
+-	} else if (blob_get_xattr_value(parent, SNAPSHOT_PENDING_REMOVAL, &value, &len, true) == 0) {
+-		SPDK_ERRLOG("Blob 0x%" PRIx64 ": no snapshot before the next load, which undoes the "
+-			    "deletion of its parent\n", blob->id);
+-		cb_fn(cb_arg, -EBUSY);
+-	} else if (parent->state == SPDK_BLOB_STATE_CLEAN) {
+-		cb_fn(cb_arg, 0);
+-	} else {
+-		blob_sync_md(parent, cb_fn, cb_arg);
+-	}
+-}
+-
+-static void
+-bs_snapshot_parent_settled(void *cb_arg, int bserrno)
+-{
+-	struct spdk_clone_snapshot_ctx *ctx = cb_arg;
+-
+-	if (bserrno != 0) {
+-		bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
+-		return;
+-	}
+-
+-	blob_freeze_io(ctx->original.blob, bs_snapshot_freeze_cpl, ctx);
+-}
+-
+ static void
+ bs_snapshot_newblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ {
+@@ -8514,7 +8821,7 @@ bs_snapshot_newblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 	assert(spdk_mem_all_zero(newblob->active.extent_pages,
+ 				 newblob->active.num_extent_pages * sizeof(*newblob->active.extent_pages)));
+ 
+-	blob_settle_parent(origblob, bs_snapshot_parent_settled, ctx);
++	blob_freeze_io(origblob, bs_snapshot_freeze_cpl, ctx);
+ }
+ 
+ static void
+@@ -8524,12 +8831,15 @@ bs_snapshot_newblob_create_cpl(void *cb_arg, spdk_blob_id blobid, int bserrno)
+ 	struct spdk_blob *origblob = ctx->original.blob;
+ 
+ 	if (bserrno != 0) {
++		bs_unsettled_end(ctx->bs, ctx->unsettled, true);
++		ctx->unsettled = NULL;
+ 		bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
+ 		return;
+ 	}
+ 
+ 	ctx->new.id = blobid;
+ 	ctx->cpl.u.blobid.blobid = blobid;
++	ctx->unsettled->snapshot = blobid;
+ 
+ 	spdk_bs_open_blob(origblob->bs, ctx->new.id, bs_snapshot_newblob_open_cpl, ctx);
+ }
+@@ -8569,7 +8879,8 @@ bs_snapshot_origblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno
+ 		return;
+ 	}
+ 
+-	if (_blob->locked_operation_in_progress) {
++	if (_blob->locked_operation_in_progress ||
++	    bs_get_unsettled(_blob->bs, _blob->id, false, NULL) != NULL) {
+ 		SPDK_DEBUGLOG(blob, "Cannot create snapshot - another operation in progress\n");
+ 		ctx->bserrno = -EBUSY;
+ 		spdk_blob_close(_blob, bs_clone_snapshot_cleanup_finish, ctx);
+@@ -8577,6 +8888,11 @@ bs_snapshot_origblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno
+ 	}
+ 
+ 	ctx->bserrno = blob_lost_refuse(_blob, "snapshot");
++	if (ctx->bserrno == 0) {
++		ctx->unsettled = bs_unsettled_add(_blob->bs, _blob->id, SPDK_BLOBID_INVALID,
++						  _blob->parent_id);
++		ctx->bserrno = ctx->unsettled == NULL ? -ENOMEM : 0;
++	}
+ 	if (ctx->bserrno != 0) {
+ 		spdk_blob_close(_blob, bs_clone_snapshot_cleanup_finish, ctx);
+ 		return;
+@@ -8607,6 +8923,18 @@ bs_snapshot_origblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno
+ 		       bs_snapshot_newblob_create_cpl, ctx);
+ }
+ 
++static void
++bs_snapshot_settled(void *cb_arg, int bserrno)
++{
++	struct spdk_clone_snapshot_ctx *ctx = cb_arg;
++
++	if (bserrno != 0) {
++		bs_clone_snapshot_cleanup_finish(ctx, bserrno);
++		return;
++	}
++	spdk_bs_open_blob(ctx->bs, ctx->original.id, bs_snapshot_origblob_open_cpl, ctx);
++}
++
+ void
+ spdk_bs_create_snapshot(struct spdk_blob_store *bs, spdk_blob_id blobid,
+ 			const struct spdk_blob_xattr_opts *snapshot_xattrs,
+@@ -8626,8 +8954,9 @@ spdk_bs_create_snapshot(struct spdk_blob_store *bs, spdk_blob_id blobid,
+ 	ctx->frozen = false;
+ 	ctx->original.id = blobid;
+ 	ctx->xattrs = snapshot_xattrs;
++	ctx->bs = bs;
+ 
+-	spdk_bs_open_blob(bs, ctx->original.id, bs_snapshot_origblob_open_cpl, ctx);
++	bs_settle(bs, blobid, false, bs_snapshot_settled, ctx);
+ }
+ /* END spdk_bs_create_snapshot */
+ 
+@@ -8700,7 +9029,8 @@ bs_clone_origblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 		return;
+ 	}
+ 
+-	if (_blob->locked_operation_in_progress) {
++	if (_blob->locked_operation_in_progress ||
++	    bs_get_unsettled(_blob->bs, _blob->id, false, NULL) != NULL) {
+ 		SPDK_DEBUGLOG(blob, "Cannot create clone - another operation in progress\n");
+ 		ctx->bserrno = -EBUSY;
+ 		spdk_blob_close(_blob, bs_clone_snapshot_cleanup_finish, ctx);
+@@ -8735,6 +9065,18 @@ bs_clone_origblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 		       bs_clone_newblob_create_cpl, ctx);
+ }
+ 
++static void
++bs_clone_settled(void *cb_arg, int bserrno)
++{
++	struct spdk_clone_snapshot_ctx *ctx = cb_arg;
++
++	if (bserrno != 0) {
++		bs_clone_snapshot_cleanup_finish(ctx, bserrno);
++		return;
++	}
++	spdk_bs_open_blob(ctx->bs, ctx->original.id, bs_clone_origblob_open_cpl, ctx);
++}
++
+ void
+ spdk_bs_create_clone(struct spdk_blob_store *bs, spdk_blob_id blobid,
+ 		     const struct spdk_blob_xattr_opts *clone_xattrs,
+@@ -8754,8 +9096,9 @@ spdk_bs_create_clone(struct spdk_blob_store *bs, spdk_blob_id blobid,
+ 	ctx->bserrno = 0;
+ 	ctx->xattrs = clone_xattrs;
+ 	ctx->original.id = blobid;
++	ctx->bs = bs;
+ 
+-	spdk_bs_open_blob(bs, ctx->original.id, bs_clone_origblob_open_cpl, ctx);
++	bs_settle(bs, blobid, false, bs_clone_settled, ctx);
+ }
+ 
+ /* END spdk_bs_create_clone */
+@@ -9023,7 +9366,8 @@ bs_inflate_blob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 	ctx->original.blob = _blob;
+ 	ctx->original.md_ro = _blob->md_ro;
+ 
+-	if (_blob->locked_operation_in_progress) {
++	if (_blob->locked_operation_in_progress ||
++	    bs_get_unsettled(_blob->bs, _blob->id, false, NULL) != NULL) {
+ 		SPDK_DEBUGLOG(blob, "Cannot inflate blob - another operation in progress\n");
+ 		ctx->bserrno = -EBUSY;
+ 		spdk_blob_close(_blob, bs_clone_snapshot_cleanup_finish, ctx);
+@@ -9096,6 +9440,18 @@ bs_inflate_blob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ 	bs_inflate_blob_touch_next(ctx, 0);
+ }
+ 
++static void
++bs_inflate_settled(void *cb_arg, int bserrno)
++{
++	struct spdk_clone_snapshot_ctx *ctx = cb_arg;
++
++	if (bserrno != 0) {
++		bs_clone_snapshot_cleanup_finish(ctx, bserrno);
++		return;
++	}
++	spdk_bs_open_blob(ctx->bs, ctx->original.id, bs_inflate_blob_open_cpl, ctx);
++}
++
+ static void
+ bs_inflate_blob(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
+ 		spdk_blob_id blobid, bool allocate_all, struct spdk_blob_inflate_step *step,
+@@ -9115,8 +9471,9 @@ bs_inflate_blob(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
+ 	ctx->channel = channel;
+ 	ctx->allocate_all = allocate_all;
+ 	ctx->step = step;
++	ctx->bs = bs;
+ 
+-	spdk_bs_open_blob(bs, ctx->original.id, bs_inflate_blob_open_cpl, ctx);
++	bs_settle(bs, blobid, false, bs_inflate_settled, ctx);
+ }
+ 
+ void
+@@ -9386,6 +9743,7 @@ spdk_bs_blob_shallow_copy(struct spdk_blob_store *bs, struct spdk_io_channel *ch
+ 
+ struct set_parent_ctx {
+ 	struct spdk_blob_store *bs;
++	spdk_blob_id		blobid;
+ 	int			bserrno;
+ 	spdk_bs_op_complete	cb_fn;
+ 	void			*cb_arg;
+@@ -9526,7 +9884,9 @@ bs_set_parent_snapshot_open_cpl(void *cb_arg, struct spdk_blob *snapshot, int bs
+ 		return;
+ 	}
+ 
+-	if (blob->locked_operation_in_progress || snapshot->locked_operation_in_progress) {
++	if (blob->locked_operation_in_progress || snapshot->locked_operation_in_progress ||
++	    bs_get_unsettled(ctx->bs, blob->id, false, NULL) != NULL ||
++	    bs_get_unsettled(ctx->bs, snapshot->id, false, NULL) != NULL) {
+ 		SPDK_ERRLOG("cannot set parent of blob, another operation in progress\n");
+ 		ctx->bserrno = -EBUSY;
+ 		spdk_blob_close(blob, bs_set_parent_close_snapshot, ctx);
+@@ -9571,6 +9931,30 @@ bs_set_parent_blob_open_cpl(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 	spdk_bs_open_blob(ctx->bs, ctx->parent.u.snapshot.id, bs_set_parent_snapshot_open_cpl, ctx);
+ }
+ 
++static void
++bs_set_parent_settled(void *cb_arg, int bserrno)
++{
++	struct set_parent_ctx *ctx = cb_arg;
++
++	if (bserrno != 0) {
++		bs_set_parent_cleanup_finish(ctx, bserrno);
++		return;
++	}
++	spdk_bs_open_blob(ctx->bs, ctx->blobid, bs_set_parent_blob_open_cpl, ctx);
++}
++
++static void
++bs_set_parent_blob_settled(void *cb_arg, int bserrno)
++{
++	struct set_parent_ctx *ctx = cb_arg;
++
++	if (bserrno != 0) {
++		bs_set_parent_cleanup_finish(ctx, bserrno);
++		return;
++	}
++	bs_settle(ctx->bs, ctx->parent.u.snapshot.id, false, bs_set_parent_settled, ctx);
++}
++
+ void
+ spdk_bs_blob_set_parent(struct spdk_blob_store *bs, spdk_blob_id blob_id,
+ 			spdk_blob_id snapshot_id, spdk_blob_op_complete cb_fn, void *cb_arg)
+@@ -9602,12 +9986,13 @@ spdk_bs_blob_set_parent(struct spdk_blob_store *bs, spdk_blob_id blob_id,
+ 	}
+ 
+ 	ctx->bs = bs;
++	ctx->blobid = blob_id;
+ 	ctx->parent.u.snapshot.id = snapshot_id;
+ 	ctx->cb_fn = cb_fn;
+ 	ctx->cb_arg = cb_arg;
+ 	ctx->bserrno = 0;
+ 
+-	spdk_bs_open_blob(bs, blob_id, bs_set_parent_blob_open_cpl, ctx);
++	bs_settle(bs, blob_id, false, bs_set_parent_blob_settled, ctx);
+ }
+ /* END spdk_bs_blob_set_parent */
+ 
+@@ -9704,7 +10089,7 @@ bs_set_external_parent_blob_open_cpl(void *cb_arg, struct spdk_blob *blob, int b
+ 	if (bserrno != 0) {
+ 		SPDK_ERRLOG("blob open error %d\n", bserrno);
+ 		ctx->bserrno = bserrno;
+-		bs_set_parent_cleanup_finish(ctx, 0);
++		bs_set_external_parent_cleanup_finish(ctx, 0);
+ 		return;
+ 	}
+ 
+@@ -9725,7 +10110,8 @@ bs_set_external_parent_blob_open_cpl(void *cb_arg, struct spdk_blob *blob, int b
+ 		goto error;
+ 	}
+ 
+-	if (blob->locked_operation_in_progress) {
++	if (blob->locked_operation_in_progress ||
++	    bs_get_unsettled(ctx->bs, blob->id, false, NULL) != NULL) {
+ 		SPDK_ERRLOG("cannot set external parent of blob, another operation in progress\n");
+ 		ctx->bserrno = -EBUSY;
+ 		goto error;
+@@ -9744,6 +10130,18 @@ error:
+ 	spdk_blob_close(blob, bs_set_external_parent_cleanup_finish, ctx);
+ }
+ 
++static void
++bs_set_external_parent_settled(void *cb_arg, int bserrno)
++{
++	struct set_parent_ctx *ctx = cb_arg;
++
++	if (bserrno != 0) {
++		bs_set_external_parent_cleanup_finish(ctx, bserrno);
++		return;
++	}
++	spdk_bs_open_blob(ctx->bs, ctx->blobid, bs_set_external_parent_blob_open_cpl, ctx);
++}
++
+ void
+ spdk_bs_blob_set_external_parent(struct spdk_blob_store *bs, spdk_blob_id blob_id,
+ 				 struct spdk_bs_dev *esnap_bs_dev, const void *esnap_id,
+@@ -9781,6 +10179,7 @@ spdk_bs_blob_set_external_parent(struct spdk_blob_store *bs, spdk_blob_id blob_i
+ 	}
+ 
+ 	ctx->bs = bs;
++	ctx->blobid = blob_id;
+ 	ctx->parent.u.esnap.back_bs_dev = esnap_bs_dev;
+ 	memcpy(ctx->parent.u.esnap.id, esnap_id, esnap_id_len);
+ 	ctx->parent.u.esnap.id_len = esnap_id_len;
+@@ -9788,7 +10187,7 @@ spdk_bs_blob_set_external_parent(struct spdk_blob_store *bs, spdk_blob_id blob_i
+ 	ctx->cb_arg = cb_arg;
+ 	ctx->bserrno = 0;
+ 
+-	spdk_bs_open_blob(bs, blob_id, bs_set_external_parent_blob_open_cpl, ctx);
++	bs_settle(bs, blob_id, false, bs_set_external_parent_settled, ctx);
+ }
+ /* END spdk_bs_blob_set_external_parent */
+ 
+@@ -9838,6 +10237,18 @@ bs_resize_freeze_cpl(void *cb_arg, int rc)
+ 	blob_unfreeze_io(ctx->blob, bs_resize_unfreeze_cpl, ctx);
+ }
+ 
++static void
++bs_resize_settled(void *cb_arg, int rc)
++{
++	struct spdk_bs_resize_ctx *ctx = cb_arg;
++
++	if (rc != 0) {
++		bs_resize_freeze_cpl(ctx, rc);
++		return;
++	}
++	blob_freeze_io(ctx->blob, bs_resize_freeze_cpl, ctx);
++}
++
+ void
+ spdk_blob_resize(struct spdk_blob *blob, uint64_t sz, spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+@@ -9873,7 +10284,12 @@ spdk_blob_resize(struct spdk_blob *blob, uint64_t sz, spdk_blob_op_complete cb_f
+ 	ctx->cb_arg = cb_arg;
+ 	ctx->blob = blob;
+ 	ctx->sz = sz;
+-	blob_freeze_io(blob, bs_resize_freeze_cpl, ctx);
++	if (sz < blob->active.num_clusters) {
++		/* Evariops 0236: a snapshot may name the extent pages that go */
++		bs_settle(blob->bs, blob->id, false, bs_resize_settled, ctx);
++		return;
++	}
++	bs_resize_settled(ctx, 0);
+ }
+ 
+ /* END spdk_blob_resize */
+@@ -9881,42 +10297,6 @@ spdk_blob_resize(struct spdk_blob *blob, uint64_t sz, spdk_blob_op_complete cb_f
+ 
+ /* START spdk_bs_delete_blob */
+ 
+-static void
+-bs_delete_close_cpl(void *cb_arg, int bserrno)
+-{
+-	spdk_bs_sequence_t *seq = cb_arg;
+-
+-	bs_sequence_finish(seq, bserrno);
+-}
+-
+-static void
+-bs_delete_persist_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+-{
+-	struct spdk_blob *blob = cb_arg;
+-
+-	if (bserrno != 0) {
+-		/*
+-		 * We already removed this blob from the blobstore tailq, so
+-		 *  we need to free it here since this is the last reference
+-		 *  to it. Evariops 0231: the device may have it still, so it is a blob, and a clone of
+-		 *  its parent, until its deletion is asked again and succeeds.
+-		 */
+-		spdk_bit_array_set(blob->bs->used_blobids, bs_blobid_to_page(blob->id));
+-		blob_free(blob);
+-		bs_delete_close_cpl(seq, bserrno);
+-		return;
+-	}
+-
+-	/*
+-	 * This will immediately decrement the ref_count and call
+-	 *  the completion routine since the metadata state is clean.
+-	 *  By calling spdk_blob_close, we reduce the number of call
+-	 *  points into code that touches the blob->open_ref count
+-	 *  and the blobstore's blob list.
+-	 */
+-	spdk_blob_close(blob, bs_delete_close_cpl, seq);
+-}
+-
+ struct delete_snapshot_ctx {
+ 	struct spdk_blob_store *bs;
+ 	spdk_blob_id blobid;
+@@ -9926,10 +10306,14 @@ struct delete_snapshot_ctx {
+ 	bool snapshot_md_ro;
+ 	struct spdk_blob *clone;
+ 	bool clone_md_ro;
+-	spdk_blob_op_with_handle_complete cb_fn;
+-	void *cb_arg;
++	spdk_bs_sequence_t *seq;
+ 	int bserrno;
+ 	uint32_t next_extent_page;
++	/* Evariops 0236: bs_settle() deletes it */
++	bool settling;
++	/* else its mark, which may be on the device or not */
++	struct spdk_bs_unsettled *unsettled;
++	bool marked;
+ 	/* Evariops 0196 */
+ 	struct blob_kept_parent clone_parent;
+ 	struct blob_give_back give_back;
+@@ -9938,24 +10322,33 @@ struct delete_snapshot_ctx {
+ 	uint64_t new_extent;
+ };
+ 
++static void bs_delete_blob_persist(struct delete_snapshot_ctx *ctx);
++
+ static void
+-delete_blob_cleanup_finish(void *cb_arg, int bserrno)
++bs_delete_finish(void *cb_arg, int bserrno)
+ {
+ 	struct delete_snapshot_ctx *ctx = cb_arg;
+ 
+-	if (bserrno != 0) {
+-		SPDK_ERRLOG("Snapshot cleanup error %d\n", bserrno);
+-	}
++	bs_unsettled_end(ctx->bs, ctx->unsettled, bserrno == 0 || !ctx->marked);
++	bs_sequence_finish(ctx->seq, bserrno);
++	spdk_free(ctx->page);
++	free(ctx);
++}
++
++static void
++delete_blob_cleanup_finish(void *cb_arg, int bserrno)
++{
++	struct delete_snapshot_ctx *ctx = cb_arg;
+ 
+ 	assert(ctx != NULL);
+ 
+-	if (bserrno != 0 && ctx->bserrno == 0) {
+-		ctx->bserrno = bserrno;
++	if (bserrno != 0) {
++		SPDK_ERRLOG("Snapshot cleanup error %d\n", bserrno);
+ 	}
+ 
+-	ctx->cb_fn(ctx->cb_arg, ctx->snapshot, ctx->bserrno);
+-	spdk_free(ctx->page);
+-	free(ctx);
++	assert(ctx->bserrno != 0);
++	SPDK_ERRLOG("Failed to remove blob\n");
++	bs_delete_finish(ctx, ctx->bserrno);
+ }
+ 
+ static void
+@@ -10001,23 +10394,41 @@ delete_snapshot_release_clone(void *cb_arg, int bserrno)
+ 	blob_unfreeze_io(ctx->clone, delete_snapshot_cleanup_clone, ctx);
+ }
+ 
++static void
++delete_snapshot_clone_closed(void *cb_arg, int bserrno)
++{
++	if (bserrno != 0) {
++		SPDK_ERRLOG("Clone cleanup error %d\n", bserrno);
++	}
++	bs_delete_blob_persist(cb_arg);
++}
++
+ static void
+ delete_snapshot_unfreeze_cpl(void *cb_arg, int bserrno)
+ {
+ 	struct delete_snapshot_ctx *ctx = cb_arg;
+ 
+ 	ctx->clone->locked_operation_in_progress = false;
+-	spdk_blob_close(ctx->clone, delete_blob_cleanup_finish, ctx);
++	spdk_blob_close(ctx->clone, delete_snapshot_clone_closed, ctx);
++}
++
++static void
++delete_snapshot_unmarked(void *cb_arg, int bserrno)
++{
++	struct delete_snapshot_ctx *ctx = cb_arg;
++
++	/* If the device refuses it, bs_settle() asks again. */
++	ctx->marked = bserrno != 0;
++	delete_snapshot_release_clone(ctx, 0);
+ }
+ 
+-/* If the device refuses it, blob_settle_parent() asks again. */
+ static void
+ delete_snapshot_unmark(struct delete_snapshot_ctx *ctx)
+ {
+ 	/* a sync gives a snapshot its flag back */
+ 	ctx->snapshot->md_ro = false;
+ 	blob_remove_xattr(ctx->snapshot, SNAPSHOT_PENDING_REMOVAL, true);
+-	spdk_blob_sync_md(ctx->snapshot, delete_snapshot_release_clone, ctx);
++	spdk_blob_sync_md(ctx->snapshot, delete_snapshot_unmarked, ctx);
+ }
+ 
+ static void
+@@ -10030,14 +10441,16 @@ delete_snapshot_gave_back(void *cb_arg, int bserrno)
+ 		return;
+ 	}
+ 
+-	/* The mark stays: the next load gives back the clusters that the extent pages may have. */
++	/* The mark stays: a load, or bs_settle(), gives back the clusters that the extent pages may have. */
+ 	SPDK_ERRLOG("Blob 0x%" PRIx64 ": its clone 0x%" PRIx64 " may have its clusters on the device until "
+-		    "the next load (%s)\n", ctx->snapshot->id, ctx->clone->id, spdk_strerror(-bserrno));
++		    "the next load, or the next operation on one of them (%s)\n", ctx->snapshot->id,
++		    ctx->clone->id, spdk_strerror(-bserrno));
++	ctx->unsettled->clone_in_doubt = true;
+ 	if (ctx->give_back.in_doubt) {
+-		/* That load may find the clone with the other parent: what is written until then to a
++		/* A load may find the clone with the other parent: what is written until then to a
+ 		 * cluster it has not, or has no more, would be lost. */
+ 		SPDK_ERRLOG("Blob 0x%" PRIx64 " is read-only until then\n", ctx->clone->id);
+-		ctx->clone->data_ro = true;
++		blob_refuse_writes_until_settled(ctx->clone);
+ 	}
+ 	delete_snapshot_release_clone(ctx, 0);
+ }
+@@ -10358,6 +10771,7 @@ delete_snapshot_freeze_io_cb(void *cb_arg, int bserrno)
+ 		delete_snapshot_release_clone(ctx, 0);
+ 		return;
+ 	}
++	ctx->marked = true;
+ 
+ 	if (blob_is_esnap_clone(ctx->snapshot)) {
+ 		blob_esnap_destroy_bs_dev_channels(ctx->snapshot, false,
+@@ -10418,28 +10832,58 @@ update_clone_on_snapshot_deletion(struct spdk_blob *snapshot, struct delete_snap
+ 	blob_get_snapshot_and_clone_entries(snapshot, &ctx->parent_snapshot_entry,
+ 					    &snapshot_clone_entry);
+ 
++	ctx->unsettled = bs_unsettled_add(snapshot->bs, clone_entry->id, snapshot->id, snapshot->parent_id);
++	if (ctx->unsettled == NULL) {
++		ctx->bserrno = -ENOMEM;
++		delete_snapshot_cleanup_snapshot(ctx, 0);
++		return;
++	}
++
+ 	spdk_bs_open_blob(snapshot->bs, clone_entry->id, delete_snapshot_open_clone_cb, ctx);
+ }
+ 
+ static void
+-bs_delete_blob_finish(void *cb_arg, struct spdk_blob *blob, int bserrno)
++bs_delete_persist_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+-	spdk_bs_sequence_t *seq = cb_arg;
+-	uint32_t page_num;
++	struct delete_snapshot_ctx *ctx = cb_arg;
++	struct spdk_blob *blob = ctx->snapshot;
+ 
+-	if (bserrno) {
+-		SPDK_ERRLOG("Failed to remove blob\n");
+-		bs_sequence_finish(seq, bserrno);
++	if (bserrno != 0) {
++		/*
++		 * We already removed this blob from the blobstore tailq, so
++		 *  we need to free it here since this is the last reference
++		 *  to it. Evariops 0231: the device may have it still, so it is a blob, and a clone of
++		 *  its parent, until its deletion is asked again and succeeds.
++		 */
++		spdk_bit_array_set(blob->bs->used_blobids, bs_blobid_to_page(blob->id));
++		blob_free(blob);
++		bs_delete_finish(ctx, bserrno);
+ 		return;
+ 	}
+ 
++	/*
++	 * This will immediately decrement the ref_count and call
++	 *  the completion routine since the metadata state is clean.
++	 *  By calling spdk_blob_close, we reduce the number of call
++	 *  points into code that touches the blob->open_ref count
++	 *  and the blobstore's blob list.
++	 */
++	spdk_blob_close(blob, bs_delete_finish, ctx);
++}
++
++static void
++bs_delete_blob_persist(struct delete_snapshot_ctx *ctx)
++{
++	struct spdk_blob *blob = ctx->snapshot;
++	uint32_t page_num;
++
+ 	page_num = bs_blobid_to_page(blob->id);
+ 	spdk_bit_array_clear(blob->bs->used_blobids, page_num);
+ 	blob->state = SPDK_BLOB_STATE_DIRTY;
+ 	blob->active.num_pages = 0;
+ 	blob_resize(blob, 0);
+ 
+-	blob_persist(seq, blob, bs_delete_persist_cpl, blob);
++	blob_persist(ctx->seq, blob, bs_delete_persist_cpl, ctx);
+ }
+ 
+ static int
+@@ -10528,22 +10972,19 @@ static void
+ bs_delete_open_cpl(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ {
+ 	struct delete_snapshot_ctx *ctx = cb_arg;
+-	spdk_bs_sequence_t *seq = ctx->cb_arg;
+ 	bool update_clone = false;
+-	const void *value;
+-	size_t value_len;
++	spdk_blob_id clone;
+ 
+ 	if (bserrno == -ENODATA) {
+ 		/* Evariops 0231: its deletion was said to have failed. The next load has its space. */
+ 		spdk_bit_array_clear(ctx->bs->used_blobids, bs_blobid_to_page(ctx->blobid));
+ 		bs_blob_list_drop(ctx->bs, ctx->blobid);
+ 		ctx->bs->replay_at_load = true;
+-		bserrno = 0;
+-		blob = NULL;
++		bs_delete_finish(ctx, 0);
++		return;
+ 	}
+-	if (blob == NULL) {
+-		free(ctx);
+-		bs_sequence_finish(seq, bserrno);
++	if (bserrno != 0) {
++		bs_delete_finish(ctx, bserrno);
+ 		return;
+ 	}
+ 
+@@ -10559,7 +11000,8 @@ bs_delete_open_cpl(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 		return;
+ 	}
+ 
+-	if (blob->locked_operation_in_progress) {
++	if (blob->locked_operation_in_progress ||
++	    (!ctx->settling && bs_get_unsettled(blob->bs, blob->id, true, NULL) != NULL)) {
+ 		SPDK_DEBUGLOG(blob, "Cannot remove blob - another operation in progress\n");
+ 		ctx->bserrno = -EBUSY;
+ 		spdk_blob_close(blob, delete_blob_cleanup_finish, ctx);
+@@ -10587,27 +11029,40 @@ bs_delete_open_cpl(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 		update_clone_on_snapshot_deletion(blob, ctx);
+ 	} else {
+ 		/* This blob does not have any clones - just remove it */
+-		if (blob_get_xattr_value(blob, SNAPSHOT_PENDING_REMOVAL, &value, &value_len, true) == 0 &&
++		if (blob_has_mark(blob, &clone) &&
+ 		    blob->active.num_allocated_clusters != 0) {
+ 			/* Evariops 0196: a deletion that failed may have given them to its clone. */
+ 			bs_forget_snapshot_map(blob);
+ 			blob->bs->replay_at_load = true;
+ 		}
+-		bs_delete_blob_finish(seq, blob, 0);
+-		free(ctx);
++		bs_delete_blob_persist(ctx);
+ 	}
+ }
+ 
+-void
+-spdk_bs_delete_blob(struct spdk_blob_store *bs, spdk_blob_id blobid,
+-		    spdk_blob_op_complete cb_fn, void *cb_arg)
++static void
++bs_delete_settled(void *cb_arg, int bserrno)
+ {
+-	struct spdk_bs_cpl	cpl;
+-	struct delete_snapshot_ctx *ctx;
++	struct delete_snapshot_ctx *ctx = cb_arg;
+ 
+-	SPDK_DEBUGLOG(blob, "Deleting blob 0x%" PRIx64 "\n", blobid);
++	if (bserrno == 0 && !ctx->settling &&
++	    !spdk_bit_array_get(ctx->bs->used_blobids, bs_blobid_to_page(ctx->blobid))) {
++		/* that was all there was left to do of an earlier deletion */
++		bs_delete_finish(ctx, 0);
++		return;
++	}
++	if (bserrno != 0) {
++		bs_delete_finish(ctx, bserrno);
++		return;
++	}
++	spdk_bs_open_blob(ctx->bs, ctx->blobid, bs_delete_open_cpl, ctx);
++}
+ 
+-	assert(spdk_get_thread() == bs->md_thread);
++static void
++bs_delete_blob(struct spdk_blob_store *bs, spdk_blob_id blobid, bool settling,
++	       spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	struct spdk_bs_cpl	cpl;
++	struct delete_snapshot_ctx *ctx;
+ 
+ 	ctx = calloc(1, sizeof(*ctx));
+ 	if (ctx == NULL) {
+@@ -10621,15 +11076,34 @@ spdk_bs_delete_blob(struct spdk_blob_store *bs, spdk_blob_id blobid,
+ 
+ 	ctx->bs = bs;
+ 	ctx->blobid = blobid;
+-	ctx->cb_fn = bs_delete_blob_finish;
+-	ctx->cb_arg = bs_sequence_start_bs(bs->md_channel, &cpl);
+-	if (ctx->cb_arg == NULL) {
++	ctx->settling = settling;
++	ctx->seq = bs_sequence_start_bs(bs->md_channel, &cpl);
++	if (ctx->seq == NULL) {
+ 		free(ctx);
+ 		cb_fn(cb_arg, -ENOMEM);
+ 		return;
+ 	}
+ 
+-	spdk_bs_open_blob(bs, blobid, bs_delete_open_cpl, ctx);
++	if (settling) {
++		bs_delete_settled(ctx, 0);
++	} else {
++		bs_settle(bs, blobid, true, bs_delete_settled, ctx);
++	}
++}
++
++void
++spdk_bs_delete_blob(struct spdk_blob_store *bs, spdk_blob_id blobid,
++		    spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	SPDK_DEBUGLOG(blob, "Deleting blob 0x%" PRIx64 "\n", blobid);
++
++	assert(spdk_get_thread() == bs->md_thread);
++
++	if (!spdk_bit_array_get(bs->used_blobids, bs_blobid_to_page(blobid))) {
++		cb_fn(cb_arg, -ENOENT);
++		return;
++	}
++	bs_delete_blob(bs, blobid, false, cb_fn, cb_arg);
+ }
+ 
+ /* END spdk_bs_delete_blob */
+@@ -11477,7 +11951,10 @@ blob_relocate_extent_restored(void *cb_arg, int bserrno)
+ 			    ctx->blob->id, ctx->cluster_num, spdk_strerror(-bserrno),
+ 			    ctx->moves == NULL ? "the blob is read-only and " : "", ctx->new_lba);
+ 		ctx->held = true;
+-		ctx->blob->data_ro |= ctx->moves == NULL;
++		if (ctx->moves == NULL) {
++			ctx->blob->data_ro = true;
++			ctx->blob->data_ro_until_settled = false;
++		}
+ 		ctx->blob->bs->replay_at_load = true;
+ 	} else if (ctx->moves == NULL) {
+ 		spdk_blob_release_cluster_lba(ctx->blob, ctx->new_lba);
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index 8c0d7ef..e412298 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -101,6 +101,20 @@ struct spdk_blob_list {
+ 	TAILQ_ENTRY(spdk_blob_list) link;
+ };
+ 
++/* Evariops 0236: an operation on a snapshot and its clone that is not over, see bs_settle(). */
++struct spdk_bs_unsettled {
++	spdk_blob_id	clone;
++	/* It has a mark, on the device, that names the clone. SPDK_BLOBID_INVALID for none */
++	spdk_blob_id	snapshot;
++	/* Of the snapshot */
++	spdk_blob_id	parent;
++	/* The clone may not be on the device what it is in memory */
++	bool		clone_in_doubt;
++	/* An operation is at it */
++	bool		busy;
++	TAILQ_ENTRY(spdk_bs_unsettled) link;
++};
++
+ /*
+  * Evariops 0092: a cluster that was given a new place without its data, which is lost: at that
+  * place is whatever the last owner left. A block of it reads -EIO until it is written, so that
+@@ -145,6 +159,8 @@ struct spdk_blob {
+ 	bool		invalid;
+ 	bool		data_ro;
+ 	bool		md_ro;
++	/* Evariops 0236: data_ro goes when bs_settle() has settled its snapshot */
++	bool		data_ro_until_settled;
+ 
+ 	uint64_t	invalid_flags;
+ 	uint64_t	data_ro_flags;
+@@ -230,6 +246,7 @@ struct spdk_blob_store {
+ 
+ 	RB_HEAD(spdk_blob_tree, spdk_blob) open_blobs;
+ 	TAILQ_HEAD(, spdk_blob_list)	snapshots;
++	TAILQ_HEAD(, spdk_bs_unsettled)	unsettled;
+ 
+ 	bool				clean;
+ 

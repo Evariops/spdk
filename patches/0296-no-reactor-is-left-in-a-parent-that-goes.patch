@@ -1,0 +1,360 @@
+diff --git a/lib/blob/blob_bs_dev.c b/lib/blob/blob_bs_dev.c
+index 4c62a5d..aad975d 100644
+--- a/lib/blob/blob_bs_dev.c
++++ b/lib/blob/blob_bs_dev.c
+@@ -320,8 +320,9 @@ blob_bs_translate_lba(struct spdk_bs_dev *dev, uint64_t lba, uint64_t *base_lba)
+ 	bool is_valid_range;
+ 
+ 	assert(base_lba != NULL);
+-	if (bs_io_unit_is_allocated(blob, lba)) {
+-		*base_lba = bs_blob_io_unit_to_lba(blob, lba);
++	/* Evariops 0296: read once, a deletion that is undone takes the cluster back. */
++	*base_lba = bs_blob_io_unit_to_lba(blob, lba);
++	if (*base_lba != 0) {
+ 		return true;
+ 	}
+ 
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index f06fe88..0de0717 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -8566,6 +8566,39 @@ spdk_bs_create_blob_ext(struct spdk_blob_store *bs, const struct spdk_blob_opts
+ 
+ /* START blob_cleanup */
+ 
++/*
++ * Evariops 0296: the volumes that come from a snapshot ask it, on their own reactor, for what it
++ * has and for its parent. Nothing holds that when the snapshot is given another parent: this waits
++ * until no reactor is in the middle of it.
++ */
++struct blob_readers {
++	spdk_blob_op_complete	cb_fn;
++	void			*cb_arg;
++};
++
++static void
++blob_readers_leave(struct spdk_io_channel_iter *i)
++{
++	spdk_for_each_channel_continue(i, 0);
++}
++
++static void
++blob_readers_left(struct spdk_io_channel_iter *i, int status)
++{
++	struct blob_readers *readers = spdk_io_channel_iter_get_ctx(i);
++
++	readers->cb_fn(readers->cb_arg, 0);
++}
++
++static void
++blob_wait_readers(struct spdk_blob_store *bs, struct blob_readers *readers,
++		  spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	readers->cb_fn = cb_fn;
++	readers->cb_arg = cb_arg;
++	spdk_for_each_channel(bs, blob_readers_leave, readers, blob_readers_left);
++}
++
+ /*
+  * Evariops 0196: what a blob has of its parent, kept while its metadata gets another one. The xattr
+  * that names it is out of the list, not freed: a failure puts all of it back, and needs no memory.
+@@ -8631,10 +8664,28 @@ struct blob_change_parent_ctx {
+ 	struct spdk_bs_dev		*back_bs_dev;
+ 	struct blob_kept_parent		parent;
+ 	struct spdk_bs_unsettled	*unsettled;
++	struct blob_readers		readers;
++	int				bserrno;
+ 	spdk_blob_op_complete		cb_fn;
+ 	void				*cb_arg;
+ };
+ 
++/* Nobody is in the parent that the blob has not, or has no more. */
++static void
++blob_change_parent_left(void *cb_arg, int rc)
++{
++	struct blob_change_parent_ctx *ctx = cb_arg;
++	int bserrno = ctx->bserrno;
++
++	if (bserrno == 0 && ctx->parent.back_bs_dev != NULL) {
++		ctx->parent.back_bs_dev->destroy(ctx->parent.back_bs_dev);
++	}
++	bs_unsettled_end(ctx->blob->bs, ctx->unsettled,
++			 bserrno == 0 || (ctx->unsettled != NULL && !ctx->unsettled->clone_in_doubt));
++	ctx->cb_fn(ctx->cb_arg, bserrno);
++	free(ctx);
++}
++
+ static void
+ blob_change_parent_done(void *cb_arg, int bserrno)
+ {
+@@ -8649,13 +8700,8 @@ blob_change_parent_done(void *cb_arg, int bserrno)
+ 	}
+ 	/* It is in the lists of both: this takes it off one, which needs no memory. */
+ 	bs_blob_list_put(blob);
+-	if (bserrno == 0 && ctx->parent.back_bs_dev != NULL) {
+-		ctx->parent.back_bs_dev->destroy(ctx->parent.back_bs_dev);
+-	}
+-	bs_unsettled_end(blob->bs, ctx->unsettled,
+-			 bserrno == 0 || (ctx->unsettled != NULL && !ctx->unsettled->clone_in_doubt));
+-	ctx->cb_fn(ctx->cb_arg, bserrno);
+-	free(ctx);
++	ctx->bserrno = bserrno;
++	blob_wait_readers(blob->bs, &ctx->readers, blob_change_parent_left, ctx);
+ }
+ 
+ /* The channels to an external snapshot are gone. They are made again if it stays. */
+@@ -10605,6 +10651,8 @@ struct delete_snapshot_ctx {
+ 	/* Evariops 0196 */
+ 	struct blob_kept_parent clone_parent;
+ 	struct blob_give_back give_back;
++	struct blob_readers readers;
++	bool root_written;
+ 	/* Evariops 0230: the one extent page that the clone may need of its own, 0 for none */
+ 	uint32_t new_extent_page;
+ 	uint64_t new_extent;
+@@ -10743,6 +10791,14 @@ delete_snapshot_gave_back(void *cb_arg, int bserrno)
+ 	delete_snapshot_release_clone(ctx, 0);
+ }
+ 
++static void
++delete_snapshot_give_back(void *cb_arg, int rc)
++{
++	struct delete_snapshot_ctx *ctx = cb_arg;
++
++	blob_give_back(&ctx->give_back, ctx->root_written);
++}
++
+ /* Evariops 0196: the clone is what it was, in memory, then on the device. */
+ static void
+ delete_snapshot_undo(struct delete_snapshot_ctx *ctx, int bserrno, bool root_written)
+@@ -10773,7 +10829,9 @@ delete_snapshot_undo(struct delete_snapshot_ctx *ctx, int bserrno, bool root_wri
+ 		.num_written = ctx->next_extent_page,
+ 		.cb_fn = delete_snapshot_gave_back, .cb_arg = ctx,
+ 	};
+-	blob_give_back(&ctx->give_back, root_written);
++	/* Whoever finds the clone without a cluster then finds the snapshot behind it. */
++	ctx->root_written = root_written;
++	blob_wait_readers(clone->bs, &ctx->readers, delete_snapshot_give_back, ctx);
+ }
+ 
+ static void
+@@ -10825,19 +10883,13 @@ delete_snapshot_sync_snapshot_cpl(void *cb_arg, int bserrno)
+ 	blob_unfreeze_io(ctx->clone, delete_snapshot_unfreeze_cpl, ctx);
+ }
+ 
++/* Nobody asks the snapshot for anything any more. */
+ static void
+-delete_snapshot_sync_clone_cpl(void *cb_arg, int bserrno)
++delete_snapshot_left(void *cb_arg, int rc)
+ {
+ 	struct delete_snapshot_ctx *ctx = cb_arg;
+ 	uint64_t i;
+ 
+-	if (bserrno) {
+-		/* short of memory, it did not reach the root page */
+-		SPDK_ERRLOG("Failed to sync MD on clone\n");
+-		delete_snapshot_undo(ctx, bserrno, bserrno != -ENOMEM);
+-		return;
+-	}
+-
+ 	ctx->snapshot->md_ro = false;
+ 
+ 	/* Delete old backing bs_dev from clone (related to snapshot that will be removed) */
+@@ -10870,6 +10922,20 @@ delete_snapshot_sync_clone_cpl(void *cb_arg, int bserrno)
+ 	spdk_blob_sync_md(ctx->snapshot, delete_snapshot_sync_snapshot_cpl, ctx);
+ }
+ 
++static void
++delete_snapshot_sync_clone_cpl(void *cb_arg, int bserrno)
++{
++	struct delete_snapshot_ctx *ctx = cb_arg;
++
++	if (bserrno) {
++		/* short of memory, it did not reach the root page */
++		SPDK_ERRLOG("Failed to sync MD on clone\n");
++		delete_snapshot_undo(ctx, bserrno, bserrno != -ENOMEM);
++		return;
++	}
++	blob_wait_readers(ctx->bs, &ctx->readers, delete_snapshot_left, ctx);
++}
++
+ /* The clusters that the blob has in one of its extent pages. */
+ static uint64_t
+ blob_extent_size(struct spdk_blob *blob, uint64_t extent)
+@@ -10894,8 +10960,9 @@ bs_allocate_extent_page(struct spdk_blob_store *bs)
+ }
+ 
+ static void
+-delete_snapshot_update_extent_pages_cpl(struct delete_snapshot_ctx *ctx)
++delete_snapshot_update_extent_pages_cpl(void *cb_arg, int rc)
+ {
++	struct delete_snapshot_ctx *ctx = cb_arg;
+ 	struct spdk_blob *clone = ctx->clone;
+ 	int bserrno = 0;
+ 
+@@ -10977,7 +11044,8 @@ delete_snapshot_update_extent_pages(void *cb_arg, int bserrno)
+ 				       delete_snapshot_update_extent_pages, ctx);
+ 		return;
+ 	}
+-	delete_snapshot_update_extent_pages_cpl(ctx);
++	/* Whoever found the clone without a cluster is to find the snapshot behind it. */
++	blob_wait_readers(ctx->bs, &ctx->readers, delete_snapshot_update_extent_pages_cpl, ctx);
+ }
+ 
+ static void
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 47aa8fe..bf0a93f 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -12681,6 +12681,142 @@ blob_snapshot_during_a_resize(void)
+ 	}
+ }
+ 
++/* A reactor that asks a snapshot for its parent stops there, while the metadata thread goes on as
++ * far as it can. */
++static bool (*g_ut_is_range_valid)(struct spdk_bs_dev *dev, uint64_t lba, uint64_t lba_count);
++static void (*g_ut_parent_destroy)(struct spdk_bs_dev *dev);
++static bool g_ut_parent_destroyed;
++
++static void
++ut_parent_destroy(struct spdk_bs_dev *dev)
++{
++	g_ut_parent_destroyed = true;
++	g_ut_parent_destroy(dev);
++}
++
++static bool
++ut_is_range_valid_preempted(struct spdk_bs_dev *dev, uint64_t lba, uint64_t lba_count)
++{
++	dev->is_range_valid = g_ut_is_range_valid;
++	set_thread(0);
++	poll_thread(0);
++	set_thread(1);
++	CU_ASSERT(!g_ut_parent_destroyed);
++	return g_ut_parent_destroyed || dev->is_range_valid(dev, lba, lba_count);
++}
++
++/*
++ * Evariops 0296: a volume comes from a snapshot that comes from another. The one between loses its
++ * parent, which is deleted, or that it is decoupled from. At each step of that in turn, a write of
++ * the volume on another reactor looks for a cluster in the older one, through the one between: one
++ * that the older has, or that neither has, since a decoupled snapshot has all the others by then.
++ */
++static void
++ut_write_while_the_middle_loses_its_parent(bool decouple)
++{
++	enum { CLUSTERS = 3 };
++	const uint32_t cluster = decouple ? CLUSTERS : 0;
++	struct spdk_blob_store *bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob, *middle;
++	struct spdk_io_channel *channel, *channel1;
++	spdk_blob_id olderid, middleid;
++	uint8_t page[BLOCKLEN];
++	int step, i, done = 1, written, preempted = 0;
++
++	memset(page, 0x77, sizeof(page));
++	for (step = 0; step == 0 || done == 1; step++) {
++		spdk_bs_init(init_dev(), NULL, bs_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		SPDK_CU_ASSERT_FATAL(g_bs != NULL);
++		bs = g_bs;
++		channel = spdk_bs_alloc_io_channel(bs);
++		SPDK_CU_ASSERT_FATAL(channel != NULL);
++		set_thread(1);
++		channel1 = spdk_bs_alloc_io_channel(bs);
++		SPDK_CU_ASSERT_FATAL(channel1 != NULL);
++		set_thread(0);
++		ut_spdk_blob_opts_init(&opts);
++		opts.thin_provision = true;
++		opts.num_clusters = CLUSTERS + 1;
++		blob = ut_blob_create_and_open(bs, &opts);
++		ut_fill_clusters(blob, channel, CLUSTERS, 0x5a);
++		spdk_bs_create_snapshot(bs, spdk_blob_get_id(blob), NULL, blob_op_with_id_complete,
++					NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		olderid = g_blobid;
++		spdk_bs_create_snapshot(bs, spdk_blob_get_id(blob), NULL, blob_op_with_id_complete,
++					NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		middleid = g_blobid;
++		spdk_bs_open_blob(bs, middleid, blob_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		middle = g_blob;
++
++		done = 1;
++		if (decouple) {
++			spdk_bs_blob_decouple_parent(bs, channel, middleid, blob_op_complete,
++						     &done);
++		} else {
++			spdk_bs_delete_blob(bs, olderid, blob_op_complete, &done);
++		}
++		for (i = 0; i < step; i++) {
++			poll_thread_times(0, 1);
++			poll_thread_times(1, 1);
++		}
++		if (middle->active.clusters[cluster] == 0 && middle->parent_id == olderid) {
++			g_ut_is_range_valid = middle->back_bs_dev->is_range_valid;
++			middle->back_bs_dev->is_range_valid = ut_is_range_valid_preempted;
++			g_ut_parent_destroy = middle->back_bs_dev->destroy;
++			middle->back_bs_dev->destroy = ut_parent_destroy;
++			g_ut_parent_destroyed = false;
++			preempted++;
++		}
++		written = 1;
++		set_thread(1);
++		spdk_blob_io_write(blob, channel1, page, bs_cluster_to_io_unit(bs, cluster) + 1, 1,
++				   blob_op_complete, &written);
++		set_thread(0);
++		i = done;
++		poll_threads();
++		CU_ASSERT(written == 0);
++		CU_ASSERT(done == 0);
++		done = i;
++
++		CU_ASSERT(ut_count_clusters(blob, channel, CLUSTERS, 0x5a) == CLUSTERS);
++		CU_ASSERT(ut_count_clusters(middle, channel, CLUSTERS, 0x5a) == CLUSTERS);
++		spdk_blob_close(middle, blob_op_complete, NULL);
++		spdk_blob_close(blob, blob_op_complete, NULL);
++		spdk_bs_free_io_channel(channel);
++		set_thread(1);
++		spdk_bs_free_io_channel(channel1);
++		set_thread(0);
++		poll_threads();
++		spdk_bs_unload(bs, bs_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		g_bs = NULL;
++	}
++	CU_ASSERT(preempted > 5);
++	CU_ASSERT(step > preempted);
++}
++
++static void
++blob_write_while_the_older_snapshot_goes(void)
++{
++	ut_write_while_the_middle_loses_its_parent(false);
++}
++
++static void
++blob_write_while_its_snapshot_is_decoupled(void)
++{
++	ut_write_while_the_middle_loses_its_parent(true);
++}
++
+ static void
+ blob_clone_resize(void)
+ {
+@@ -14636,6 +14772,8 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_resizes_count_their_clusters);
+ 		CU_ADD_TEST(suite, blob_sync_during_its_snapshot);
+ 		CU_ADD_TEST(suite, blob_snapshot_during_a_resize);
++		CU_ADD_TEST(suite, blob_write_while_the_older_snapshot_goes);
++		CU_ADD_TEST(suite, blob_write_while_its_snapshot_is_decoupled);
+ 		CU_ADD_TEST(suite_bs, blob_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_resized_clone_outlives_its_snapshot);
+ 		CU_ADD_TEST(suite_bs, blob_resized_chain_outlives_its_snapshots);

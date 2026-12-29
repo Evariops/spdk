@@ -1,0 +1,342 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 43db048..712f8e9 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -4971,21 +4971,12 @@ bs_dev_destroy(void *io_device)
+ }
+ 
+ static int
+-bs_blob_list_add(struct spdk_blob *blob)
++bs_clone_list_add(struct spdk_blob_store *bs, spdk_blob_id snapshot_id, spdk_blob_id clone_id)
+ {
+-	spdk_blob_id snapshot_id;
+ 	struct spdk_blob_list *snapshot_entry = NULL;
+ 	struct spdk_blob_list *clone_entry = NULL;
+ 
+-	assert(blob != NULL);
+-
+-	snapshot_id = blob->parent_id;
+-	if (snapshot_id == SPDK_BLOBID_INVALID ||
+-	    snapshot_id == SPDK_BLOBID_EXTERNAL_SNAPSHOT) {
+-		return 0;
+-	}
+-
+-	snapshot_entry = bs_get_snapshot_entry(blob->bs, snapshot_id);
++	snapshot_entry = bs_get_snapshot_entry(bs, snapshot_id);
+ 	if (snapshot_entry == NULL) {
+ 		/* Snapshot not found */
+ 		snapshot_entry = calloc(1, sizeof(struct spdk_blob_list));
+@@ -4994,10 +4985,10 @@ bs_blob_list_add(struct spdk_blob *blob)
+ 		}
+ 		snapshot_entry->id = snapshot_id;
+ 		TAILQ_INIT(&snapshot_entry->clones);
+-		TAILQ_INSERT_TAIL(&blob->bs->snapshots, snapshot_entry, link);
++		TAILQ_INSERT_TAIL(&bs->snapshots, snapshot_entry, link);
+ 	} else {
+ 		TAILQ_FOREACH(clone_entry, &snapshot_entry->clones, link) {
+-			if (clone_entry->id == blob->id) {
++			if (clone_entry->id == clone_id) {
+ 				break;
+ 			}
+ 		}
+@@ -5009,7 +5000,7 @@ bs_blob_list_add(struct spdk_blob *blob)
+ 		if (clone_entry == NULL) {
+ 			return -ENOMEM;
+ 		}
+-		clone_entry->id = blob->id;
++		clone_entry->id = clone_id;
+ 		TAILQ_INIT(&clone_entry->clones);
+ 		TAILQ_INSERT_TAIL(&snapshot_entry->clones, clone_entry, link);
+ 		snapshot_entry->clone_count++;
+@@ -5018,6 +5009,18 @@ bs_blob_list_add(struct spdk_blob *blob)
+ 	return 0;
+ }
+ 
++static int
++bs_blob_list_add(struct spdk_blob *blob)
++{
++	assert(blob != NULL);
++
++	if (blob->parent_id == SPDK_BLOBID_INVALID ||
++	    blob->parent_id == SPDK_BLOBID_EXTERNAL_SNAPSHOT) {
++		return 0;
++	}
++	return bs_clone_list_add(blob->bs, blob->parent_id, blob->id);
++}
++
+ /*
+  * Evariops 0235: a blob that the load could not read, for a reason that passes, may be the clone of any
+  * snapshot, and is in no list. The snapshot looked like one that nobody needs: it was deleted with success,
+@@ -8255,22 +8258,75 @@ spdk_blob_get_cluster_lba(struct spdk_blob *blob, uint64_t cluster_num)
+ 
+ /* START spdk_bs_create_blob */
+ 
++struct bs_create_blob_ctx {
++	struct spdk_blob	*blob;
++	int			bserrno;
++};
++
+ static void
+-bs_create_blob_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++bs_create_blob_end(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+-	struct spdk_blob *blob = cb_arg;
++	struct bs_create_blob_ctx *ctx = cb_arg;
++	struct spdk_blob *blob = ctx->blob;
+ 	uint32_t page_idx = bs_blobid_to_page(blob->id);
++	const void *value;
++	size_t len;
+ 
+-	if (bserrno != 0) {
++	if (ctx->bserrno != 0) {
+ 		spdk_spin_lock(&blob->bs->used_lock);
+ 		spdk_bit_array_clear(blob->bs->used_blobids, page_idx);
+ 		bs_release_md_page(blob->bs, page_idx);
+ 		spdk_spin_unlock(&blob->bs->used_lock);
+ 	}
++	if (bserrno != 0) {
++		SPDK_ERRLOG("Blob 0x%" PRIx64 " was not created (%s), but may be there after a crash: "
++			    "it cannot be removed (%s)\n", blob->id, spdk_strerror(-ctx->bserrno),
++			    spdk_strerror(-bserrno));
++		if (blob_get_xattr_value(blob, BLOB_SNAPSHOT, &value, &len, true) == 0) {
++			blob->bs->has_unlisted_clone = true;
++		}
++	}
+ 
+ 	blob_free(blob);
+ 
+-	bs_sequence_finish(seq, bserrno);
++	bs_sequence_finish(seq, ctx->bserrno);
++	free(ctx);
++}
++
++static void
++bs_create_blob_zeroed(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct bs_create_blob_ctx *ctx = cb_arg;
++	spdk_bs_batch_t *batch;
++
++	if (bserrno != 0) {
++		bs_create_blob_end(seq, ctx, bserrno);
++		return;
++	}
++	batch = bs_sequence_to_batch(seq, bs_create_blob_end, ctx);
++	if (ctx->blob->bs->dev->flush != NULL) {
++		bs_batch_flush_dev(batch);
++	}
++	bs_batch_close(batch);
++}
++
++static void
++bs_create_blob_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct bs_create_blob_ctx *ctx = cb_arg;
++	struct spdk_blob_store *bs = ctx->blob->bs;
++
++	ctx->bserrno = bserrno;
++	if (bserrno == 0) {
++		bs_create_blob_end(seq, ctx, 0);
++		return;
++	}
++	/* Evariops 0293: its root page may have been written all the same: after a crash, there was
++	 * a blob that nobody had been told of, or a clone whose snapshot was gone. */
++	bs_sequence_write_zeroes_dev(seq,
++				     bs_md_page_to_lba(bs, bs_blobid_to_page(ctx->blob->id)),
++				     bs_byte_to_lba(bs, bs->md_page_size),
++				     bs_create_blob_zeroed, ctx);
+ }
+ 
+ static int
+@@ -8337,6 +8393,7 @@ bs_create_blob(struct spdk_blob_store *bs,
+ 	       spdk_blob_op_with_id_complete cb_fn, void *cb_arg)
+ {
+ 	struct spdk_blob	*blob;
++	struct bs_create_blob_ctx *ctx = NULL;
+ 	uint32_t		page_idx;
+ 	struct spdk_bs_cpl	cpl;
+ 	struct spdk_blob_opts	opts_local;
+@@ -8420,6 +8477,13 @@ bs_create_blob(struct spdk_blob_store *bs,
+ 	if (rc < 0) {
+ 		goto error;
+ 	}
++	ctx = calloc(1, sizeof(*ctx));
++	if (ctx == NULL) {
++		rc = -ENOMEM;
++		goto error;
++	}
++	ctx->blob = blob;
++
+ 	cpl.type = SPDK_BS_CPL_TYPE_BLOBID;
+ 	cpl.u.blobid.cb_fn = cb_fn;
+ 	cpl.u.blobid.cb_arg = cb_arg;
+@@ -8431,12 +8495,13 @@ bs_create_blob(struct spdk_blob_store *bs,
+ 		goto error;
+ 	}
+ 
+-	blob_persist(seq, blob, bs_create_blob_cpl, blob);
++	blob_persist(seq, blob, bs_create_blob_cpl, ctx);
+ 	return;
+ 
+ error:
+ 	SPDK_ERRLOG("Failed to create blob: %s, size in clusters/size: %lu (clusters)\n",
+ 		    spdk_strerror(rc), opts_local.num_clusters);
++	free(ctx);
+ 	if (blob != NULL) {
+ 		blob_free(blob);
+ 	}
+@@ -8894,7 +8959,10 @@ bs_snapshot_origblob_sync_cpl(void *cb_arg, int bserrno)
+ 	origblob->parent_id = ctx->original.parent.id;
+ 	bs_blob_list_remove(origblob);
+ 	origblob->parent_id = newblob->id;
+-	bs_blob_list_add(newblob);
++	/* Evariops 0293: too late to refuse it. In no list, a clone would lose its snapshot. */
++	if (bs_blob_list_add(newblob) != 0) {
++		ctx->bs->has_unlisted_clone = true;
++	}
+ 	blob_parent_forget(&ctx->original.parent);
+ 
+ 	/* Remove metadata descriptor SNAPSHOT_IN_PROGRESS */
+@@ -8904,7 +8972,9 @@ bs_snapshot_origblob_sync_cpl(void *cb_arg, int bserrno)
+ 		return;
+ 	}
+ 
+-	bs_blob_list_add(ctx->original.blob);
++	if (bs_blob_list_add(ctx->original.blob) != 0) {
++		ctx->bs->has_unlisted_clone = true;
++	}
+ 
+ 	spdk_blob_set_read_only(newblob);
+ 
+@@ -9208,24 +9278,6 @@ bs_xattr_clone(void *arg, const char *name,
+ 	*value_len = sizeof(blob->id);
+ }
+ 
+-static void
+-bs_clone_newblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+-{
+-	struct spdk_clone_snapshot_ctx *ctx = (struct spdk_clone_snapshot_ctx *)cb_arg;
+-	struct spdk_blob *clone = _blob;
+-
+-	/* Evariops 0199 */
+-	if (bserrno != 0) {
+-		bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
+-		return;
+-	}
+-
+-	ctx->new.blob = clone;
+-	bs_blob_list_add(clone);
+-
+-	spdk_blob_close(clone, bs_clone_snapshot_origblob_cleanup, ctx);
+-}
+-
+ static void
+ bs_clone_newblob_create_cpl(void *cb_arg, spdk_blob_id blobid, int bserrno)
+ {
+@@ -9238,7 +9290,12 @@ bs_clone_newblob_create_cpl(void *cb_arg, spdk_blob_id blobid, int bserrno)
+ 	}
+ 
+ 	ctx->cpl.u.blobid.blobid = blobid;
+-	spdk_bs_open_blob(ctx->original.blob->bs, blobid, bs_clone_newblob_open_cpl, ctx);
++	/* Evariops 0293: the clone was opened for that. When it did not open, it was refused, and
++	 * stayed on the device with its name; and it was given when it could not be listed. */
++	if (bs_clone_list_add(ctx->bs, ctx->original.blob->id, blobid) != 0) {
++		ctx->bs->has_unlisted_clone = true;
++	}
++	bs_clone_snapshot_origblob_cleanup(ctx, 0);
+ }
+ 
+ static void
+@@ -11190,6 +11247,11 @@ bs_delete_open_cpl(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 
+ 	/* Check if blob can be removed and if it is a snapshot with clone on top of it */
+ 	ctx->bserrno = bs_is_blob_deletable(blob, &update_clone);
++	if (!ctx->settling && spdk_blob_is_read_only(blob) && blob->bs->has_unlisted_clone) {
++		SPDK_ERRLOG("Cannot remove snapshot 0x%" PRIx64 " before the next load: a clone, "
++			    "which may be of this one, could not be listed or removed\n", blob->id);
++		ctx->bserrno = -EBUSY;
++	}
+ 	if (ctx->bserrno) {
+ 		spdk_blob_close(blob, delete_blob_cleanup_finish, ctx);
+ 		return;
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index 799d18a..c1761de 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -226,6 +226,8 @@ struct spdk_blob_store {
+ 	struct spdk_bit_array		*used_blobids;
+ 	struct spdk_bit_array		*open_blobids;
+ 	struct spdk_bit_array		*unread_blobids;	/* Evariops 0235: NULL for none */
++	/* Evariops 0293: a clone is in no list: no snapshot goes before the next load */
++	bool				has_unlisted_clone;
+ 
+ 	struct spdk_spinlock		used_lock;
+ 
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 710a1bd..2cae6a3 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -14212,6 +14212,56 @@ blob_delete_is_asked_again(void)
+ 	g_bs = bs;
+ }
+ 
++/* Evariops 0293: a clone that is refused is not there after a crash. It needs no read to be given. */
++static void
++blob_clone_is_given_or_not_there(void)
++{
++	static const struct {
++		struct spdk_power_failure_thresholds	refused;
++		bool					given;
++	} t[] = {
++		{ { .read_threshold = 1 }, true },
++		{ { .write_threshold = 1 }, false },
++		{ { .flush_threshold = 1 }, false },
++		/* its root page is written by then */
++		{ { .flush_threshold = 2 }, false },
++	};
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	spdk_blob_id blobid, snapshotid;
++	uint32_t i, num_blobs;
++	size_t count, num_clones = 1;
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.num_clusters = 4;
++	opts.thin_provision = true;
++	blob = ut_blob_create_and_open(bs, &opts);
++	blobid = spdk_blob_get_id(blob);
++	snapshotid = ut_snapshot(blob);
++
++	for (i = 0; i < SPDK_COUNTOF(t); i++) {
++		num_blobs = spdk_bit_array_count_set(bs->used_blobids);
++		dev_set_power_failure_thresholds(t[i].refused);
++		spdk_bs_create_clone(bs, snapshotid, NULL, blob_op_with_id_complete, NULL);
++		poll_threads();
++		dev_reset_power_failure_event();
++		CU_ASSERT(g_bserrno == (t[i].given ? 0 : -EIO));
++		num_clones += t[i].given;
++		CU_ASSERT(spdk_blob_get_clones(bs, snapshotid, NULL, &count) == -ENOMEM &&
++			  count == num_clones);
++
++		ut_store_restart(&bs, blob, false);
++		CU_ASSERT(spdk_bit_array_count_set(bs->used_blobids) == num_blobs + t[i].given);
++		spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
++		poll_threads();
++		SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
++		blob = g_blob;
++	}
++	g_bs = bs;
++	ut_close(blob);
++}
++
+ static void
+ suite_bs_setup(void)
+ {
+@@ -14551,6 +14601,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_extent_page_of_another_size_is_put_right);
+ 		CU_ADD_TEST(suite_bs, blob_grown_clone_leaves_its_parent);
+ 		CU_ADD_TEST(suite_bs, blob_delete_is_asked_again);
++		CU_ADD_TEST(suite_bs, blob_clone_is_given_or_not_there);
+ 		CU_ADD_TEST(suite, blob_esnap_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_shallow_copy);
+ 		CU_ADD_TEST(suite_bs, blob_busy_during_a_copy);

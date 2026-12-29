@@ -1,0 +1,125 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 4adcd23..8f5fd60 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -5100,6 +5100,7 @@ struct spdk_bs_load_ctx {
+ 	uint32_t			*extent_page_num;
+ 	struct spdk_blob_md_page	*extent_pages;
+ 	uint64_t			num_clusters;	/* Evariops 0230: of the blob of these pages */
++	bool				marked;	/* Evariops 0234: it is a snapshot being taken, or deleted */
+ 	struct spdk_bit_array		*used_clusters;
+ 
+ 	spdk_bs_sequence_t			*seq;
+@@ -5872,6 +5873,12 @@ bs_load_replay_cluster(struct spdk_bs_load_ctx *ctx, uint32_t cluster_idx)
+ 	}
+ }
+ 
++static bool
++bs_load_replay_is_mark(const struct spdk_blob_md_descriptor_xattr *desc, const char *mark)
++{
++	return desc->name_length == strlen(mark) && memcmp(desc->name, mark, desc->name_length) == 0;
++}
++
+ static int
+ bs_load_replay_md_parse_page(struct spdk_bs_load_ctx *ctx, struct spdk_blob_md_page *page)
+ {
+@@ -5945,7 +5952,8 @@ bs_load_replay_md_parse_page(struct spdk_bs_load_ctx *ctx, struct spdk_blob_md_p
+ 		} else if (desc->type == SPDK_MD_DESCRIPTOR_TYPE_XATTR) {
+ 			/* Skip this item */
+ 		} else if (desc->type == SPDK_MD_DESCRIPTOR_TYPE_XATTR_INTERNAL) {
+-			/* Skip this item */
++			ctx->marked |= bs_load_replay_is_mark((void *)desc, SNAPSHOT_PENDING_REMOVAL) ||
++				       bs_load_replay_is_mark((void *)desc, SNAPSHOT_IN_PROGRESS);
+ 		} else if (desc->type == SPDK_MD_DESCRIPTOR_TYPE_FLAGS) {
+ 			/* Skip this item */
+ 		} else if (desc->type == SPDK_MD_DESCRIPTOR_TYPE_EXTENT_TABLE) {
+@@ -6157,6 +6165,31 @@ bs_load_replay_md_chain_cpl(struct spdk_bs_load_ctx *ctx)
+ 	}
+ }
+ 
++/* Zeroed as its blob was deleted, and maybe another's since. One that is damaged is neither. */
++static bool
++bs_load_page_was_given_up(struct spdk_blob_md_page *page)
++{
++	return spdk_mem_all_zero(page, sizeof(*page)) || blob_md_page_calc_crc(page) == page->crc;
++}
++
++static void
++bs_load_replay_extent_pages_done(struct spdk_bs_load_ctx *ctx)
++{
++	spdk_free(ctx->extent_pages);
++	free(ctx->extent_page_num);
++	ctx->extent_page_num = NULL;
++	ctx->num_extent_pages = 0;
++
++	bs_load_replay_md_chain_cpl(ctx);
++}
++
++static void
++bs_load_replay_dropped(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	/* If that failed, the next load has it again. */
++	bs_load_replay_extent_pages_done(cb_arg);
++}
++
+ static void
+ bs_load_replay_extent_page_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+@@ -6170,15 +6203,31 @@ bs_load_replay_extent_page_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrn
+ 		return;
+ 	}
+ 
++	/* Extent pages are only read when present within in chain md.
++	 * Integrity of md is not right if that page was not a valid extent page. */
+ 	for (i = 0; i < ctx->num_extent_pages; i++) {
+-		/* Extent pages are only read when present within in chain md.
+-		 * Integrity of md is not right if that page was not a valid extent page. */
+-		if (bs_load_cur_extent_page_valid(&ctx->extent_pages[i]) != true) {
++		if (bs_load_cur_extent_page_valid(&ctx->extent_pages[i])) {
++			continue;
++		}
++		if (!ctx->marked || !bs_load_page_was_given_up(&ctx->extent_pages[i])) {
+ 			spdk_free(ctx->extent_pages);
+ 			bs_load_ctx_fail(ctx, -EILSEQ);
+ 			return;
+ 		}
++		/* Evariops 0234: a snapshot that was being taken, or deleted, may name pages that its clone
++		 * has too, and gave up since: the clone was deleted, or has shrunk. It costs the snapshot,
++		 * that nobody can open, not the store. */
++		SPDK_ERRLOG("Recover: blob 0x%" PRIx64 ", the snapshot of a volume that is no more, is "
++			    "removed\n", ctx->blobid);
++		spdk_bit_array_clear(ctx->bs->used_blobids, bs_blobid_to_page(ctx->blobid));
++		ctx->bs->replay_at_load = true;
++		bs_sequence_write_zeroes_dev(seq, bs_md_page_to_lba(ctx->bs, bs_blobid_to_page(ctx->blobid)),
++					     bs_byte_to_lba(ctx->bs, ctx->super->md_page_size),
++					     bs_load_replay_dropped, ctx);
++		return;
++	}
+ 
++	for (i = 0; i < ctx->num_extent_pages; i++) {
+ 		page_num = ctx->extent_page_num[i];
+ 		spdk_bit_array_set(ctx->bs->used_md_pages, page_num);
+ 		if (bs_load_replay_md_parse_page(ctx, &ctx->extent_pages[i])) {
+@@ -6188,12 +6237,7 @@ bs_load_replay_extent_page_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrn
+ 		}
+ 	}
+ 
+-	spdk_free(ctx->extent_pages);
+-	free(ctx->extent_page_num);
+-	ctx->extent_page_num = NULL;
+-	ctx->num_extent_pages = 0;
+-
+-	bs_load_replay_md_chain_cpl(ctx);
++	bs_load_replay_extent_pages_done(ctx);
+ }
+ 
+ static void
+@@ -6248,6 +6292,8 @@ bs_load_replay_md_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 			if (page->sequence_num == 0) {
+ 				SPDK_NOTICELOG("Recover: blob 0x%" PRIx32 "\n", page_num);
+ 				spdk_bit_array_set(ctx->bs->used_blobids, page_num);
++				ctx->blobid = page->id;
++				ctx->marked = false;
+ 			}
+ 			if (bs_load_replay_md_parse_page(ctx, page)) {
+ 				bs_load_ctx_fail(ctx, -EILSEQ);

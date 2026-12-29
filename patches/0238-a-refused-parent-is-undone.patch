@@ -1,0 +1,499 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index e8636e8..644f4ff 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -931,19 +931,9 @@ struct blob_parent {
+ 	} u;
+ };
+ 
+-typedef int (*set_parent_refs_cb)(struct spdk_blob *blob, struct blob_parent *parent);
+-
+ struct set_bs_dev_ctx {
+ 	struct spdk_blob	*blob;
+ 	struct spdk_bs_dev	*back_bs_dev;
+-
+-	/*
+-	 * This callback is used during a set parent operation to change the references
+-	 * to the parent of the blob.
+-	 */
+-	set_parent_refs_cb	parent_refs_cb_fn;
+-	struct blob_parent	*parent_refs_cb_arg;
+-
+ 	spdk_blob_op_complete	cb_fn;
+ 	void			*cb_arg;
+ 	int			bserrno;
+@@ -951,7 +941,6 @@ struct set_bs_dev_ctx {
+ 
+ static void
+ blob_set_back_bs_dev(struct spdk_blob *blob, struct spdk_bs_dev *back_bs_dev,
+-		     set_parent_refs_cb parent_refs_cb_fn, struct blob_parent *parent_refs_cb_arg,
+ 		     spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+ 	struct set_bs_dev_ctx	*ctx;
+@@ -964,8 +953,6 @@ blob_set_back_bs_dev(struct spdk_blob *blob, struct spdk_bs_dev *back_bs_dev,
+ 		return;
+ 	}
+ 
+-	ctx->parent_refs_cb_fn = parent_refs_cb_fn;
+-	ctx->parent_refs_cb_arg = parent_refs_cb_arg;
+ 	ctx->cb_fn = cb_fn;
+ 	ctx->cb_arg = cb_arg;
+ 	ctx->back_bs_dev = back_bs_dev;
+@@ -8427,6 +8414,8 @@ blob_parent_forget(struct blob_kept_parent *parent)
+ struct blob_change_parent_ctx {
+ 	struct spdk_blob		*blob;
+ 	spdk_blob_id			parent_id;
++	const void			*esnap_id;
++	uint32_t			esnap_id_len;
+ 	struct spdk_bs_dev		*back_bs_dev;
+ 	struct blob_kept_parent		parent;
+ 	struct spdk_bs_unsettled	*unsettled;
+@@ -8478,7 +8467,11 @@ blob_change_parent_ready(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 	blob->back_bs_dev = ctx->back_bs_dev;
+ 	blob->parent_id = parent_id;
+ 
+-	if (parent_id != SPDK_BLOBID_INVALID) {
++	if (parent_id == SPDK_BLOBID_EXTERNAL_SNAPSHOT) {
++		blob->invalid_flags |= SPDK_BLOB_EXTERNAL_SNAPSHOT;
++		bserrno = blob_set_xattr(blob, BLOB_EXTERNAL_SNAPSHOT_ID, ctx->esnap_id, ctx->esnap_id_len,
++					 true);
++	} else if (parent_id != SPDK_BLOBID_INVALID) {
+ 		ctx->unsettled = bs_unsettled_add(blob->bs, blob->id, SPDK_BLOBID_INVALID, parent_id);
+ 		bserrno = ctx->unsettled == NULL ? -ENOMEM : bs_blob_list_add(blob);
+ 		if (bserrno == 0) {
+@@ -8499,11 +8492,12 @@ blob_change_parent_ready(void *cb_arg, struct spdk_blob *blob, int bserrno)
+  * Evariops 0237: gives a blob, whose I/O is held, another parent, or none: back_bs_dev is then that of
+  * zeroes, or NULL for a blob that has all its clusters and is not thin any more. The parent it had is let
+  * go once the device has the metadata without it. If the device refuses that, the blob has its parent
+- * back, and the caller back_bs_dev. The device may have either: both read the same, but the parent that
+- * was to come cannot be deleted before the metadata is written again (bs_settle()).
++ * back, and the caller back_bs_dev. The device may have either: the parent that was to come cannot be
++ * deleted before the metadata is written again (bs_settle()). esnap_id is that of an external one.
+  */
+ static void
+-blob_change_parent(struct spdk_blob *blob, spdk_blob_id parent_id, struct spdk_bs_dev *back_bs_dev,
++blob_change_parent(struct spdk_blob *blob, spdk_blob_id parent_id, const void *esnap_id,
++		   uint32_t esnap_id_len, struct spdk_bs_dev *back_bs_dev,
+ 		   spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+ 	struct blob_change_parent_ctx *ctx;
+@@ -8517,6 +8511,8 @@ blob_change_parent(struct spdk_blob *blob, spdk_blob_id parent_id, struct spdk_b
+ 	}
+ 	ctx->blob = blob;
+ 	ctx->parent_id = parent_id;
++	ctx->esnap_id = esnap_id;
++	ctx->esnap_id_len = esnap_id_len;
+ 	ctx->back_bs_dev = back_bs_dev;
+ 	ctx->cb_fn = cb_fn;
+ 	ctx->cb_arg = cb_arg;
+@@ -9230,7 +9226,7 @@ bs_inflate_blob_change_parent(struct spdk_clone_snapshot_ctx *ctx, spdk_blob_id
+ 	_blob->md_ro = false;
+ 
+ 	ctx->new.back_bs_dev = back_bs_dev;
+-	blob_change_parent(_blob, parent_id, back_bs_dev, bs_inflate_blob_parent_changed, ctx);
++	blob_change_parent(_blob, parent_id, NULL, 0, back_bs_dev, bs_inflate_blob_parent_changed, ctx);
+ }
+ 
+ static void
+@@ -9847,6 +9843,7 @@ struct set_parent_ctx {
+ 	bool			blob_md_ro;
+ 
+ 	struct blob_parent	parent;
++	struct spdk_bs_dev	*back_bs_dev;	/* Evariops 0238: of a snapshot */
+ };
+ 
+ static void
+@@ -9887,65 +9884,48 @@ bs_set_parent_close_snapshot(void *cb_arg, int bserrno)
+ }
+ 
+ static void
+-bs_set_parent_close_blob(void *cb_arg, int bserrno)
++bs_set_parent_unfrozen(void *cb_arg, int bserrno)
+ {
+ 	struct set_parent_ctx *ctx = cb_arg;
+ 	struct spdk_blob *blob = ctx->blob;
+-	struct spdk_blob *snapshot = ctx->parent.u.snapshot.blob;
+-
+-	if (bserrno != 0 && ctx->bserrno == 0) {
+-		SPDK_ERRLOG("error %d in metadata sync\n", bserrno);
+-		ctx->bserrno = bserrno;
+-	}
+ 
+ 	/* Revert md_ro to original state */
+ 	blob->md_ro = ctx->blob_md_ro;
+ 
+ 	blob->locked_operation_in_progress = false;
+-	snapshot->locked_operation_in_progress = false;
++	ctx->parent.u.snapshot.blob->locked_operation_in_progress = false;
+ 
+-	spdk_blob_close(blob, bs_set_parent_close_snapshot, ctx);
++	if (ctx->bserrno != 0) {
++		/* this closes the snapshot */
++		ctx->back_bs_dev->destroy(ctx->back_bs_dev);
++	}
++	spdk_blob_close(blob, bs_set_parent_cleanup_finish, ctx);
+ }
+ 
+ static void
+-bs_set_parent_set_back_bs_dev_done(void *cb_arg, int bserrno)
++bs_set_parent_changed(void *cb_arg, int bserrno)
+ {
+ 	struct set_parent_ctx *ctx = cb_arg;
+-	struct spdk_blob *blob = ctx->blob;
+ 
+ 	if (bserrno != 0) {
+-		SPDK_ERRLOG("error %d setting back_bs_dev\n", bserrno);
++		SPDK_ERRLOG("error %d setting the parent\n", bserrno);
+ 		ctx->bserrno = bserrno;
+-		bs_set_parent_close_blob(ctx, bserrno);
+-		return;
+ 	}
+-
+-	spdk_blob_sync_md(blob, bs_set_parent_close_blob, ctx);
++	blob_unfreeze_io(ctx->blob, bs_set_parent_unfrozen, ctx);
+ }
+ 
+-static int
+-bs_set_parent_refs(struct spdk_blob *blob, struct blob_parent *parent)
++static void
++bs_set_parent_frozen(void *cb_arg, int bserrno)
+ {
+-	int rc;
+-
+-	bs_blob_list_remove(blob);
+-
+-	rc = blob_set_xattr(blob, BLOB_SNAPSHOT, &parent->u.snapshot.id, sizeof(spdk_blob_id), true);
+-	if (rc != 0) {
+-		SPDK_ERRLOG("error %d setting snapshot xattr\n", rc);
+-		return rc;
+-	}
+-	blob->parent_id = parent->u.snapshot.id;
++	struct set_parent_ctx *ctx = cb_arg;
+ 
+-	if (blob_is_esnap_clone(blob)) {
+-		/* Remove the xattr that references the external snapshot */
+-		blob->invalid_flags &= ~SPDK_BLOB_EXTERNAL_SNAPSHOT;
+-		blob_remove_xattr(blob, BLOB_EXTERNAL_SNAPSHOT_ID, true);
++	if (bserrno != 0) {
++		ctx->bserrno = bserrno;
++		bs_set_parent_unfrozen(ctx, 0);
++		return;
+ 	}
+-
+-	bs_blob_list_add(blob);
+-
+-	return 0;
++	blob_change_parent(ctx->blob, ctx->parent.u.snapshot.id, NULL, 0, ctx->back_bs_dev,
++			   bs_set_parent_changed, ctx);
+ }
+ 
+ static void
+@@ -9953,7 +9933,6 @@ bs_set_parent_snapshot_open_cpl(void *cb_arg, struct spdk_blob *snapshot, int bs
+ {
+ 	struct set_parent_ctx *ctx = cb_arg;
+ 	struct spdk_blob *blob = ctx->blob;
+-	struct spdk_bs_dev *back_bs_dev;
+ 
+ 	if (bserrno != 0) {
+ 		SPDK_ERRLOG("snapshot open error %d\n", bserrno);
+@@ -9988,17 +9967,20 @@ bs_set_parent_snapshot_open_cpl(void *cb_arg, struct spdk_blob *snapshot, int bs
+ 		return;
+ 	}
+ 
++	ctx->back_bs_dev = bs_create_blob_bs_dev(snapshot);
++	if (ctx->back_bs_dev == NULL) {
++		ctx->bserrno = -ENOMEM;
++		spdk_blob_close(blob, bs_set_parent_close_snapshot, ctx);
++		return;
++	}
++
+ 	blob->locked_operation_in_progress = true;
+ 	snapshot->locked_operation_in_progress = true;
+ 
+ 	/* Temporarily override md_ro flag for MD modification */
+ 	blob->md_ro = false;
+ 
+-	back_bs_dev = bs_create_blob_bs_dev(snapshot);
+-
+-	blob_set_back_bs_dev(blob, back_bs_dev, bs_set_parent_refs, &ctx->parent,
+-			     bs_set_parent_set_back_bs_dev_done,
+-			     ctx);
++	blob_freeze_io(blob, bs_set_parent_frozen, ctx);
+ }
+ 
+ static void
+@@ -10112,16 +10094,11 @@ bs_set_external_parent_cleanup_finish(void *cb_arg, int bserrno)
+ }
+ 
+ static void
+-bs_set_external_parent_close_blob(void *cb_arg, int bserrno)
++bs_set_external_parent_unfrozen(void *cb_arg, int bserrno)
+ {
+ 	struct set_parent_ctx *ctx = cb_arg;
+ 	struct spdk_blob *blob = ctx->blob;
+ 
+-	if (bserrno != 0 && ctx->bserrno == 0) {
+-		SPDK_ERRLOG("error %d in metadata sync\n", bserrno);
+-		ctx->bserrno = bserrno;
+-	}
+-
+ 	/* Revert md_ro to original state */
+ 	blob->md_ro = ctx->blob_md_ro;
+ 
+@@ -10131,46 +10108,31 @@ bs_set_external_parent_close_blob(void *cb_arg, int bserrno)
+ }
+ 
+ static void
+-bs_set_external_parent_unfrozen(void *cb_arg, int bserrno)
++bs_set_external_parent_changed(void *cb_arg, int bserrno)
+ {
+ 	struct set_parent_ctx *ctx = cb_arg;
+-	struct spdk_blob *blob = ctx->blob;
+ 
+ 	if (bserrno != 0) {
+-		SPDK_ERRLOG("error %d setting back_bs_dev\n", bserrno);
++		/* the device of the snapshot is the caller's again */
++		SPDK_ERRLOG("error %d setting the external parent\n", bserrno);
+ 		ctx->bserrno = bserrno;
+-		bs_set_external_parent_close_blob(ctx, bserrno);
+-		return;
+ 	}
+-
+-	spdk_blob_sync_md(blob, bs_set_external_parent_close_blob, ctx);
++	blob_unfreeze_io(ctx->blob, bs_set_external_parent_unfrozen, ctx);
+ }
+ 
+-static int
+-bs_set_external_parent_refs(struct spdk_blob *blob, struct blob_parent *parent)
++static void
++bs_set_external_parent_frozen(void *cb_arg, int bserrno)
+ {
+-	int rc;
+-
+-	bs_blob_list_remove(blob);
+-
+-	if (spdk_blob_is_clone(blob)) {
+-		/* Remove the xattr that references the snapshot */
+-		blob->parent_id = SPDK_BLOBID_INVALID;
+-		blob_remove_xattr(blob, BLOB_SNAPSHOT, true);
+-	}
++	struct set_parent_ctx *ctx = cb_arg;
+ 
+-	rc = blob_set_xattr(blob, BLOB_EXTERNAL_SNAPSHOT_ID, parent->u.esnap.id,
+-			    parent->u.esnap.id_len, true);
+-	if (rc != 0) {
+-		SPDK_ERRLOG("error %d setting external snapshot xattr\n", rc);
+-		return rc;
++	if (bserrno != 0) {
++		ctx->bserrno = bserrno;
++		bs_set_external_parent_unfrozen(ctx, 0);
++		return;
+ 	}
+-	blob->invalid_flags |= SPDK_BLOB_EXTERNAL_SNAPSHOT;
+-	blob->parent_id = SPDK_BLOBID_EXTERNAL_SNAPSHOT;
+-
+-	bs_blob_list_add(blob);
+-
+-	return 0;
++	blob_change_parent(ctx->blob, SPDK_BLOBID_EXTERNAL_SNAPSHOT, ctx->parent.u.esnap.id,
++			   ctx->parent.u.esnap.id_len, ctx->parent.u.esnap.back_bs_dev,
++			   bs_set_external_parent_changed, ctx);
+ }
+ 
+ static void
+@@ -10217,8 +10179,7 @@ bs_set_external_parent_blob_open_cpl(void *cb_arg, struct spdk_blob *blob, int b
+ 	/* Temporarily override md_ro flag for MD modification */
+ 	blob->md_ro = false;
+ 
+-	blob_set_back_bs_dev(blob, ctx->parent.u.esnap.back_bs_dev, bs_set_external_parent_refs,
+-			     &ctx->parent, bs_set_external_parent_unfrozen, ctx);
++	blob_freeze_io(blob, bs_set_external_parent_frozen, ctx);
+ 	return;
+ 
+ error:
+@@ -13805,7 +13766,6 @@ static void
+ blob_frozen_set_back_bs_dev(void *_ctx, struct spdk_blob *blob, int bserrno)
+ {
+ 	struct set_bs_dev_ctx	*ctx = _ctx;
+-	int rc;
+ 
+ 	if (bserrno != 0) {
+ 		SPDK_ERRLOG("blob 0x%" PRIx64 ": failed to release old back_bs_dev with error %d\n",
+@@ -13819,15 +13779,6 @@ blob_frozen_set_back_bs_dev(void *_ctx, struct spdk_blob *blob, int bserrno)
+ 		blob_unref_back_bs_dev(blob);
+ 	}
+ 
+-	if (ctx->parent_refs_cb_fn) {
+-		rc = ctx->parent_refs_cb_fn(blob, ctx->parent_refs_cb_arg);
+-		if (rc != 0) {
+-			ctx->bserrno = rc;
+-			blob_unfreeze_io(blob, blob_set_back_bs_dev_done, ctx);
+-			return;
+-		}
+-	}
+-
+ 	SPDK_NOTICELOG("blob 0x%" PRIx64 ": hotplugged back_bs_dev\n", blob->id);
+ 	blob->back_bs_dev = ctx->back_bs_dev;
+ 	ctx->bserrno = 0;
+@@ -13866,7 +13817,7 @@ spdk_blob_set_esnap_bs_dev(struct spdk_blob *blob, struct spdk_bs_dev *back_bs_d
+ 		return;
+ 	}
+ 
+-	blob_set_back_bs_dev(blob, back_bs_dev, NULL, NULL, cb_fn, cb_arg);
++	blob_set_back_bs_dev(blob, back_bs_dev, cb_fn, cb_arg);
+ }
+ 
+ struct spdk_bs_dev *
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 4f5e1af..46ccae1 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -12857,6 +12857,140 @@ blob_set_external_parent(void)
+ 	CU_ASSERT(g_bserrno == 0);
+ }
+ 
++static bool
++ut_reads(struct spdk_blob *blob, uint8_t value)
++{
++	uint32_t block_sz = spdk_bs_get_io_unit_size(blob->bs);
++	struct spdk_io_channel *ch = spdk_bs_alloc_io_channel(blob->bs);
++	uint8_t buf[DEV_BUFFER_BLOCKLEN * 8], expected[DEV_BUFFER_BLOCKLEN * 8];
++
++	SPDK_CU_ASSERT_FATAL(block_sz <= sizeof(buf));
++	memset(expected, value, block_sz);
++	memset(buf, ~value, block_sz);
++	g_bserrno = 1;
++	spdk_blob_io_read(blob, ch, buf, 0, 1, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_bs_free_io_channel(ch);
++	poll_threads();
++	return memcmp(buf, expected, block_sz) == 0;
++}
++
++/* Evariops 0238: the device refuses the metadata of a blob that was to get another parent. It has the
++ * one it had, the snapshots know, and the new one is the caller's, who destroys it. */
++static void
++blob_set_parent_is_undone(void)
++{
++	struct spdk_power_failure_thresholds thresholds = {};
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts opts;
++	struct ut_esnap_opts esnap_opts;
++	struct spdk_bs_dev *esnap_dev;
++	struct spdk_blob *blob, *esnap_clone;
++	spdk_blob_id older, newer, ids[2];
++	struct spdk_io_channel *ch;
++	uint32_t block_sz = spdk_bs_get_io_unit_size(bs), i;
++	uint8_t *buf;
++	const void *id;
++	size_t count, id_len;
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.num_clusters = 4;
++	opts.thin_provision = true;
++	blob = ut_blob_create_and_open(bs, &opts);
++	ch = spdk_bs_alloc_io_channel(bs);
++	buf = calloc(1, block_sz);
++	SPDK_CU_ASSERT_FATAL(blob != NULL && ch != NULL && buf != NULL);
++	for (i = 1; i <= 2; i++) {
++		memset(buf, i, block_sz);
++		g_bserrno = 1;
++		spdk_blob_io_write(blob, ch, buf, 0, 1, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		spdk_bs_create_snapshot(bs, blob->id, NULL, blob_op_with_id_complete, NULL);
++		poll_threads();
++		SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
++		ids[i - 1] = g_blobid;
++	}
++	older = ids[0];
++	newer = ids[1];
++	free(buf);
++	spdk_bs_free_io_channel(ch);
++	poll_threads();
++	CU_ASSERT(ut_reads(blob, 2));
++
++	/* a snapshot */
++	thresholds.general_threshold = 1;
++	dev_set_power_failure_thresholds(thresholds);
++	g_bserrno = 1;
++	spdk_bs_blob_set_parent(bs, blob->id, older, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -EIO);
++	dev_reset_power_failure_event();
++	CU_ASSERT(spdk_blob_get_parent_snapshot(bs, blob->id) == newer);
++	CU_ASSERT(ut_reads(blob, 2));
++	count = 2;
++	CU_ASSERT(spdk_blob_get_clones(bs, newer, ids, &count) == 0 && count == 1 && ids[0] == blob->id);
++	count = 2;
++	CU_ASSERT(spdk_blob_get_clones(bs, older, ids, &count) == 0 && count == 1 && ids[0] == newer);
++
++	/* an external one, whose device goes */
++	esnap_dev = init_dev();
++	esnap_dev->blocklen = block_sz;
++	esnap_dev->blockcnt = 4 * spdk_bs_get_cluster_size(bs) / block_sz;
++	ut_esnap_opts_init(block_sz, esnap_dev->blockcnt, __func__, NULL, &esnap_opts);
++	dev_set_power_failure_thresholds(thresholds);
++	g_bserrno = 1;
++	spdk_bs_blob_set_external_parent(bs, blob->id, esnap_dev, &esnap_opts, sizeof(esnap_opts),
++					 blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -EIO);
++	dev_reset_power_failure_event();
++	CU_ASSERT(blob->back_bs_dev != esnap_dev);
++	esnap_dev->destroy(esnap_dev);
++	CU_ASSERT(!spdk_blob_is_esnap_clone(blob));
++	CU_ASSERT(spdk_blob_get_parent_snapshot(bs, blob->id) == newer);
++	CU_ASSERT(ut_reads(blob, 2));
++
++	/* off an external one: what it reads, and its channels, are there still */
++	opts.esnap_id = &esnap_opts;
++	opts.esnap_id_len = sizeof(esnap_opts);
++	esnap_clone = ut_blob_create_and_open(bs, &opts);
++	SPDK_CU_ASSERT_FATAL(esnap_clone != NULL);
++	CU_ASSERT(!ut_reads(esnap_clone, 2));
++	dev_set_power_failure_thresholds(thresholds);
++	g_bserrno = 1;
++	spdk_bs_blob_set_parent(bs, esnap_clone->id, newer, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -EIO);
++	dev_reset_power_failure_event();
++	CU_ASSERT(spdk_blob_is_esnap_clone(esnap_clone));
++	CU_ASSERT(spdk_blob_get_esnap_id(esnap_clone, &id, &id_len) == 0 &&
++		  id_len == sizeof(esnap_opts) && memcmp(id, &esnap_opts, id_len) == 0);
++	CU_ASSERT(!ut_reads(esnap_clone, 2));
++
++	/* asked again */
++	g_bserrno = 1;
++	spdk_bs_blob_set_parent(bs, esnap_clone->id, newer, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(ut_reads(esnap_clone, 2));
++	g_bserrno = 1;
++	spdk_bs_blob_set_parent(bs, blob->id, older, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(ut_reads(blob, 1));
++
++	ut_blob_close_and_delete(bs, blob);
++	ut_blob_close_and_delete(bs, esnap_clone);
++	spdk_bs_delete_blob(bs, newer, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	spdk_bs_delete_blob(bs, older, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++}
++
+ /* ── Volumes resized between two snapshots (Evariops 0230) ───────── */
+ 
+ static void
+@@ -13810,6 +13944,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_busy_during_a_copy);
+ 		CU_ADD_TEST(suite_esnap_bs, blob_set_parent);
+ 		CU_ADD_TEST(suite_esnap_bs, blob_set_external_parent);
++		CU_ADD_TEST(suite_esnap_bs, blob_set_parent_is_undone);
+ 	}
+ 
+ 	allocate_threads(2);

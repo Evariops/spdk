@@ -1,0 +1,364 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index ca7476c..e8f1656 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -8759,24 +8759,28 @@ bs_clone_snapshot_newblob_cleanup(struct spdk_clone_snapshot_ctx *ctx, int bserr
+ 
+ /* START spdk_bs_create_snapshot */
+ 
+-static void
+-bs_snapshot_swap_cluster_maps(struct spdk_blob *blob1, struct spdk_blob *blob2)
++/* Nothing of what the blob is in memory is still to be written, or on its way to the device. */
++static bool
++blob_md_is_durable(struct spdk_blob *blob)
+ {
+-	uint64_t *cluster_temp;
+-	uint64_t num_allocated_clusters_temp;
+-	uint32_t *extent_page_temp;
+-
+-	cluster_temp = blob1->active.clusters;
+-	blob1->active.clusters = blob2->active.clusters;
+-	blob2->active.clusters = cluster_temp;
++	return blob->state == SPDK_BLOB_STATE_CLEAN && TAILQ_EMPTY(&blob->persists_to_complete);
++}
+ 
+-	num_allocated_clusters_temp = blob1->active.num_allocated_clusters;
+-	blob1->active.num_allocated_clusters = blob2->active.num_allocated_clusters;
+-	blob2->active.num_allocated_clusters = num_allocated_clusters_temp;
++static void
++bs_snapshot_copy_cluster_map(struct spdk_blob *toblob, struct spdk_blob *fromblob)
++{
++	struct spdk_blob_mut_data *to = &toblob->active, *from = &fromblob->active;
+ 
+-	extent_page_temp = blob1->active.extent_pages;
+-	blob1->active.extent_pages = blob2->active.extent_pages;
+-	blob2->active.extent_pages = extent_page_temp;
++	assert(to->num_clusters == from->num_clusters);
++	assert(to->num_extent_pages == from->num_extent_pages);
++	if (from->num_clusters != 0) {
++		memcpy(to->clusters, from->clusters, from->num_clusters * sizeof(*to->clusters));
++	}
++	if (from->num_extent_pages != 0) {
++		memcpy(to->extent_pages, from->extent_pages,
++		       from->num_extent_pages * sizeof(*to->extent_pages));
++	}
++	to->num_allocated_clusters = from->num_allocated_clusters;
+ }
+ 
+ /* Copies an internal xattr */
+@@ -8835,12 +8839,13 @@ bs_snapshot_undo(struct spdk_clone_snapshot_ctx *ctx, int bserrno, bool root_wri
+ 	struct spdk_blob *newblob = ctx->new.blob;
+ 
+ 	ctx->bserrno = bserrno;
+-	bs_snapshot_swap_cluster_maps(newblob, origblob);
+ 	if (origblob->parent_id == newblob->id) {
++		bs_snapshot_copy_cluster_map(origblob, newblob);
+ 		/* not destroyed: it would close the snapshot */
+ 		free(SPDK_CONTAINEROF(origblob->back_bs_dev, struct spdk_blob_bs_dev, bs_dev));
+ 		blob_parent_restore(origblob, &ctx->original.parent);
+ 	}
++	bs_forget_snapshot_map(newblob);
+ 	if (root_written) {
+ 		blob_sync_md(origblob, bs_snapshot_undone, ctx);
+ 	} else {
+@@ -8914,6 +8919,11 @@ bs_snapshot_newblob_sync_cpl(void *cb_arg, int bserrno)
+ 		bs_snapshot_undo(ctx, bserrno, false);
+ 		return;
+ 	}
++	if (!blob_md_is_durable(origblob)) {
++		/* Evariops 0269: its owner has synced it meanwhile */
++		blob_sync_md(origblob, bs_snapshot_newblob_sync_cpl, ctx);
++		return;
++	}
+ 
+ 	/* Create new back_bs_dev for snapshot */
+ 	back_bs_dev = bs_create_blob_bs_dev(newblob);
+@@ -8934,27 +8944,30 @@ bs_snapshot_newblob_sync_cpl(void *cb_arg, int bserrno)
+ 		return;
+ 	}
+ 
+-	/* set clone blob as thin provisioned */
+-	blob_set_thin_provision(origblob);
++	/* The clusters are the snapshot's. The clone has none, and is thin provisioned. */
++	bs_forget_snapshot_map(origblob);
+ 
+ 	/* sync clone metadata */
+ 	spdk_blob_sync_md(origblob, bs_snapshot_origblob_sync_cpl, ctx);
+ }
+ 
++/* Evariops 0269: the metadata of the volume is durable first. That of a resize may be on its way: it
++ * goes on with the maps, and an extent page that it is to write would be the snapshot's. */
+ static void
+-bs_snapshot_freeze_cpl(void *cb_arg, int rc)
++bs_snapshot_origblob_durable(void *cb_arg, int bserrno)
+ {
+ 	struct spdk_clone_snapshot_ctx *ctx = (struct spdk_clone_snapshot_ctx *)cb_arg;
+ 	struct spdk_blob *origblob = ctx->original.blob;
+ 	struct spdk_blob *newblob = ctx->new.blob;
+-	int bserrno;
+ 
+-	if (rc != 0) {
+-		bs_clone_snapshot_newblob_cleanup(ctx, rc);
++	if (bserrno != 0) {
++		bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
++		return;
++	}
++	if (!blob_md_is_durable(origblob)) {
++		blob_sync_md(origblob, bs_snapshot_origblob_durable, ctx);
+ 		return;
+ 	}
+-
+-	ctx->frozen = true;
+ 
+ 	if (blob_is_esnap_clone(origblob)) {
+ 		/* Clean up any channels associated with the original blob id because future IO will
+@@ -8994,8 +9007,9 @@ bs_snapshot_freeze_cpl(void *cb_arg, int rc)
+ 		}
+ 	}
+ 
+-	/* swap cluster maps */
+-	bs_snapshot_swap_cluster_maps(newblob, origblob);
++	/* Evariops 0269: a copy. The volume has its map until the snapshot is on the device: synced by
++	 * its owner without, it had nothing left if the power went. */
++	bs_snapshot_copy_cluster_map(newblob, origblob);
+ 
+ 	/* Set the clear method on the new blob to match the original. */
+ 	blob_set_clear_method(newblob, origblob->clear_method);
+@@ -9004,6 +9018,20 @@ bs_snapshot_freeze_cpl(void *cb_arg, int rc)
+ 	spdk_blob_sync_md(newblob, bs_snapshot_newblob_sync_cpl, ctx);
+ }
+ 
++static void
++bs_snapshot_freeze_cpl(void *cb_arg, int rc)
++{
++	struct spdk_clone_snapshot_ctx *ctx = (struct spdk_clone_snapshot_ctx *)cb_arg;
++
++	if (rc != 0) {
++		bs_clone_snapshot_newblob_cleanup(ctx, rc);
++		return;
++	}
++
++	ctx->frozen = true;
++	bs_snapshot_origblob_durable(ctx, 0);
++}
++
+ static void
+ bs_snapshot_newblob_open_cpl(void *cb_arg, struct spdk_blob *_blob, int bserrno)
+ {
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index c7f2d8b..ff1ffd8 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -970,8 +970,11 @@ blob_snapshot_freeze_io(void)
+ 
+ 	/* Verify that I/O is queued */
+ 	CU_ASSERT(!TAILQ_EMPTY(&bs_channel->queued_io));
+-	/* Verify that payload is not written to disk, at this point the blobs already switched */
+-	CU_ASSERT(blob->active.clusters[0] == 0);
++	/* Verify that payload is not written to disk. Evariops 0269: the volume has its map still, a
++	 * write that goes through would be in the cluster of the snapshot. */
++	CU_ASSERT(blob->active.clusters[0] != 0);
++	CU_ASSERT(memcmp(&g_dev_buffer[blob->active.clusters[0] * BLOCKLEN], payload_write,
++			 sizeof(payload_write)) != 0);
+ 
+ 	/* Finish all operations including spdk_bs_create_snapshot */
+ 	poll_threads();
+@@ -12462,6 +12465,189 @@ blob_is_degraded(void)
+ 
+ /* Resize a blob which is a clone created from snapshot. Verify read/writes to
+  * expanded clone blob. Then inflate the clone blob. */
++/*
++ * Evariops 0269: its owner sets an xattr on a volume while a snapshot of it is being taken, at each
++ * step of it in turn, and the power goes once that is acknowledged. The volume has its data.
++ */
++static void
++blob_sync_during_its_snapshot(void)
++{
++	enum { CLUSTERS = 3 };
++	struct spdk_blob_store *bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	struct spdk_io_channel *channel;
++	spdk_blob_id blobid;
++	const void *value;
++	uint8_t *media;
++	size_t len;
++	bool taken = false;
++	int step, i, synced;
++
++	media = malloc(DEV_BUFFER_SIZE);
++	SPDK_CU_ASSERT_FATAL(media != NULL);
++
++	for (step = 0; !taken; step++) {
++		spdk_bs_init(init_dev(), NULL, bs_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		SPDK_CU_ASSERT_FATAL(g_bs != NULL);
++		bs = g_bs;
++		channel = spdk_bs_alloc_io_channel(bs);
++		SPDK_CU_ASSERT_FATAL(channel != NULL);
++		ut_spdk_blob_opts_init(&opts);
++		opts.thin_provision = true;
++		opts.num_clusters = CLUSTERS;
++		blob = ut_blob_create_and_open(bs, &opts);
++		blobid = spdk_blob_get_id(blob);
++		ut_fill_clusters(blob, channel, CLUSTERS, 0x5a);
++
++		g_blobid = SPDK_BLOBID_INVALID;
++		spdk_bs_create_snapshot(bs, blobid, NULL, blob_op_with_id_complete, NULL);
++		for (i = 0; i < step; i++) {
++			poll_thread_times(0, 1);
++		}
++		taken = g_blobid != SPDK_BLOBID_INVALID;
++		CU_ASSERT(spdk_blob_set_xattr(blob, "step", &step, sizeof(step)) == 0);
++		synced = 1;
++		spdk_blob_sync_md(blob, blob_op_complete, &synced);
++		for (i = 0; synced == 1 && i < 1000; i++) {
++			poll_thread_times(0, 1);
++		}
++		CU_ASSERT(synced == 0);
++		memcpy(media, g_dev_buffer, DEV_BUFFER_SIZE);
++
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		CU_ASSERT(g_blobid != SPDK_BLOBID_INVALID);
++		CU_ASSERT(ut_count_clusters(blob, channel, CLUSTERS, 0x5a) == CLUSTERS);
++		spdk_blob_close(blob, blob_op_complete, NULL);
++		spdk_bs_free_io_channel(channel);
++		poll_threads();
++
++		memcpy(g_dev_buffer, media, DEV_BUFFER_SIZE);
++		ut_bs_dirty_load(&bs, NULL);
++		channel = spdk_bs_alloc_io_channel(bs);
++		SPDK_CU_ASSERT_FATAL(channel != NULL);
++		g_blob = NULL;
++		spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		SPDK_CU_ASSERT_FATAL(g_blob != NULL);
++		blob = g_blob;
++		CU_ASSERT(ut_count_clusters(blob, channel, CLUSTERS, 0x5a) == CLUSTERS);
++		value = NULL;
++		CU_ASSERT(spdk_blob_get_xattr_value(blob, "step", &value, &len) == 0);
++		CU_ASSERT(value != NULL && len == sizeof(step) && memcmp(value, &step, len) == 0);
++
++		spdk_blob_close(blob, blob_op_complete, NULL);
++		spdk_bs_free_io_channel(channel);
++		poll_threads();
++		spdk_bs_unload(bs, bs_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		g_bs = NULL;
++	}
++	CU_ASSERT(step > 10);
++	free(media);
++}
++
++/*
++ * Evariops 0269: a volume was resized, its metadata is on its way to the device, and a snapshot is
++ * asked for: both have the size and the data that the volume has.
++ */
++static void
++blob_snapshot_during_a_resize(void)
++{
++	const uint32_t small = 10, large = SPDK_EXTENTS_PER_EP + 8;
++	struct spdk_blob_store *bs;
++	struct spdk_bs_dev *dev;
++	struct spdk_bs_opts bs_opts;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob, *snapshot;
++	struct spdk_io_channel *channel;
++	spdk_blob_id blobid, snapshotid;
++	uint64_t free_clusters, size;
++	int grows, synced;
++
++	for (grows = 0; grows < 2; grows++) {
++		size = grows ? large : small;
++		dev = init_dev();
++		spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
++		bs_opts.cluster_sz = 64 * 1024;
++		spdk_bs_init(dev, &bs_opts, bs_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		SPDK_CU_ASSERT_FATAL(g_bs != NULL);
++		bs = g_bs;
++		free_clusters = spdk_bs_free_cluster_count(bs);
++		channel = spdk_bs_alloc_io_channel(bs);
++		SPDK_CU_ASSERT_FATAL(channel != NULL);
++		ut_spdk_blob_opts_init(&opts);
++		opts.num_clusters = grows ? small : large;
++		blob = ut_blob_create_and_open(bs, &opts);
++		blobid = spdk_blob_get_id(blob);
++		ut_fill_clusters(blob, channel, small, 0x5a);
++
++		spdk_blob_resize(blob, size, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		g_ut_hold_next_write = true;
++		dev->write = ut_dev_write_hold_next;
++		synced = 1;
++		spdk_blob_sync_md(blob, blob_op_complete, &synced);
++		poll_threads();
++		CU_ASSERT(!g_ut_hold_next_write && synced == 1);
++		g_blobid = SPDK_BLOBID_INVALID;
++		spdk_bs_create_snapshot(bs, blobid, NULL, blob_op_with_id_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_blobid == SPDK_BLOBID_INVALID);
++		dev->write = dev_write;
++		CU_ASSERT(ut_release_held_writes() == 1);
++		poll_threads();
++		CU_ASSERT(synced == 0);
++		CU_ASSERT(g_bserrno == 0);
++		SPDK_CU_ASSERT_FATAL(g_blobid != SPDK_BLOBID_INVALID);
++		snapshotid = g_blobid;
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - size);
++		CU_ASSERT(spdk_blob_get_num_clusters(blob) == size);
++		CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 0);
++		CU_ASSERT(ut_count_clusters(blob, channel, small, 0x5a) == small);
++		spdk_blob_close(blob, blob_op_complete, NULL);
++		spdk_bs_free_io_channel(channel);
++		poll_threads();
++
++		ut_bs_dirty_load(&bs, &bs_opts);
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - size);
++		channel = spdk_bs_alloc_io_channel(bs);
++		SPDK_CU_ASSERT_FATAL(channel != NULL);
++		spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		SPDK_CU_ASSERT_FATAL(g_blob != NULL);
++		blob = g_blob;
++		spdk_bs_open_blob(bs, snapshotid, blob_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		snapshot = g_blob;
++		CU_ASSERT(spdk_blob_get_num_clusters(snapshot) == size);
++		CU_ASSERT(spdk_blob_get_num_allocated_clusters(snapshot) == size);
++		ut_fill_clusters(blob, channel, small / 2, 0x77);
++		CU_ASSERT(ut_count_clusters(blob, channel, small, 0x5a) == small - small / 2);
++		CU_ASSERT(ut_count_clusters(snapshot, channel, small, 0x5a) == small);
++
++		ut_blob_close_and_delete(bs, blob);
++		ut_blob_close_and_delete(bs, snapshot);
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++		spdk_bs_free_io_channel(channel);
++		poll_threads();
++		spdk_bs_unload(bs, bs_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		g_bs = NULL;
++	}
++}
++
+ static void
+ blob_clone_resize(void)
+ {
+@@ -14323,6 +14509,8 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite, blob_delete_scattered);
+ 		CU_ADD_TEST(suite, blob_shrink_during_a_shrink);
+ 		CU_ADD_TEST(suite_bs, blob_resizes_count_their_clusters);
++		CU_ADD_TEST(suite, blob_sync_during_its_snapshot);
++		CU_ADD_TEST(suite, blob_snapshot_during_a_resize);
+ 		CU_ADD_TEST(suite_bs, blob_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_resized_clone_outlives_its_snapshot);
+ 		CU_ADD_TEST(suite_bs, blob_resized_chain_outlives_its_snapshots);

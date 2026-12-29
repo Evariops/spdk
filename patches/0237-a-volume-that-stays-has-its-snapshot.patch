@@ -1,0 +1,263 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 2c80274..e8636e8 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -8424,6 +8424,105 @@ blob_parent_forget(struct blob_kept_parent *parent)
+ 	}
+ }
+ 
++struct blob_change_parent_ctx {
++	struct spdk_blob		*blob;
++	spdk_blob_id			parent_id;
++	struct spdk_bs_dev		*back_bs_dev;
++	struct blob_kept_parent		parent;
++	struct spdk_bs_unsettled	*unsettled;
++	spdk_blob_op_complete		cb_fn;
++	void				*cb_arg;
++};
++
++static void
++blob_change_parent_done(void *cb_arg, int bserrno)
++{
++	struct blob_change_parent_ctx *ctx = cb_arg;
++	struct spdk_blob *blob = ctx->blob;
++
++	if (bserrno != 0) {
++		blob_parent_restore(blob, &ctx->parent);
++		SPDK_ERRLOG("Blob 0x%" PRIx64 " keeps its parent (%s)\n", blob->id, spdk_strerror(-bserrno));
++	} else {
++		blob_parent_forget(&ctx->parent);
++	}
++	/* It is in the lists of both: this takes it off one, which needs no memory. */
++	bs_blob_list_put(blob);
++	if (bserrno == 0 && ctx->parent.back_bs_dev != NULL) {
++		ctx->parent.back_bs_dev->destroy(ctx->parent.back_bs_dev);
++	}
++	bs_unsettled_end(blob->bs, ctx->unsettled,
++			 bserrno == 0 || (ctx->unsettled != NULL && !ctx->unsettled->clone_in_doubt));
++	ctx->cb_fn(ctx->cb_arg, bserrno);
++	free(ctx);
++}
++
++/* The channels to an external snapshot are gone. They are made again if it stays. */
++static void
++blob_change_parent_ready(void *cb_arg, struct spdk_blob *blob, int bserrno)
++{
++	struct blob_change_parent_ctx *ctx = cb_arg;
++	spdk_blob_id parent_id = ctx->parent_id;
++
++	if (bserrno != 0) {
++		ctx->cb_fn(ctx->cb_arg, bserrno);
++		free(ctx);
++		return;
++	}
++
++	blob_parent_keep(blob, &ctx->parent);
++	blob->invalid_flags &= ~SPDK_BLOB_EXTERNAL_SNAPSHOT;
++	if (ctx->back_bs_dev == NULL) {
++		blob->invalid_flags &= ~SPDK_BLOB_THIN_PROV;
++	}
++	blob->back_bs_dev = ctx->back_bs_dev;
++	blob->parent_id = parent_id;
++
++	if (parent_id != SPDK_BLOBID_INVALID) {
++		ctx->unsettled = bs_unsettled_add(blob->bs, blob->id, SPDK_BLOBID_INVALID, parent_id);
++		bserrno = ctx->unsettled == NULL ? -ENOMEM : bs_blob_list_add(blob);
++		if (bserrno == 0) {
++			bserrno = blob_set_xattr(blob, BLOB_SNAPSHOT, &parent_id, sizeof(parent_id), true);
++		}
++	}
++	if (bserrno != 0) {
++		blob_change_parent_done(ctx, bserrno);
++		return;
++	}
++	if (ctx->unsettled != NULL) {
++		ctx->unsettled->clone_in_doubt = true;
++	}
++	blob_sync_md(blob, blob_change_parent_done, ctx);
++}
++
++/*
++ * Evariops 0237: gives a blob, whose I/O is held, another parent, or none: back_bs_dev is then that of
++ * zeroes, or NULL for a blob that has all its clusters and is not thin any more. The parent it had is let
++ * go once the device has the metadata without it. If the device refuses that, the blob has its parent
++ * back, and the caller back_bs_dev. The device may have either: both read the same, but the parent that
++ * was to come cannot be deleted before the metadata is written again (bs_settle()).
++ */
++static void
++blob_change_parent(struct spdk_blob *blob, spdk_blob_id parent_id, struct spdk_bs_dev *back_bs_dev,
++		   spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	struct blob_change_parent_ctx *ctx;
++
++	assert(blob->frozen_refcnt != 0);
++
++	ctx = calloc(1, sizeof(*ctx));
++	if (ctx == NULL) {
++		cb_fn(cb_arg, -ENOMEM);
++		return;
++	}
++	ctx->blob = blob;
++	ctx->parent_id = parent_id;
++	ctx->back_bs_dev = back_bs_dev;
++	ctx->cb_fn = cb_fn;
++	ctx->cb_arg = cb_arg;
++	blob_esnap_destroy_bs_dev_channels(blob, false, blob_change_parent_ready, ctx);
++}
++
+ struct spdk_clone_snapshot_ctx {
+ 	struct spdk_bs_cpl      cpl;
+ 	int bserrno;
+@@ -8453,6 +8552,7 @@ struct spdk_clone_snapshot_ctx {
+ 	struct {
+ 		spdk_blob_id id;
+ 		struct spdk_blob *blob;
++		struct spdk_bs_dev *back_bs_dev;	/* Evariops 0237: of an inflation */
+ 	} new;
+ 
+ 	/* xattrs specified for snapshot/clones only. They have no impact on
+@@ -9106,20 +9206,39 @@ spdk_bs_create_clone(struct spdk_blob_store *bs, spdk_blob_id blobid,
+ /* START spdk_bs_inflate_blob */
+ 
+ static void
+-bs_inflate_blob_set_parent_cpl(void *cb_arg, struct spdk_blob *_parent, int bserrno)
++bs_inflate_blob_parent_changed(void *cb_arg, int bserrno)
+ {
+-	struct spdk_clone_snapshot_ctx *ctx = (struct spdk_clone_snapshot_ctx *)cb_arg;
+-	struct spdk_blob *_blob = ctx->original.blob;
++	struct spdk_clone_snapshot_ctx *ctx = cb_arg;
+ 
+ 	if (bserrno != 0) {
+-		bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
+-		return;
++		if (ctx->new.back_bs_dev != NULL) {
++			ctx->new.back_bs_dev->destroy(ctx->new.back_bs_dev);
++		}
++	} else if (ctx->step != NULL) {
++		ctx->step->complete = true;
+ 	}
++	bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
++}
++
++static void
++bs_inflate_blob_change_parent(struct spdk_clone_snapshot_ctx *ctx, spdk_blob_id parent_id,
++			      struct spdk_bs_dev *back_bs_dev)
++{
++	struct spdk_blob *_blob = ctx->original.blob;
+ 
+ 	/* Temporarily override md_ro flag for MD modification */
+ 	_blob->md_ro = false;
+ 
+-	bserrno = blob_set_xattr(_blob, BLOB_SNAPSHOT, &_parent->id, sizeof(spdk_blob_id), true);
++	ctx->new.back_bs_dev = back_bs_dev;
++	blob_change_parent(_blob, parent_id, back_bs_dev, bs_inflate_blob_parent_changed, ctx);
++}
++
++static void
++bs_inflate_blob_set_parent_cpl(void *cb_arg, struct spdk_blob *_parent, int bserrno)
++{
++	struct spdk_clone_snapshot_ctx *ctx = (struct spdk_clone_snapshot_ctx *)cb_arg;
++	struct spdk_bs_dev *back_bs_dev;
++
+ 	if (bserrno != 0) {
+ 		bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
+ 		return;
+@@ -9127,14 +9246,13 @@ bs_inflate_blob_set_parent_cpl(void *cb_arg, struct spdk_blob *_parent, int bser
+ 
+ 	assert(_parent != NULL);
+ 
+-	bs_blob_list_remove(_blob);
+-	_blob->parent_id = _parent->id;
+-
+-	blob_back_bs_destroy(_blob);
+-	_blob->back_bs_dev = bs_create_blob_bs_dev(_parent);
+-	bs_blob_list_add(_blob);
+-
+-	spdk_blob_sync_md(_blob, bs_clone_snapshot_origblob_cleanup, ctx);
++	back_bs_dev = bs_create_blob_bs_dev(_parent);
++	if (back_bs_dev == NULL) {
++		ctx->bserrno = -ENOMEM;
++		spdk_blob_close(_parent, bs_clone_snapshot_origblob_cleanup, ctx);
++		return;
++	}
++	bs_inflate_blob_change_parent(ctx, _parent->id, back_bs_dev);
+ }
+ 
+ static void
+@@ -9143,22 +9261,9 @@ bs_inflate_blob_done(struct spdk_clone_snapshot_ctx *ctx)
+ 	struct spdk_blob *_blob = ctx->original.blob;
+ 	struct spdk_blob *_parent;
+ 
+-	if (ctx->step != NULL) {
+-		ctx->step->complete = true;
+-	}
+-
+ 	if (ctx->allocate_all) {
+ 		/* remove thin provisioning */
+-		bs_blob_list_remove(_blob);
+-		if (_blob->parent_id == SPDK_BLOBID_EXTERNAL_SNAPSHOT) {
+-			blob_remove_xattr(_blob, BLOB_EXTERNAL_SNAPSHOT_ID, true);
+-			_blob->invalid_flags &= ~SPDK_BLOB_EXTERNAL_SNAPSHOT;
+-		} else {
+-			blob_remove_xattr(_blob, BLOB_SNAPSHOT, true);
+-		}
+-		_blob->invalid_flags = _blob->invalid_flags & ~SPDK_BLOB_THIN_PROV;
+-		blob_back_bs_destroy(_blob);
+-		_blob->parent_id = SPDK_BLOBID_INVALID;
++		bs_inflate_blob_change_parent(ctx, SPDK_BLOBID_INVALID, NULL);
+ 	} else {
+ 		/* For now, esnap clones always have allocate_all set. */
+ 		assert(!blob_is_esnap_clone(_blob));
+@@ -9171,18 +9276,8 @@ bs_inflate_blob_done(struct spdk_clone_snapshot_ctx *ctx)
+ 			return;
+ 		}
+ 
+-		bs_blob_list_remove(_blob);
+-		_blob->parent_id = SPDK_BLOBID_INVALID;
+-		blob_back_bs_destroy(_blob);
+-		_blob->back_bs_dev = bs_create_zeroes_dev();
++		bs_inflate_blob_change_parent(ctx, SPDK_BLOBID_INVALID, bs_create_zeroes_dev());
+ 	}
+-
+-	/* Temporarily override md_ro flag for MD modification */
+-	_blob->md_ro = false;
+-	blob_remove_xattr(_blob, BLOB_SNAPSHOT, true);
+-	_blob->state = SPDK_BLOB_STATE_DIRTY;
+-
+-	spdk_blob_sync_md(_blob, bs_clone_snapshot_origblob_cleanup, ctx);
+ }
+ 
+ /*
+@@ -12340,12 +12435,32 @@ spdk_blob_unfreeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void
+ 	return blob_freeze_pub(blob, false, cb_fn, cb_arg);
+ }
+ 
++static void blob_free_cluster_msg(void *arg);
++
++static void
++blob_free_cluster_synced(void *arg, int bserrno)
++{
++	if (bserrno != 0) {
++		blob_op_cluster_msg_cb(arg, bserrno);
++		return;
++	}
++	blob_free_cluster_msg(arg);
++}
++
+ static void
+ blob_free_cluster_msg(void *arg)
+ {
+ 	struct spdk_blob_cluster_op_ctx *ctx = arg;
+ 	uint32_t *extent_page;
+ 
++	if (ctx->blob->use_extent_table && ctx->blob->state == SPDK_BLOB_STATE_DIRTY) {
++		/* Evariops 0237: the root page on the device may be that of a blob without this parent, or
++		 * that is not thin, when the sync that was to change it, or to put it back, failed. The
++		 * cluster is not given up before it is the right one: that blob could not be read. */
++		blob_sync_md(ctx->blob, blob_free_cluster_synced, ctx);
++		return;
++	}
++
+ 	ctx->cluster = bs_lba_to_cluster(ctx->blob->bs, ctx->blob->active.clusters[ctx->cluster_num]);
+ 
+ 	/* There were concurrent unmaps to the same cluster, only release the cluster on the first one.

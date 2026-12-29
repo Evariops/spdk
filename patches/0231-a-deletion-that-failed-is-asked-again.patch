@@ -1,0 +1,477 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index bd02292..3292f10 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -2410,7 +2410,9 @@ blob_load_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	if (crc != page->crc) {
+ 		SPDK_ERRLOG("Metadata page %d crc mismatch for blobid 0x%" PRIx64 "\n",
+ 			    current_page, blob->id);
+-		blob_load_final(ctx, -EINVAL);
++		/* Evariops 0231: zeroes, by a deletion that was said to have failed */
++		blob_load_final(ctx, ctx->num_pages == 1 &&
++				spdk_mem_all_zero(page, sizeof(*page)) ? -ENODATA : -EINVAL);
+ 		return;
+ 	}
+ 
+@@ -2534,6 +2536,8 @@ struct spdk_blob_persist_ctx {
+ 	/* Evariops 0230: those of the root page */
+ 	uint64_t			num_clusters;
+ 	uint32_t			num_extent_pages;
++	/* Evariops 0231: it is a deletion, and the root page is no more */
++	bool				deleted;
+ 
+ 	spdk_bs_sequence_t		*seq;
+ 	spdk_bs_sequence_cpl		cb_fn;
+@@ -2619,6 +2623,7 @@ bs_super_validate(struct spdk_bs_super_block *super, struct spdk_blob_store *bs)
+ 
+ static void bs_mark_dirty(spdk_bs_sequence_t *seq, struct spdk_blob_store *bs,
+ 			  spdk_bs_sequence_cpl cb_fn, void *cb_arg);
++static void bs_blob_list_drop(struct spdk_blob_store *bs, spdk_blob_id blobid);
+ 
+ static void
+ blob_persist_complete_cb(void *arg)
+@@ -2642,6 +2647,15 @@ blob_persist_complete(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx *ctx
+ 	struct spdk_blob_persist_ctx	*next_persist, *tmp;
+ 	struct spdk_blob		*blob = ctx->blob;
+ 
++	if (bserrno != 0 && ctx->deleted) {
++		/* Evariops 0231: what it had is nobody's, and comes back with the next load. */
++		SPDK_ERRLOG("Blob 0x%" PRIx64 " is deleted, its space is out of use until the next load "
++			    "(%s)\n", blob->id, spdk_strerror(-bserrno));
++		blob->bs->replay_at_load = true;
++		seq->bserrno = 0;
++		bserrno = 0;
++	}
++
+ 	if (bserrno == 0) {
+ 		blob_mark_clean(blob);
+ 		/* Evariops 0230: it may have been resized since. */
+@@ -2896,19 +2910,6 @@ blob_persist_release_pages(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	blob_persist_clear_clusters(seq, ctx);
+ }
+ 
+-static void
+-blob_persist_zero_pages_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+-{
+-	struct spdk_blob_persist_ctx	*ctx = cb_arg;
+-
+-	if (bserrno == 0 && ctx->blob->active.num_pages == 0) {
+-		/* A delete: its root page was zeroed just now. */
+-		blob_persist_flush(seq, ctx, blob_persist_release_pages);
+-		return;
+-	}
+-	blob_persist_release_pages(seq, ctx, bserrno);
+-}
+-
+ static void
+ blob_persist_zero_pages(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+@@ -2925,7 +2926,7 @@ blob_persist_zero_pages(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 		return;
+ 	}
+ 
+-	batch = bs_sequence_to_batch(seq, blob_persist_zero_pages_cpl, ctx);
++	batch = bs_sequence_to_batch(seq, blob_persist_release_pages, ctx);
+ 
+ 	lba_count = bs_byte_to_lba(bs, bs->md_page_size);
+ 
+@@ -2939,18 +2940,47 @@ blob_persist_zero_pages(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 		bs_batch_write_zeroes_dev(batch, lba, lba_count);
+ 	}
+ 
+-	/* The first page will only be zeroed if this is a delete. */
+-	if (blob->active.num_pages == 0) {
+-		uint32_t page_num;
++	bs_batch_close(batch);
++}
+ 
+-		/* The first page in the metadata goes where the blobid indicates */
+-		page_num = bs_blobid_to_page(blob->id);
+-		lba = bs_md_page_to_lba(bs, page_num);
++/*
++ * Evariops 0231: a blob is deleted by the zeroes in its root page, durable before any other of its pages
++ * is zeroed. All at once, a power cut or an error left a root page whose chain was gone: a blob that did
++ * not open, could not be deleted, and kept its clusters for ever.
++ */
++static void
++blob_persist_root_gone(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_blob_persist_ctx	*ctx = cb_arg;
+ 
+-		bs_batch_write_zeroes_dev(batch, lba, lba_count);
++	if (bserrno == 0) {
++		ctx->deleted = true;
++		/* Before another blob can have its name, which is that of its root page. */
++		bs_blob_list_drop(ctx->blob->bs, ctx->blob->id);
+ 	}
++	blob_persist_zero_pages(seq, ctx, bserrno);
++}
+ 
+-	bs_batch_close(batch);
++static void
++blob_persist_root_zeroed(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_blob_persist_ctx	*ctx = cb_arg;
++
++	if (bserrno != 0) {
++		blob_persist_complete(seq, ctx, bserrno);
++		return;
++	}
++	blob_persist_flush(seq, ctx, blob_persist_root_gone);
++}
++
++static void
++blob_persist_zero_root(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx *ctx)
++{
++	struct spdk_blob_store *bs = ctx->blob->bs;
++
++	/* The first page in the metadata goes where the blobid indicates */
++	bs_sequence_write_zeroes_dev(seq, bs_md_page_to_lba(bs, bs_blobid_to_page(ctx->blob->id)),
++				     bs_byte_to_lba(bs, bs->md_page_size), blob_persist_root_zeroed, ctx);
+ }
+ 
+ static void
+@@ -3032,7 +3062,7 @@ blob_persist_write_page_root(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 
+ 	if (blob->active.num_pages == 0) {
+ 		/* Move on to the next step */
+-		blob_persist_zero_pages(seq, ctx, 0);
++		blob_persist_zero_root(seq, ctx);
+ 		return;
+ 	}
+ 
+@@ -3407,7 +3437,7 @@ blob_persist_start(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 		 * Immediately jump to the clean up routine. */
+ 		assert(blob->clean.num_pages > 0);
+ 		blob->state = SPDK_BLOB_STATE_CLEAN;
+-		blob_persist_zero_pages(seq, ctx, 0);
++		blob_persist_zero_root(seq, ctx);
+ 		return;
+ 
+ 	}
+@@ -4905,6 +4935,31 @@ bs_blob_list_remove(struct spdk_blob *blob)
+ 	snapshot_entry->clone_count--;
+ }
+ 
++/* Evariops 0231: a blob that is no more has no clone, and is the clone of none. */
++static void
++bs_blob_list_drop(struct spdk_blob_store *bs, spdk_blob_id blobid)
++{
++	struct spdk_blob_list *snapshot_entry, *clone_entry;
++
++	snapshot_entry = bs_get_snapshot_entry(bs, blobid);
++	if (snapshot_entry != NULL) {
++		assert(TAILQ_EMPTY(&snapshot_entry->clones));
++		TAILQ_REMOVE(&bs->snapshots, snapshot_entry, link);
++		free(snapshot_entry);
++	}
++
++	TAILQ_FOREACH(snapshot_entry, &bs->snapshots, link) {
++		TAILQ_FOREACH(clone_entry, &snapshot_entry->clones, link) {
++			if (clone_entry->id == blobid) {
++				TAILQ_REMOVE(&snapshot_entry->clones, clone_entry, link);
++				free(clone_entry);
++				snapshot_entry->clone_count--;
++				return;
++			}
++		}
++	}
++}
++
+ static int
+ bs_blob_list_free(struct spdk_blob_store *bs)
+ {
+@@ -9729,8 +9784,10 @@ bs_delete_persist_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 		/*
+ 		 * We already removed this blob from the blobstore tailq, so
+ 		 *  we need to free it here since this is the last reference
+-		 *  to it.
++		 *  to it. Evariops 0231: the device may have it still, so it is a blob, and a clone of
++		 *  its parent, until its deletion is asked again and succeeds.
+ 		 */
++		spdk_bit_array_set(blob->bs->used_blobids, bs_blobid_to_page(blob->id));
+ 		blob_free(blob);
+ 		bs_delete_close_cpl(seq, bserrno);
+ 		return;
+@@ -9747,6 +9804,8 @@ bs_delete_persist_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ }
+ 
+ struct delete_snapshot_ctx {
++	struct spdk_blob_store *bs;
++	spdk_blob_id blobid;
+ 	struct spdk_blob_list *parent_snapshot_entry;
+ 	struct spdk_blob *snapshot;
+ 	struct spdk_blob_md_page *page;
+@@ -9833,11 +9892,6 @@ delete_snapshot_unfreeze_cpl(void *cb_arg, int bserrno)
+ {
+ 	struct delete_snapshot_ctx *ctx = cb_arg;
+ 
+-	if (ctx->bserrno != 0) {
+-		delete_snapshot_cleanup_clone(ctx, 0);
+-		return;
+-	}
+-
+ 	ctx->clone->locked_operation_in_progress = false;
+ 	spdk_blob_close(ctx->clone, delete_blob_cleanup_finish, ctx);
+ }
+@@ -9914,18 +9968,11 @@ delete_snapshot_sync_snapshot_cpl(void *cb_arg, int bserrno)
+ 	struct spdk_blob_list *parent_snapshot_entry = NULL;
+ 	struct spdk_blob_list *snapshot_entry = NULL;
+ 	struct spdk_blob_list *clone_entry = NULL;
+-	struct spdk_blob_list *snapshot_clone_entry = NULL;
+ 
+ 	if (bserrno) {
+-		/* Evariops 0196: the clone is done with it all the same. The mark is on the device: what
+-		 * is left goes at the next load, or when its deletion is asked again. Until then there
+-		 * is nothing to write of it, and it closes. */
++		/* Evariops 0231: the clone is done with it all the same, and the mark is on the device: a
++		 * load removes it. Its root page is the next to go. */
+ 		SPDK_ERRLOG("Failed to sync MD on blob\n");
+-		ctx->bserrno = bserrno;
+-		ctx->snapshot->state = SPDK_BLOB_STATE_CLEAN;
+-		if (ctx->snapshot->back_bs_dev == NULL) {
+-			ctx->snapshot->back_bs_dev = bs_create_zeroes_dev();
+-		}
+ 	}
+ 
+ 	/* Get snapshot entry for the snapshot we want to remove */
+@@ -9947,23 +9994,13 @@ delete_snapshot_sync_snapshot_cpl(void *cb_arg, int bserrno)
+ 		free(clone_entry);
+ 		break;
+ 	default:
+-		/* This snapshot is at the same time a clone of another snapshot - we need to
+-		 * update parent snapshot (remove current clone, add new one inherited from
+-		 * the snapshot that is being removed) */
+-
+-		/* Get snapshot entry for parent snapshot and clone entry within that snapshot for
+-		 * snapshot that we are removing */
+-		blob_get_snapshot_and_clone_entries(ctx->snapshot, &parent_snapshot_entry,
+-						    &snapshot_clone_entry);
+-
+-		/* Switch clone entry in parent snapshot */
++		/* This snapshot is at the same time a clone of another snapshot, which gets the
++		 * clone inherited from the snapshot that is being removed. Evariops 0231: and has
++		 * both until that one is gone (blob_persist_root_gone()). */
++		parent_snapshot_entry = bs_get_snapshot_entry(ctx->snapshot->bs,
++						ctx->snapshot->parent_id);
+ 		TAILQ_INSERT_TAIL(&parent_snapshot_entry->clones, clone_entry, link);
+-		if (ctx->bserrno != 0) {
+-			parent_snapshot_entry->clone_count++;
+-			break;
+-		}
+-		TAILQ_REMOVE(&parent_snapshot_entry->clones, snapshot_clone_entry, link);
+-		free(snapshot_clone_entry);
++		parent_snapshot_entry->clone_count++;
+ 	}
+ 
+ 	/* Restore md_ro flags */
+@@ -10260,7 +10297,6 @@ static void
+ bs_delete_blob_finish(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ {
+ 	spdk_bs_sequence_t *seq = cb_arg;
+-	struct spdk_blob_list *snapshot_entry = NULL;
+ 	uint32_t page_num;
+ 
+ 	if (bserrno) {
+@@ -10269,13 +10305,6 @@ bs_delete_blob_finish(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 		return;
+ 	}
+ 
+-	/* Remove snapshot from the list */
+-	snapshot_entry = bs_get_snapshot_entry(blob->bs, blob->id);
+-	if (snapshot_entry != NULL) {
+-		TAILQ_REMOVE(&blob->bs->snapshots, snapshot_entry, link);
+-		free(snapshot_entry);
+-	}
+-
+ 	page_num = bs_blobid_to_page(blob->id);
+ 	spdk_bit_array_clear(blob->bs->used_blobids, page_num);
+ 	blob->state = SPDK_BLOB_STATE_DIRTY;
+@@ -10333,14 +10362,6 @@ bs_is_blob_deletable(struct spdk_blob *blob, bool *update_clone)
+ 	return 0;
+ }
+ 
+-static void
+-bs_delete_enomem_close_cpl(void *cb_arg, int bserrno)
+-{
+-	spdk_bs_sequence_t *seq = cb_arg;
+-
+-	bs_sequence_finish(seq, -ENOMEM);
+-}
+-
+ bool
+ spdk_blob_is_busy(struct spdk_blob *blob, bool clones_only)
+ {
+@@ -10371,29 +10392,30 @@ spdk_blob_is_busy(struct spdk_blob *blob, bool clones_only)
+ static void
+ bs_delete_open_cpl(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ {
+-	spdk_bs_sequence_t *seq = cb_arg;
+-	struct delete_snapshot_ctx *ctx;
++	struct delete_snapshot_ctx *ctx = cb_arg;
++	spdk_bs_sequence_t *seq = ctx->cb_arg;
+ 	bool update_clone = false;
+ 	const void *value;
+ 	size_t value_len;
+ 
+-	if (bserrno != 0) {
++	if (bserrno == -ENODATA) {
++		/* Evariops 0231: its deletion was said to have failed. The next load has its space. */
++		spdk_bit_array_clear(ctx->bs->used_blobids, bs_blobid_to_page(ctx->blobid));
++		bs_blob_list_drop(ctx->bs, ctx->blobid);
++		ctx->bs->replay_at_load = true;
++		bserrno = 0;
++		blob = NULL;
++	}
++	if (blob == NULL) {
++		free(ctx);
+ 		bs_sequence_finish(seq, bserrno);
+ 		return;
+ 	}
+ 
+ 	blob_verify_md_op(blob);
+ 
+-	ctx = calloc(1, sizeof(*ctx));
+-	if (ctx == NULL) {
+-		spdk_blob_close(blob, bs_delete_enomem_close_cpl, seq);
+-		return;
+-	}
+-
+ 	ctx->snapshot = blob;
+ 	ctx->snapshot_md_ro = blob->md_ro;
+-	ctx->cb_fn = bs_delete_blob_finish;
+-	ctx->cb_arg = seq;
+ 
+ 	/* Check if blob can be removed and if it is a snapshot with clone on top of it */
+ 	ctx->bserrno = bs_is_blob_deletable(blob, &update_clone);
+@@ -10436,7 +10458,6 @@ bs_delete_open_cpl(void *cb_arg, struct spdk_blob *blob, int bserrno)
+ 			bs_forget_snapshot_map(blob);
+ 			blob->bs->replay_at_load = true;
+ 		}
+-		bs_blob_list_remove(blob);
+ 		bs_delete_blob_finish(seq, blob, 0);
+ 		free(ctx);
+ 	}
+@@ -10447,23 +10468,33 @@ spdk_bs_delete_blob(struct spdk_blob_store *bs, spdk_blob_id blobid,
+ 		    spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+ 	struct spdk_bs_cpl	cpl;
+-	spdk_bs_sequence_t	*seq;
++	struct delete_snapshot_ctx *ctx;
+ 
+ 	SPDK_DEBUGLOG(blob, "Deleting blob 0x%" PRIx64 "\n", blobid);
+ 
+ 	assert(spdk_get_thread() == bs->md_thread);
+ 
++	ctx = calloc(1, sizeof(*ctx));
++	if (ctx == NULL) {
++		cb_fn(cb_arg, -ENOMEM);
++		return;
++	}
++
+ 	cpl.type = SPDK_BS_CPL_TYPE_BLOB_BASIC;
+ 	cpl.u.blob_basic.cb_fn = cb_fn;
+ 	cpl.u.blob_basic.cb_arg = cb_arg;
+ 
+-	seq = bs_sequence_start_bs(bs->md_channel, &cpl);
+-	if (!seq) {
++	ctx->bs = bs;
++	ctx->blobid = blobid;
++	ctx->cb_fn = bs_delete_blob_finish;
++	ctx->cb_arg = bs_sequence_start_bs(bs->md_channel, &cpl);
++	if (ctx->cb_arg == NULL) {
++		free(ctx);
+ 		cb_fn(cb_arg, -ENOMEM);
+ 		return;
+ 	}
+ 
+-	spdk_bs_open_blob(bs, blobid, bs_delete_open_cpl, seq);
++	spdk_bs_open_blob(bs, blobid, bs_delete_open_cpl, ctx);
+ }
+ 
+ /* END spdk_bs_delete_blob */
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 09d786c..813debe 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -13244,6 +13244,72 @@ blob_extent_page_of_another_size_is_put_right(void)
+ 	g_bs = bs;
+ }
+ 
++/* Evariops 0231: a deletion fails at each of its I/Os in turn. The volume is there, a clone of its
++ * snapshot, or it is not; asked again, its deletion succeeds and nothing of it is left. */
++static void
++blob_delete_is_asked_again(void)
++{
++	struct spdk_power_failure_thresholds thresholds = {};
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	spdk_blob_id snapshotid, cloneid;
++	uint8_t value[3000] = {};
++	uint32_t num_failed = 0;
++	uint64_t free_clusters;
++	size_t count = 1;
++	bool failed;
++
++	ut_spdk_blob_opts_init(&opts);
++	opts.num_clusters = 4;
++	opts.thin_provision = true;
++	blob = ut_blob_create_and_open(bs, &opts);
++	snapshotid = ut_snapshot(blob);
++	free_clusters = spdk_bs_free_cluster_count(bs);
++
++	for (thresholds.general_threshold = 1, failed = true; failed; thresholds.general_threshold++) {
++		struct spdk_blob *clone;
++
++		spdk_bs_create_clone(bs, snapshotid, NULL, blob_op_with_id_complete, NULL);
++		poll_threads();
++		SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
++		cloneid = g_blobid;
++		spdk_bs_open_blob(bs, cloneid, blob_op_with_handle_complete, NULL);
++		poll_threads();
++		SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
++		clone = g_blob;
++		CU_ASSERT(ut_io(clone, SPDK_BLOB_WRITE, 0, 1, 'c') == 0);
++		CU_ASSERT(spdk_blob_set_xattr(clone, "one", value, sizeof(value)) == 0);
++		CU_ASSERT(spdk_blob_set_xattr(clone, "two", value, sizeof(value)) == 0);
++		ut_close(clone);
++
++		dev_set_power_failure_thresholds(thresholds);
++		spdk_bs_delete_blob(bs, cloneid, blob_op_complete, NULL);
++		poll_threads();
++		failed = g_power_failure_rc != 0;
++		dev_reset_power_failure_event();
++		if (g_bserrno != 0) {
++			num_failed++;
++			CU_ASSERT(failed && g_bserrno == -EIO);
++			CU_ASSERT(spdk_blob_get_clones(bs, snapshotid, NULL, &count) == -ENOMEM && count == 2);
++			spdk_bs_delete_blob(bs, snapshotid, blob_op_complete, NULL);
++			poll_threads();
++			CU_ASSERT(g_bserrno == -EBUSY);
++			ut_delete(bs, cloneid);
++		}
++		spdk_bs_open_blob(bs, cloneid, blob_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == -ENOENT);
++		CU_ASSERT(spdk_blob_get_clones(bs, snapshotid, NULL, &count) == -ENOMEM && count == 1);
++	}
++	CU_ASSERT(num_failed > 0);
++
++	ut_store_restart(&bs, blob, true);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++	ut_delete(bs, snapshotid);
++	g_bs = bs;
++}
++
+ static void
+ suite_bs_setup(void)
+ {
+@@ -13574,6 +13640,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_resized_chain_outlives_its_snapshots);
+ 		CU_ADD_TEST(suite_bs, blob_resized_clone_without_metadata_page);
+ 		CU_ADD_TEST(suite_bs, blob_extent_page_of_another_size_is_put_right);
++		CU_ADD_TEST(suite_bs, blob_delete_is_asked_again);
+ 		CU_ADD_TEST(suite, blob_esnap_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_shallow_copy);
+ 		CU_ADD_TEST(suite_bs, blob_busy_during_a_copy);

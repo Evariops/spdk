@@ -1,0 +1,869 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 44d175a..bd02292 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -1251,6 +1251,26 @@ blob_deserialize_xattr(struct spdk_blob *blob,
+ }
+ 
+ 
++/*
++ * Evariops 0230: an extent page has not the number of clusters that the extent table gives it. The table
++ * is right. Longer, the page is that of a resize that was cut short, and what it has more is nobody's.
++ * Shorter, a target before 0230 wrote it. It was a smaller snapshot's, and went to its clone as it was:
++ * what it lacks was never allocated. Or the blob was being shrunk, and what it lacks was given up.
++ */
++static void
++blob_extent_page_resized(struct spdk_blob *blob, uint64_t page_clusters, uint64_t num_clusters)
++{
++	SPDK_WARNLOG("Blob 0x%" PRIx64 ": the extent page of cluster %" PRIu64 " has %" PRIu64 " clusters, "
++		     "of %" PRIu64 "\n", blob->id, blob->active.num_clusters, page_clusters, num_clusters);
++	if (!blob->extents_resized) {
++		blob->extents_resized = true;
++		blob->first_resized_extent = bs_cluster_to_extent_table_id(blob->active.num_clusters);
++	}
++	if (page_clusters < num_clusters) {
++		blob->invalid_flags |= SPDK_BLOB_THIN_PROV;
++	}
++}
++
+ static int
+ blob_parse_page(const struct spdk_blob_md_page *page, struct spdk_blob *blob)
+ {
+@@ -1414,7 +1434,7 @@ blob_parse_page(const struct spdk_blob_md_page *page, struct spdk_blob *blob)
+ 		} else if (desc->type == SPDK_MD_DESCRIPTOR_TYPE_EXTENT_PAGE) {
+ 			struct spdk_blob_md_descriptor_extent_page	*desc_extent;
+ 			unsigned int					i;
+-			unsigned int					cluster_count = 0;
++			unsigned int					cluster_count, page_clusters;
+ 			size_t						cluster_idx_length;
+ 
+ 			if (blob->extent_rle_found) {
+@@ -1431,16 +1451,25 @@ blob_parse_page(const struct spdk_blob_md_page *page, struct spdk_blob *blob)
+ 				return -EINVAL;
+ 			}
+ 
+-			for (i = 0; i < cluster_idx_length / sizeof(desc_extent->cluster_idx[0]); i++) {
++			/*
++			 * Evariops 0230: the table tells the size of the blob, whatever the page holds.
++			 */
++			page_clusters = cluster_idx_length / sizeof(desc_extent->cluster_idx[0]);
++			cluster_count = spdk_min(blob->remaining_clusters_in_et, SPDK_EXTENTS_PER_EP);
++			if (page_clusters != cluster_count) {
++				blob_extent_page_resized(blob, page_clusters, cluster_count);
++			}
++			page_clusters = spdk_min(page_clusters, cluster_count);
++
++			for (i = 0; i < page_clusters; i++) {
+ 				if (desc_extent->cluster_idx[i] != 0) {
+ 					if (!spdk_bit_pool_is_allocated(blob->bs->used_clusters, desc_extent->cluster_idx[i])) {
+ 						return -EINVAL;
+ 					}
+ 				}
+-				cluster_count++;
+ 			}
+ 
+-			if (cluster_count == 0) {
++			if (page_clusters == 0) {
+ 				return -EINVAL;
+ 			}
+ 
+@@ -1459,8 +1488,8 @@ blob_parse_page(const struct spdk_blob_md_page *page, struct spdk_blob *blob)
+ 			blob->active.clusters = tmp;
+ 			blob->active.cluster_array_size = (cluster_count + blob->active.num_clusters);
+ 
+-			for (i = 0; i < cluster_idx_length / sizeof(desc_extent->cluster_idx[0]); i++) {
+-				if (desc_extent->cluster_idx[i] != 0) {
++			for (i = 0; i < cluster_count; i++) {
++				if (i < page_clusters && desc_extent->cluster_idx[i] != 0) {
+ 					blob->active.clusters[blob->active.num_clusters++] = bs_cluster_to_lba(blob->bs,
+ 							desc_extent->cluster_idx[i]);
+ 					blob->active.num_allocated_clusters++;
+@@ -1861,6 +1890,11 @@ blob_serialize_extent_page(const struct spdk_blob *blob,
+ 	uint64_t i, extent_idx;
+ 	uint64_t lba, lba_per_cluster;
+ 	uint64_t start_cluster_idx = (cluster / SPDK_EXTENTS_PER_EP) * SPDK_EXTENTS_PER_EP;
++	uint64_t num_clusters;
++
++	/* Evariops 0230: what a shrink drops is the blob's until its root page says so. */
++	num_clusters = spdk_max(blob->active.num_clusters,
++				spdk_min(blob->clean.num_clusters, blob->active.cluster_array_size));
+ 
+ 	desc_extent = (struct spdk_blob_md_descriptor_extent_page *) page->descriptors;
+ 	desc_extent->type = SPDK_MD_DESCRIPTOR_TYPE_EXTENT_PAGE;
+@@ -1869,7 +1903,7 @@ blob_serialize_extent_page(const struct spdk_blob *blob,
+ 
+ 	desc_extent->start_cluster_idx = start_cluster_idx;
+ 	extent_idx = 0;
+-	for (i = start_cluster_idx; i < blob->active.num_clusters; i++) {
++	for (i = start_cluster_idx; i < num_clusters; i++) {
+ 		lba = blob->active.clusters[i];
+ 		desc_extent->cluster_idx[extent_idx++] = lba / lba_per_cluster;
+ 		if (extent_idx >= SPDK_EXTENTS_PER_EP) {
+@@ -2092,6 +2126,23 @@ blob_md_page_calc_crc(void *page)
+ 
+ }
+ 
++/*
++ * Evariops 0230: written again as they should be, as after a resize, when the blob opens: an older
++ * target reads them no better than before. Not those of a blob of a later version, nor of a snapshot
++ * whose creation or deletion was cut short: its clone may have the same page, and more in it.
++ */
++static bool
++blob_can_write_resized_extents(struct spdk_blob *blob)
++{
++	const void *value;
++	size_t len;
++
++	return (blob->data_ro_flags & ~SPDK_BLOB_DATA_RO_FLAGS_MASK) == 0 &&
++	       (blob->md_ro_flags & ~SPDK_BLOB_MD_RO_FLAGS_MASK) == 0 &&
++	       blob_get_xattr_value(blob, SNAPSHOT_PENDING_REMOVAL, &value, &len, true) != 0 &&
++	       blob_get_xattr_value(blob, SNAPSHOT_IN_PROGRESS, &value, &len, true) != 0;
++}
++
+ static void
+ blob_load_final(struct spdk_blob_load_ctx *ctx, int bserrno)
+ {
+@@ -2111,6 +2162,11 @@ blob_load_final(struct spdk_blob_load_ctx *ctx, int bserrno)
+ 		if (stale && !blob->md_ro) {
+ 			blob->state = SPDK_BLOB_STATE_DIRTY;
+ 		}
++		if (blob->extents_resized && blob_can_write_resized_extents(blob)) {
++			blob->clean.num_clusters = blob->first_resized_extent * SPDK_EXTENTS_PER_EP;
++			blob->clean.num_extent_pages = blob->first_resized_extent + 1;
++			blob->state = SPDK_BLOB_STATE_DIRTY;
++		}
+ 	}
+ 
+ 	ctx->cb_fn(ctx->seq, ctx->cb_arg, bserrno);
+@@ -2475,6 +2531,9 @@ struct spdk_blob_persist_ctx {
+ 	uint32_t			next_extent_page;
+ 	struct spdk_blob_md_page	*extent_page;
+ 	struct spdk_blob_write_extent_page_ctx extent_write;
++	/* Evariops 0230: those of the root page */
++	uint64_t			num_clusters;
++	uint32_t			num_extent_pages;
+ 
+ 	spdk_bs_sequence_t		*seq;
+ 	spdk_bs_sequence_cpl		cb_fn;
+@@ -2575,6 +2634,7 @@ blob_persist_complete_cb(void *arg)
+ }
+ 
+ static void blob_persist_start(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno);
++static void blob_extent_page_write(struct spdk_blob_write_extent_page_ctx *ctx);
+ 
+ static void
+ blob_persist_complete(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx *ctx, int bserrno)
+@@ -2584,6 +2644,9 @@ blob_persist_complete(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx *ctx
+ 
+ 	if (bserrno == 0) {
+ 		blob_mark_clean(blob);
++		/* Evariops 0230: it may have been resized since. */
++		blob->clean.num_clusters = ctx->num_clusters;
++		blob->clean.num_extent_pages = ctx->num_extent_pages;
+ 	} else {
+ 		/* Evariops 0091: what is on the device is not what is in memory, the next sync writes. */
+ 		blob->state = SPDK_BLOB_STATE_DIRTY;
+@@ -2890,6 +2953,56 @@ blob_persist_zero_pages(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	bs_batch_close(batch);
+ }
+ 
++static void
++blob_persist_shrunk_extent_written(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_blob_persist_ctx	*ctx = cb_arg;
++
++	spdk_free(ctx->extent_page);
++	ctx->extent_page = NULL;
++	blob_persist_zero_pages(seq, ctx, bserrno);
++}
++
++/*
++ * Evariops 0230: the blob has the size of its root page. When it is smaller than it was, its last
++ * extent page is written after that: before, and with the power gone in between, the blob had its former
++ * size and not the clusters it was to drop, or did not open.
++ */
++static void
++blob_persist_root_durable(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_blob_persist_ctx	*ctx = cb_arg;
++	struct spdk_blob		*blob = ctx->blob;
++	uint32_t			extent = ctx->num_extent_pages - 1;
++
++	if (bserrno != 0) {
++		blob_persist_complete(seq, ctx, bserrno);
++		return;
++	}
++
++	blob->clean.num_clusters = ctx->num_clusters;
++	blob->clean.num_extent_pages = ctx->num_extent_pages;
++	if (!blob->use_extent_table || blob->active.num_clusters >= blob->active.cluster_array_size ||
++	    ctx->num_extent_pages == 0 || extent >= blob->active.num_extent_pages ||
++	    blob->active.extent_pages[extent] == 0) {
++		blob_persist_zero_pages(seq, ctx, 0);
++		return;
++	}
++
++	ctx->extent_page = spdk_malloc(blob->bs->md_page_size, 0, NULL, SPDK_ENV_NUMA_ID_ANY,
++				       SPDK_MALLOC_DMA);
++	if (ctx->extent_page == NULL) {
++		blob_persist_complete(seq, ctx, -ENOMEM);
++		return;
++	}
++	ctx->extent_write = (struct spdk_blob_write_extent_page_ctx) {
++		.blob = blob, .seq = seq, .extent = blob->active.extent_pages[extent],
++		.cluster_num = (uint64_t)extent * SPDK_EXTENTS_PER_EP, .page = ctx->extent_page,
++		.cb_fn = blob_persist_shrunk_extent_written, .cb_arg = ctx,
++	};
++	blob_extent_page_write(&ctx->extent_write);
++}
++
+ static void
+ blob_persist_root_written(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+@@ -2899,7 +3012,7 @@ blob_persist_root_written(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 		blob_persist_complete(seq, ctx, bserrno);
+ 		return;
+ 	}
+-	blob_persist_flush(seq, ctx, blob_persist_zero_pages);
++	blob_persist_flush(seq, ctx, blob_persist_root_durable);
+ }
+ 
+ static void
+@@ -3117,6 +3230,8 @@ blob_persist_generate_new_md(struct spdk_blob_persist_ctx *ctx)
+ 
+ 	/* Generate the new metadata */
+ 	blob_lost_persist_begin(blob);	/* Evariops 0092 */
++	ctx->num_clusters = blob->active.num_clusters;
++	ctx->num_extent_pages = blob->active.num_extent_pages;
+ 	rc = blob_serialize(blob, &ctx->pages, &blob->active.num_pages);
+ 	if (rc < 0) {
+ 		blob_persist_complete(seq, ctx, rc);
+@@ -3301,12 +3416,8 @@ blob_persist_start(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 		/* Blob was resized up */
+ 		assert(blob->clean.num_extent_pages <= blob->active.num_extent_pages);
+ 		ctx->next_extent_page = spdk_max(1, blob->clean.num_extent_pages) - 1;
+-	} else if (blob->active.num_clusters < blob->active.cluster_array_size) {
+-		/* Blob was resized down */
+-		assert(blob->clean.num_extent_pages >= blob->active.num_extent_pages);
+-		ctx->next_extent_page = spdk_max(1, blob->active.num_extent_pages) - 1;
+ 	} else {
+-		/* No change in size occurred */
++		/* No change in size occurred, or it was resized down (see blob_persist_root_durable()) */
+ 		blob_persist_generate_new_md(ctx);
+ 		return;
+ 	}
+@@ -4933,6 +5044,7 @@ struct spdk_bs_load_ctx {
+ 	uint64_t			num_extent_pages;
+ 	uint32_t			*extent_page_num;
+ 	struct spdk_blob_md_page	*extent_pages;
++	uint64_t			num_clusters;	/* Evariops 0230: of the blob of these pages */
+ 	struct spdk_bit_array		*used_clusters;
+ 
+ 	spdk_bs_sequence_t			*seq;
+@@ -5762,9 +5874,11 @@ bs_load_replay_md_parse_page(struct spdk_bs_load_ctx *ctx, struct spdk_blob_md_p
+ 				cluster_idx = desc_extent->cluster_idx[i];
+ 				/*
+ 				 * cluster_idx = 0 means an unallocated cluster - don't mark that
+-				 * in the used cluster map.
++				 * in the used cluster map. Evariops 0230: nor what is past the end of
++				 * the blob (blob_extent_page_resized()).
+ 				 */
+-				if (cluster_idx != 0) {
++				if (cluster_idx != 0 &&
++				    desc_extent->start_cluster_idx + i < ctx->num_clusters) {
+ 					bs_load_replay_cluster(ctx, cluster_idx);
+ 				}
+ 				cluster_count++;
+@@ -5793,6 +5907,7 @@ bs_load_replay_md_parse_page(struct spdk_bs_load_ctx *ctx, struct spdk_blob_md_p
+ 			    (extent_pages_length % sizeof(desc_extent_table->extent_page[0]) != 0)) {
+ 				return -EINVAL;
+ 			}
++			ctx->num_clusters = desc_extent_table->num_clusters;
+ 
+ 			for (i = 0; i < extent_pages_length / sizeof(desc_extent_table->extent_page[0]); i++) {
+ 				if (desc_extent_table->extent_page[i].page_idx != 0) {
+@@ -9645,6 +9760,9 @@ struct delete_snapshot_ctx {
+ 	/* Evariops 0196 */
+ 	struct blob_kept_parent clone_parent;
+ 	struct blob_give_back give_back;
++	/* Evariops 0230: the one extent page that the clone may need of its own, 0 for none */
++	uint32_t new_extent_page;
++	uint64_t new_extent;
+ };
+ 
+ static void
+@@ -9772,6 +9890,15 @@ delete_snapshot_undo(struct delete_snapshot_ctx *ctx, int bserrno, bool root_wri
+ 		}
+ 		blob_parent_restore(clone, &ctx->clone_parent);
+ 	}
++	if (ctx->new_extent_page != 0) {
++		clone->active.extent_pages[ctx->new_extent] = 0;
++		if (!root_written) {
++			spdk_spin_lock(&clone->bs->used_lock);
++			bs_release_md_page(clone->bs, ctx->new_extent_page);
++			spdk_spin_unlock(&clone->bs->used_lock);
++		}
++		/* else its root page may name it, until the next load */
++	}
+ 	ctx->give_back = (struct blob_give_back) {
+ 		.clone = clone, .snapshot = ctx->snapshot, .page = ctx->page,
+ 		.num_written = ctx->next_extent_page,
+@@ -9891,6 +10018,29 @@ delete_snapshot_sync_clone_cpl(void *cb_arg, int bserrno)
+ 	spdk_blob_sync_md(ctx->snapshot, delete_snapshot_sync_snapshot_cpl, ctx);
+ }
+ 
++/* The clusters that the blob has in one of its extent pages. */
++static uint64_t
++blob_extent_size(struct spdk_blob *blob, uint64_t extent)
++{
++	return spdk_min(blob->active.num_clusters - extent * SPDK_EXTENTS_PER_EP, SPDK_EXTENTS_PER_EP);
++}
++
++/* 0 when there is none left. */
++static uint32_t
++bs_allocate_extent_page(struct spdk_blob_store *bs)
++{
++	uint32_t page;
++
++	spdk_spin_lock(&bs->used_lock);
++	page = spdk_bit_array_find_first_clear(bs->used_md_pages, 1);
++	if (page != UINT32_MAX) {
++		bs_claim_md_page(bs, page);
++	}
++	spdk_spin_unlock(&bs->used_lock);
++
++	return page != UINT32_MAX ? page : 0;
++}
++
+ static void
+ delete_snapshot_update_extent_pages_cpl(struct delete_snapshot_ctx *ctx)
+ {
+@@ -9949,11 +10099,23 @@ delete_snapshot_update_extent_pages(void *cb_arg, int bserrno)
+ 		}
+ 
+ 		extent_page = &ctx->clone->active.extent_pages[i];
+-		if (*extent_page == 0) {
++		if (*extent_page == 0 && blob_extent_size(ctx->clone, i) == blob_extent_size(ctx->snapshot, i)) {
+ 			/* Copy extent page from snapshot when clone did not have a matching one */
+ 			*extent_page = ctx->snapshot->active.extent_pages[i];
+ 			continue;
+ 		}
++		if (*extent_page == 0) {
++			/* Evariops 0230: resized since the snapshot, the clone has not as many clusters
++			 * there. Only the last extent page of the smaller of the two is so. */
++			assert(ctx->new_extent_page == 0);
++			ctx->new_extent_page = bs_allocate_extent_page(ctx->clone->bs);
++			if (ctx->new_extent_page == 0) {
++				delete_snapshot_undo(ctx, -ENOSPC, false);
++				return;
++			}
++			ctx->new_extent = i;
++			*extent_page = ctx->new_extent_page;
++		}
+ 
+ 		/* Clone and snapshot both contain partially filled matching extent pages.
+ 		 * Update the clone extent page in place with cluster map containing the mix of both. */
+@@ -10309,15 +10471,21 @@ spdk_bs_delete_blob(struct spdk_blob_store *bs, spdk_blob_id blobid,
+ /* START spdk_bs_open_blob */
+ 
+ /* Evariops 0092: the load found clusters listed as lost that are not (blob_load_final). Taken off
+- * the list on the device before one of them can be allocated to this blob again. */
++ * the list on the device before one of them can be allocated to this blob again. 0230: or extent pages
++ * of another size than the blob's. */
+ static void
+ bs_open_blob_synced(void *cb_arg, int bserrno)
+ {
+ 	spdk_bs_sequence_t *seq = cb_arg;
++	struct spdk_blob *blob = seq->cpl.u.blob_handle.blob;
+ 
+ 	if (bserrno != 0) {
+-		SPDK_ERRLOG("Blob 0x%" PRIx64 ": its list of lost clusters could not be updated: %s\n",
+-			    seq->cpl.u.blob_handle.blob->id, spdk_strerror(-bserrno));
++		SPDK_ERRLOG("Blob 0x%" PRIx64 ": its metadata could not be put right: %s\n", blob->id,
++			    spdk_strerror(-bserrno));
++		if (blob->md_ro) {
++			/* Evariops 0230: nothing else is written of it, the next load tries again. */
++			blob->state = SPDK_BLOB_STATE_CLEAN;
++		}
+ 	}
+ 	bs_sequence_finish(seq, 0);
+ }
+diff --git a/lib/blob/blobstore.h b/lib/blob/blobstore.h
+index 6512d77..ace84d4 100644
+--- a/lib/blob/blobstore.h
++++ b/lib/blob/blobstore.h
+@@ -186,6 +186,10 @@ struct spdk_blob {
+ 	/* Number of data clusters retrieved from extent table,
+ 	 * that many have to be read from extent pages. */
+ 	uint64_t	remaining_clusters_in_et;
++
++	/* Evariops 0230: the load found an extent page of another size, this one and maybe others */
++	bool		extents_resized;
++	uint64_t	first_resized_extent;
+ };
+ 
+ struct spdk_blob_store {
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index f6edd8d..09d786c 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -12802,6 +12802,448 @@ blob_set_external_parent(void)
+ 	CU_ASSERT(g_bserrno == 0);
+ }
+ 
++/* ── Volumes resized between two snapshots (Evariops 0230) ───────── */
++
++static void
++ut_resize(struct spdk_blob *blob, uint64_t num_clusters)
++{
++	g_bserrno = 1;
++	spdk_blob_resize(blob, num_clusters, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	g_bserrno = 1;
++	spdk_blob_sync_md(blob, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++}
++
++static void
++ut_close(struct spdk_blob *blob)
++{
++	g_bserrno = 1;
++	spdk_blob_close(blob, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++}
++
++static spdk_blob_id
++ut_snapshot(struct spdk_blob *blob)
++{
++	g_bserrno = 1;
++	spdk_bs_create_snapshot(blob->bs, blob->id, NULL, blob_op_with_id_complete, NULL);
++	poll_threads();
++	SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
++	return g_blobid;
++}
++
++static void
++ut_delete(struct spdk_blob_store *bs, spdk_blob_id blobid)
++{
++	g_bserrno = 1;
++	spdk_bs_delete_blob(bs, blobid, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++}
++
++#define UT_MAX_CLUSTERS	2560
++
++/* What a volume has in the first block of each of its clusters, 0 for nothing */
++struct ut_content {
++	uint64_t	num_clusters;
++	char		has[UT_MAX_CLUSTERS];
++};
++
++static void
++ut_content_resize(struct spdk_blob *blob, struct ut_content *content, uint64_t num_clusters)
++{
++	ut_resize(blob, num_clusters);
++	if (num_clusters < content->num_clusters) {
++		memset(&content->has[num_clusters], 0, content->num_clusters - num_clusters);
++	}
++	content->num_clusters = num_clusters;
++}
++
++static void
++ut_content_write(struct spdk_blob *blob, struct ut_content *content, uint64_t cluster, char c)
++{
++	if (cluster >= content->num_clusters) {
++		return;
++	}
++	CU_ASSERT(ut_io(blob, SPDK_BLOB_WRITE, cluster * blob->bs->io_units_per_cluster, 1, c) == 0);
++	content->has[cluster] = c;
++}
++
++static struct spdk_blob_md_page *
++ut_md_page(struct spdk_blob_store *bs, uint32_t page)
++{
++	return (void *)&g_dev_buffer[bs_md_page_to_lba(bs, page) * DEV_BUFFER_BLOCKLEN];
++}
++
++static uint32_t
++ut_extent_page_clusters(struct spdk_blob_md_page *page)
++{
++	struct spdk_blob_md_descriptor_extent_page *desc = (void *)page->descriptors;
++
++	return (desc->length - sizeof(desc->start_cluster_idx)) / sizeof(desc->cluster_idx[0]);
++}
++
++/* Read, and read again from the device by whatever target comes next. */
++static void
++ut_content_check(struct spdk_blob *blob, const struct ut_content *content)
++{
++	uint64_t i, num_other = 0;
++
++	CU_ASSERT(spdk_blob_get_num_clusters(blob) == content->num_clusters);
++	for (i = 0; i < spdk_min(spdk_blob_get_num_clusters(blob), content->num_clusters); i++) {
++		/* those that have nothing, but at the ends of the extent pages, are all alike */
++		if (content->has[i] == 0 && blob->active.clusters[i] == 0 &&
++		    (i + 1) % SPDK_EXTENTS_PER_EP > 2) {
++			continue;
++		}
++		num_other += ut_io(blob, SPDK_BLOB_READ, i * blob->bs->io_units_per_cluster, 1,
++				   content->has[i]) != 0;
++	}
++	CU_ASSERT(num_other == 0);
++	for (i = 0; blob->use_extent_table && i < blob->active.num_extent_pages; i++) {
++		if (blob->active.extent_pages[i] != 0) {
++			CU_ASSERT(ut_extent_page_clusters(ut_md_page(blob->bs, blob->active.extent_pages[i])) ==
++				  spdk_min(content->num_clusters - i * SPDK_EXTENTS_PER_EP, SPDK_EXTENTS_PER_EP));
++		}
++	}
++}
++
++/* The target stops, or is killed: the device is then as it was before the volume closed. */
++static void
++ut_store_restart(struct spdk_blob_store **bs, struct spdk_blob *blob, bool clean)
++{
++	uint8_t *killed = clean ? NULL : malloc(DEV_BUFFER_SIZE);
++
++	if (!clean) {
++		SPDK_CU_ASSERT_FATAL(killed != NULL);
++		memcpy(killed, g_dev_buffer, DEV_BUFFER_SIZE);
++	}
++	ut_close(blob);
++	spdk_bs_unload(*bs, bs_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	if (!clean) {
++		memcpy(g_dev_buffer, killed, DEV_BUFFER_SIZE);
++		free(killed);
++	}
++	g_bs = NULL;
++	spdk_bs_load(init_dev(), NULL, bs_op_with_handle_complete, NULL);
++	poll_threads();
++	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_bs != NULL);
++	*bs = g_bs;
++}
++
++struct ut_resized {
++	uint64_t	from, to;
++	/* Clusters written once the volume is resized, 0 for none */
++	uint64_t	touch[2];
++	bool		after_deletion;	/* and once the snapshot is gone */
++	bool		restored;	/* a volume made from the snapshot, whose own is gone */
++	bool		clean;
++};
++
++/* A volume with a snapshot is resized; the snapshot is deleted. The volume is the same after that, and
++ * after a restart: it had the size of the snapshot, or did not open. */
++static void
++ut_resized_clone_outlives_its_snapshot(const struct ut_resized *t)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct ut_content content = { .num_clusters = t->from };
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	spdk_blob_id id, snapshot;
++	unsigned int failures = CU_get_number_of_failures();
++	uint64_t num_free = spdk_bs_free_cluster_count(bs), num_pages;
++	uint32_t i;
++
++	num_pages = spdk_bit_array_count_set(bs->used_md_pages);
++	ut_spdk_blob_opts_init(&opts);
++	opts.thin_provision = true;
++	opts.num_clusters = t->from;
++	blob = ut_blob_create_and_open(bs, &opts);
++	ut_content_write(blob, &content, 1, 'a');
++	ut_content_write(blob, &content, t->from - 1, 'z');
++	snapshot = ut_snapshot(blob);
++	if (t->restored) {
++		g_bserrno = 1;
++		spdk_bs_create_clone(bs, snapshot, NULL, blob_op_with_id_complete, NULL);
++		poll_threads();
++		SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
++		id = g_blobid;
++		ut_blob_close_and_delete(bs, blob);
++		blob = ut_blob_reopen(bs, id);
++	}
++	id = blob->id;
++
++	ut_content_resize(blob, &content, t->to);
++	for (i = 0; !t->after_deletion && i < 2 && t->touch[i] != 0; i++) {
++		ut_content_write(blob, &content, t->touch[i], 't');
++	}
++	ut_delete(bs, snapshot);
++	for (i = 0; t->after_deletion && i < 2 && t->touch[i] != 0; i++) {
++		ut_content_write(blob, &content, t->touch[i], 't');
++	}
++	ut_content_check(blob, &content);
++
++	ut_store_restart(&bs, blob, t->clean);
++	g_blob = NULL;
++	spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	if (g_bserrno == 0) {
++		blob = g_blob;
++		ut_content_check(blob, &content);
++		CU_ASSERT(num_free - spdk_bs_free_cluster_count(bs) == blob->active.num_allocated_clusters);
++		ut_blob_close_and_delete(bs, blob);
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == num_free);
++		CU_ASSERT(spdk_bit_array_count_set(bs->used_md_pages) == num_pages);
++	}
++	if (CU_get_number_of_failures() != failures) {
++		printf("\n  %" PRIu64 " -> %" PRIu64 " clusters, %" PRIu64 " and %" PRIu64 " written %s the "
++		       "deletion%s, %s stop", t->from, t->to, t->touch[0], t->touch[1],
++		       t->after_deletion ? "after" : "before", t->restored ? ", restored" : "",
++		       t->clean ? "clean" : "dirty");
++	}
++}
++
++static void
++blob_resized_clone_outlives_its_snapshot(void)
++{
++	/* the last is that of a volume of 1 GiB grown to 2, under a raid, with clusters of 1 MiB */
++	static const uint64_t sizes[][2] = {
++		{ 10, 10 }, { 10, 50 }, { 10, 512 }, { 10, 700 }, { 512, 513 }, { 512, 1024 },
++		{ 600, 1024 }, { 600, 1700 }, { 50, 10 }, { 700, 10 }, { 700, 512 }, { 700, 600 },
++		{ 1700, 600 }, { 1025, 2049 },
++	};
++	struct ut_resized t;
++	uint32_t i, j;
++
++	for (i = 0; i < SPDK_COUNTOF(sizes); i++) {
++		/* where the smaller of the two ends, further, both, neither */
++		uint64_t end = spdk_min(sizes[i][0], sizes[i][1]) - 2;
++		uint64_t further = spdk_min(end + SPDK_EXTENTS_PER_EP, sizes[i][1] - 1);
++		uint64_t touch[][2] = { { 0, 0 }, { end, 0 }, { further, 0 }, { further, end } };
++
++		for (j = 0; j < SPDK_COUNTOF(touch) * 8; j++) {
++			t = (struct ut_resized) {
++				.from = sizes[i][0], .to = sizes[i][1],
++				.touch = { touch[j / 8][0], touch[j / 8][1] },
++				.after_deletion = (j & 1) != 0, .restored = (j & 2) != 0, .clean = (j & 4) != 0,
++			};
++			ut_resized_clone_outlives_its_snapshot(&t);
++		}
++	}
++}
++
++/* A volume resized after each of its snapshots, which go in several orders. */
++static void
++ut_resized_chain_outlives_its_snapshots(const uint64_t *sizes)
++{
++	static const uint32_t orders[][4] = {
++		{ 0, 1, 2, 3 }, { 3, 2, 1, 0 }, { 1, 3, 0, 2 }, { 2, 0, 3, 1 }, { 0, 2, 1, 3 }, { 3, 0, 2, 1 },
++	};
++	struct ut_content content, taken[4];
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob, *snapshot;
++	spdk_blob_id id, snapshots[4];
++	uint32_t i, j, k;
++
++	for (i = 0; i < SPDK_COUNTOF(orders) * 2; i++) {
++		content = (struct ut_content) { .num_clusters = sizes[0] };
++		ut_spdk_blob_opts_init(&opts);
++		opts.thin_provision = true;
++		opts.num_clusters = sizes[0];
++		blob = ut_blob_create_and_open(bs, &opts);
++		id = blob->id;
++		for (j = 0; j < SPDK_COUNTOF(snapshots); j++) {
++			ut_content_write(blob, &content, sizes[j] - 1, 'a' + j);
++			ut_content_write(blob, &content, 2, 'a' + j);
++			taken[j] = content;
++			snapshots[j] = ut_snapshot(blob);
++			ut_content_resize(blob, &content, sizes[j + 1]);
++		}
++		ut_content_write(blob, &content, 1600, 'e');
++		for (j = 0; j < SPDK_COUNTOF(snapshots); j++) {
++			ut_delete(bs, snapshots[orders[i / 2][j]]);
++			snapshots[orders[i / 2][j]] = 0;
++			ut_content_check(blob, &content);
++			ut_store_restart(&bs, blob, (i & 1) != 0);
++			blob = ut_blob_reopen(bs, id);
++			ut_content_check(blob, &content);
++			for (k = 0; k < SPDK_COUNTOF(snapshots); k++) {
++				if (snapshots[k] != 0) {
++					snapshot = ut_blob_reopen(bs, snapshots[k]);
++					ut_content_check(snapshot, &taken[k]);
++					ut_close(snapshot);
++				}
++			}
++		}
++		CU_ASSERT(bs->total_data_clusters - spdk_bs_free_cluster_count(bs) ==
++			  blob->active.num_allocated_clusters);
++		ut_blob_close_and_delete(bs, blob);
++	}
++	g_bs = bs;
++}
++
++static void
++blob_resized_chain_outlives_its_snapshots(void)
++{
++	static const uint64_t sizes[][5] = { { 10, 600, 1100, 1300, 1700 }, { 10, 600, 1100, 1700, 700 } };
++	uint32_t i;
++
++	for (i = 0; i < SPDK_COUNTOF(sizes); i++) {
++		ut_resized_chain_outlives_its_snapshots(sizes[i]);
++	}
++}
++
++/* No page of the metadata is left for the one that the volume needs: the snapshot stays, and goes once
++ * there is one. */
++static void
++blob_resized_clone_without_metadata_page(void)
++{
++	struct ut_content content = { .num_clusters = 10 };
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	struct spdk_bit_array *used;
++	spdk_blob_id id, snapshot;
++	uint32_t i;
++
++	if (!g_use_extent_table) {
++		return;
++	}
++	ut_spdk_blob_opts_init(&opts);
++	opts.thin_provision = true;
++	opts.num_clusters = content.num_clusters;
++	blob = ut_blob_create_and_open(bs, &opts);
++	id = blob->id;
++	ut_content_write(blob, &content, 1, 'a');
++	snapshot = ut_snapshot(blob);
++	ut_content_resize(blob, &content, 50);
++
++	used = spdk_bit_array_create(spdk_bit_array_capacity(bs->used_md_pages));
++	SPDK_CU_ASSERT_FATAL(used != NULL);
++	spdk_spin_lock(&bs->used_lock);
++	for (i = 1; i < spdk_bit_array_capacity(used); i++) {
++		if (!spdk_bit_array_get(bs->used_md_pages, i)) {
++			spdk_bit_array_set(used, i);
++			bs_claim_md_page(bs, i);
++		}
++	}
++	spdk_spin_unlock(&bs->used_lock);
++	g_bserrno = 1;
++	spdk_bs_delete_blob(bs, snapshot, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == -ENOSPC);
++	CU_ASSERT(blob->active.extent_pages[0] == 0);
++	CU_ASSERT(blob->parent_id == snapshot);
++	ut_content_check(blob, &content);
++
++	spdk_spin_lock(&bs->used_lock);
++	for (i = 1; i < spdk_bit_array_capacity(used); i++) {
++		if (spdk_bit_array_get(used, i)) {
++			bs_release_md_page(bs, i);
++		}
++	}
++	spdk_spin_unlock(&bs->used_lock);
++	spdk_bit_array_free(&used);
++	ut_delete(bs, snapshot);
++	ut_content_check(blob, &content);
++	ut_store_restart(&bs, blob, false);
++	blob = ut_blob_reopen(bs, id);
++	ut_content_check(blob, &content);
++	ut_blob_close_and_delete(bs, blob);
++	g_bs = bs;
++}
++
++/* The extent page as a target before 0230 left it: of this many clusters. */
++static void
++ut_extent_page_cut(struct spdk_blob_md_page *page, uint32_t num_clusters)
++{
++	struct spdk_blob_md_descriptor_extent_page *desc = (void *)page->descriptors;
++	uint32_t length = sizeof(desc->start_cluster_idx) + num_clusters * sizeof(desc->cluster_idx[0]);
++
++	SPDK_CU_ASSERT_FATAL(desc->type == SPDK_MD_DESCRIPTOR_TYPE_EXTENT_PAGE);
++	if (length < desc->length) {
++		memset(&desc->cluster_idx[num_clusters], 0, desc->length - length);
++	}
++	desc->length = length;
++	page->crc = blob_md_page_calc_crc(page);
++}
++
++/* What the targets before 0230 wrote: the volume opens with its size and its data, and what it has on the
++ * device is what they read too. So do the snapshots taken since. */
++static void
++blob_extent_page_of_another_size_is_put_right(void)
++{
++	struct ut_content content = { .num_clusters = 1700 };
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob;
++	spdk_blob_id id, snapshot = 0;
++	struct spdk_blob_md_page *pages[4];
++	uint32_t i, j;
++
++	if (!g_use_extent_table) {
++		return;
++	}
++	/* with a snapshot; with the store stopped, or killed */
++	for (i = 0; i < 4; i++) {
++		memset(content.has, 0, sizeof(content.has));
++		ut_spdk_blob_opts_init(&opts);
++		opts.thin_provision = true;
++		opts.num_clusters = content.num_clusters;
++		blob = ut_blob_create_and_open(bs, &opts);
++		id = blob->id;
++		ut_content_write(blob, &content, 3, 'a');
++		ut_content_write(blob, &content, 520, 'b');
++		ut_content_write(blob, &content, 1600, 'c');
++		for (j = 0; j < 4; j++) {
++			CU_ASSERT((blob->active.extent_pages[j] == 0) == (j == 2));
++			pages[j] = ut_md_page(bs, blob->active.extent_pages[j]);
++		}
++		snapshot = (i & 1) != 0 ? ut_snapshot(blob) : 0;
++		ut_close(blob);
++		if ((i & 2) != 0) {
++			spdk_bs_unload(bs, bs_op_complete, NULL);
++		} else {
++			bs_free(bs);
++		}
++		poll_threads();
++		/* two snapshots of it are gone: one of 10 clusters, one of 600 */
++		ut_extent_page_cut(pages[0], 10);
++		ut_extent_page_cut(pages[1], 600 - SPDK_EXTENTS_PER_EP);
++
++		g_bs = NULL;
++		spdk_bs_load(init_dev(), NULL, bs_op_with_handle_complete, NULL);
++		poll_threads();
++		SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_bs != NULL);
++		bs = g_bs;
++		blob = ut_blob_reopen(bs, id);
++		ut_content_check(blob, &content);
++		CU_ASSERT(ut_extent_page_clusters(pages[0]) == SPDK_EXTENTS_PER_EP);
++		CU_ASSERT(ut_extent_page_clusters(pages[1]) == SPDK_EXTENTS_PER_EP);
++		CU_ASSERT(ut_extent_page_clusters(pages[3]) == 1700 - 3 * SPDK_EXTENTS_PER_EP);
++		CU_ASSERT(blob->state == SPDK_BLOB_STATE_CLEAN);
++
++		ut_store_restart(&bs, blob, true);
++		blob = ut_blob_reopen(bs, id);
++		ut_content_check(blob, &content);
++		if (snapshot != 0) {
++			ut_delete(bs, snapshot);
++			ut_content_check(blob, &content);
++		}
++		ut_blob_close_and_delete(bs, blob);
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == bs->total_data_clusters);
++	}
++	g_bs = bs;
++}
++
+ static void
+ suite_bs_setup(void)
+ {
+@@ -13128,6 +13570,10 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_blob, blob_sync_md_reports_errors);
+ 		CU_ADD_TEST(suite_blob, blob_md_chain_survives_a_power_cut);
+ 		CU_ADD_TEST(suite_bs, blob_clone_resize);
++		CU_ADD_TEST(suite_bs, blob_resized_clone_outlives_its_snapshot);
++		CU_ADD_TEST(suite_bs, blob_resized_chain_outlives_its_snapshots);
++		CU_ADD_TEST(suite_bs, blob_resized_clone_without_metadata_page);
++		CU_ADD_TEST(suite_bs, blob_extent_page_of_another_size_is_put_right);
+ 		CU_ADD_TEST(suite, blob_esnap_clone_resize);
+ 		CU_ADD_TEST(suite_bs, blob_shallow_copy);
+ 		CU_ADD_TEST(suite_bs, blob_busy_during_a_copy);

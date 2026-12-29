@@ -41,6 +41,8 @@ struct ut_medium_write {
 	/* The order of the writes: the newest to one block is the one it keeps */
 	uint64_t			seq;
 	bool				completed;
+	/* ut_medium_hash() of each block, after the data */
+	uint64_t			*hash;
 	TAILQ_ENTRY(ut_medium_write)	link;
 	uint8_t				data[];
 };
@@ -63,6 +65,8 @@ TAILQ_HEAD(ut_medium_ios, ut_medium_io);
 /* What a power cut leaves for sure, and the write each block of it comes from */
 struct ut_medium_durable {
 	uint8_t			data[UT_MEDIUM_BLOCKS * UT_LBA];
+	/* ut_medium_hash() of each block */
+	uint64_t		hash[UT_MEDIUM_BLOCKS];
 	uint64_t		seq[UT_MEDIUM_BLOCKS];
 	/* The writes no flush covered, oldest first */
 	struct ut_medium_writes	cached;
@@ -72,6 +76,7 @@ struct ut_medium_durable {
 static struct ut_medium_durable g_medium_now, g_medium_at_power_off;
 /* What a read finds */
 static uint8_t g_medium_data[UT_MEDIUM_BLOCKS * UT_LBA];
+static uint64_t g_medium_hash[UT_MEDIUM_BLOCKS];
 
 static struct {
 	uint64_t		seq;
@@ -105,6 +110,55 @@ ut_medium_uncache(struct ut_medium_durable *d, struct ut_medium_write *w)
 	free(w);
 }
 
+/* 0 for zeroes */
+static inline uint64_t
+ut_medium_hash(const uint8_t *block)
+{
+	const uint64_t *word = (const uint64_t *)block;
+	uint64_t h = 0;
+	size_t i;
+
+	for (i = 0; i < UT_LBA / sizeof(*word); i++) {
+		h ^= word[i];
+		h = (h << 29 | h >> 35) * 0x9e3779b97f4a7c15ULL;
+	}
+	return h;
+}
+
+/* The device is copied several times for each fault: only the blocks that differ. */
+static inline void
+ut_medium_copy(uint8_t *dst, uint64_t *dst_hash, const uint8_t *src, const uint64_t *src_hash)
+{
+	uint32_t i;
+
+	for (i = 0; i < UT_MEDIUM_BLOCKS; i++) {
+		if (dst_hash[i] != src_hash[i]) {
+			dst_hash[i] = src_hash[i];
+			memcpy(dst + i * UT_LBA, src + i * UT_LBA, UT_LBA);
+		}
+	}
+}
+
+static inline void
+ut_medium_zero(uint8_t *data, uint64_t *hash)
+{
+	uint32_t i;
+
+	for (i = 0; i < UT_MEDIUM_BLOCKS; i++) {
+		if (hash[i] != 0) {
+			hash[i] = 0;
+			memset(data + i * UT_LBA, 0, UT_LBA);
+		}
+	}
+}
+
+/* A test that writes to g_medium_data itself says so, before ut_medium_settle(). */
+static inline void
+ut_medium_touch(uint64_t lba)
+{
+	g_medium_hash[lba] = ut_medium_hash(g_medium_data + lba * UT_LBA);
+}
+
 /* A block keeps the newest write that reached it, in whatever order they do. */
 static inline void
 ut_medium_destage(struct ut_medium_durable *d, const struct ut_medium_write *w)
@@ -114,6 +168,7 @@ ut_medium_destage(struct ut_medium_durable *d, const struct ut_medium_write *w)
 	for (i = 0; i < w->num_blocks; i++) {
 		if (d->seq[w->lba + i] < w->seq) {
 			d->seq[w->lba + i] = w->seq;
+			d->hash[w->lba + i] = w->hash[i];
 			memcpy(d->data + (w->lba + i) * UT_LBA, w->data + i * UT_LBA, UT_LBA);
 		}
 	}
@@ -146,8 +201,10 @@ ut_medium_done(void *arg)
 static inline struct ut_medium_write *
 ut_medium_write_alloc(uint64_t lba, uint64_t num_blocks, const struct iovec *iov, int iovcnt)
 {
-	struct ut_medium_write *w = calloc(1, sizeof(*w) + num_blocks * UT_LBA);
+	struct ut_medium_write *w = calloc(1, sizeof(*w) +
+					   num_blocks * (UT_LBA + sizeof(*w->hash)));
 	size_t off = 0;
+	uint64_t n;
 	int i;
 
 	SPDK_CU_ASSERT_FATAL(w != NULL && lba + num_blocks <= UT_MEDIUM_BLOCKS);
@@ -158,6 +215,10 @@ ut_medium_write_alloc(uint64_t lba, uint64_t num_blocks, const struct iovec *iov
 		off += iov[i].iov_len;
 	}
 	SPDK_CU_ASSERT_FATAL(iovcnt == 0 || off == num_blocks * UT_LBA);
+	w->hash = (uint64_t *)(w->data + num_blocks * UT_LBA);
+	for (n = 0; iovcnt > 0 && n < num_blocks; n++) {
+		w->hash[n] = ut_medium_hash(w->data + n * UT_LBA);
+	}
 	return w;
 }
 
@@ -167,6 +228,7 @@ ut_medium_land(struct ut_medium_write *w)
 {
 	w->seq = ++g_medium.seq;
 	memcpy(g_medium_data + w->lba * UT_LBA, w->data, w->num_blocks * UT_LBA);
+	memcpy(&g_medium_hash[w->lba], w->hash, w->num_blocks * sizeof(*w->hash));
 	if (g_medium.through) {
 		ut_medium_destage(&g_medium_now, w);
 		free(w);
@@ -404,8 +466,9 @@ ut_medium_reset(void)
 {
 	SPDK_CU_ASSERT_FATAL(g_medium_now.num_cached == 0);
 	memset(&g_medium, 0, sizeof(g_medium));
-	memset(&g_medium_now, 0, sizeof(g_medium_now));
-	memset(g_medium_data, 0, sizeof(g_medium_data));
+	ut_medium_zero(g_medium_now.data, g_medium_now.hash);
+	memset(g_medium_now.seq, 0, sizeof(g_medium_now.seq));
+	ut_medium_zero(g_medium_data, g_medium_hash);
 	TAILQ_INIT(&g_medium_now.cached);
 	TAILQ_INIT(&g_medium.held);
 }
@@ -420,15 +483,21 @@ ut_medium_settle(void)
 		SPDK_CU_ASSERT_FATAL(w->completed);
 		ut_medium_uncache(&g_medium_now, w);
 	}
-	memcpy(g_medium_now.data, g_medium_data, sizeof(g_medium_data));
+	ut_medium_copy(g_medium_now.data, g_medium_now.hash, g_medium_data, g_medium_hash);
 }
 
 /* Written behind the store's back, and durable. */
 static inline void
 ut_medium_fill(uint64_t lba, uint64_t num_blocks, uint8_t c)
 {
+	uint64_t i;
+
 	memset(g_medium_data + lba * UT_LBA, c, num_blocks * UT_LBA);
 	memset(g_medium_now.data + lba * UT_LBA, c, num_blocks * UT_LBA);
+	ut_medium_touch(lba);
+	for (i = 0; i < num_blocks; i++) {
+		g_medium_hash[lba + i] = g_medium_now.hash[lba + i] = g_medium_hash[lba];
+	}
 }
 
 static inline void
@@ -436,6 +505,8 @@ ut_medium_move(uint64_t dst, uint64_t src, uint64_t num_blocks)
 {
 	memcpy(g_medium_data + dst * UT_LBA, g_medium_data + src * UT_LBA, num_blocks * UT_LBA);
 	memcpy(g_medium_now.data + dst * UT_LBA, g_medium_data + src * UT_LBA, num_blocks * UT_LBA);
+	memcpy(&g_medium_hash[dst], &g_medium_hash[src], num_blocks * sizeof(g_medium_hash[0]));
+	memcpy(&g_medium_now.hash[dst], &g_medium_hash[src], num_blocks * sizeof(g_medium_hash[0]));
 }
 
 /* The power goes. What the device had is put aside, to come back from it in each of the ways it may,
@@ -446,7 +517,7 @@ ut_medium_power_off(void)
 	struct ut_medium_durable *off = &g_medium_at_power_off;
 
 	SPDK_CU_ASSERT_FATAL(TAILQ_EMPTY(&g_medium.held));
-	memcpy(off->data, g_medium_now.data, sizeof(off->data));
+	ut_medium_copy(off->data, off->hash, g_medium_now.data, g_medium_now.hash);
 	memcpy(off->seq, g_medium_now.seq, sizeof(off->seq));
 	TAILQ_INIT(&off->cached);
 	TAILQ_CONCAT(&off->cached, &g_medium_now.cached, link);
@@ -471,7 +542,7 @@ ut_medium_power_on(uint32_t cut)
 	uint32_t i = 0, n = off->num_cached;
 
 	ut_medium_settle();
-	memcpy(g_medium_now.data, off->data, sizeof(off->data));
+	ut_medium_copy(g_medium_now.data, g_medium_now.hash, off->data, off->hash);
 	memcpy(g_medium_now.seq, off->seq, sizeof(off->seq));
 	TAILQ_FOREACH(w, &off->cached, link) {
 		if (cut == 1 || (cut >= 2 && (cut < 2 + n ? i == cut - 2 : i != cut - 2 - n))) {
@@ -479,7 +550,7 @@ ut_medium_power_on(uint32_t cut)
 		}
 		i++;
 	}
-	memcpy(g_medium_data, g_medium_now.data, sizeof(g_medium_data));
+	ut_medium_copy(g_medium_data, g_medium_hash, g_medium_now.data, g_medium_now.hash);
 }
 
 static inline void
