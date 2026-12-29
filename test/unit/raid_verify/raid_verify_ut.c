@@ -680,6 +680,54 @@ test_member_caught_up_during_the_verify(void)
 	raid_teardown();
 }
 
+/* The copies of a raid1 are read at once, each of them once, and each that differs is told. A copy that
+ * does not read ends the verify. */
+static void
+test_copies_read_at_once(void)
+{
+	static struct spdk_jsonrpc_request r;
+	uint8_t leg, held;
+
+	legs_setup(3, 4096);
+	SPDK_CU_ASSERT_FATAL(raid_create(SPDK_BDEV_RAID_LEVEL_RAID1, 0, false) == 0);
+	host_open();
+	host_fill('g');
+	for (held = 0; held < 3; held++) {
+		for (leg = 0; leg < 3; leg++) {
+			g_legs[leg]->count[SPDK_BDEV_IO_TYPE_READ] = 0;
+		}
+		g_legs[held]->hold = true;
+		rpc_start(&r, rpc_bdev_raid_verify_ranges, "{'name':'r','token':'v'}");
+		settle();
+		CU_ASSERT(r.answers == 0);
+		for (leg = 0; leg < 3; leg++) {
+			CU_ASSERT(g_legs[leg]->count[SPDK_BDEV_IO_TYPE_READ] == 1);
+		}
+		g_legs[held]->hold = false;
+		leg_release(g_legs[held]);
+		settle();
+		CU_ASSERT(r.answers == 1 && r.rc == 0);
+		CU_ASSERT(rpc_told(&r, "'divergent_blocks':0,'complete':true"));
+		for (leg = 0; leg < 3; leg++) {
+			CU_ASSERT(g_legs[leg]->count[SPDK_BDEV_IO_TYPE_READ] ==
+				  4096 * UT_BLOCKLEN / RAID_BDEV_LOCKED_CHUNK_SIZE);
+		}
+	}
+
+	*leg_byte(2, 0, 4095 * UT_BLOCKLEN) ^= 1;
+	CU_ASSERT(verify() == 0);
+	CU_ASSERT(!rpc_told(&g_rpc, "'divergent_blocks':0,"));
+	*leg_byte(2, 0, 4095 * UT_BLOCKLEN) ^= 1;
+
+	for (leg = 0; leg < 3; leg++) {
+		g_legs[leg]->fail[SPDK_BDEV_IO_TYPE_READ] = true;
+		CU_ASSERT(verify() == -EIO);
+		g_legs[leg]->fail[SPDK_BDEV_IO_TYPE_READ] = false;
+		CU_ASSERT(verify() == 0 && rpc_told(&g_rpc, "'divergent_blocks':0,'complete':true"));
+	}
+	raid_teardown();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -702,6 +750,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_pacing);
 	CU_ADD_TEST(suite, test_scan_in_steps);
 	CU_ADD_TEST(suite, test_member_caught_up_during_the_verify);
+	CU_ADD_TEST(suite, test_copies_read_at_once);
 
 	failures = spdk_ut_run_tests(argc, argv, NULL);
 	CU_cleanup_registry();
