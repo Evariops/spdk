@@ -141,6 +141,19 @@ No params, read-only, idempotent. Returns `boot_id` (per-process uuid), `tier_sb
 - `-ENODEV`: no such volume, its deletion waits for its hosts, or no such destination. What is only known once the copy has begun comes in its status, as an `error`: a volume that is not read-only (`-EPERM`), another operation on it (`-EBUSY`), a destination smaller than it, or whose blocks are larger than its own (`-EINVAL`).
 - A target older than 0303 answers that it does not know the method. Copy then each layer, the oldest first.
 
+## Giving free space back to the drive (patch 0305)
+
+`bdev_lvol_trim_free {uuid|lvs_name, start_cluster: 0, max_clusters: 1024}` → `{trimmed_clusters, next_cluster}`
+
+A cluster is unmapped when it is given up, once. What was given up while the drive was not told stays in use for it for good: before 0304, on a kernel or a drive that took no discard, on a store created with `clear_method: none`, or when an unmap failed. This tells it of all that is free now.
+
+- One call trims at most `max_clusters`, in at most 64 ranges, and never more than half of what is free. Call again from `next_cluster` until it is 0. **The pace is the caller's**: a SATA drive serves nothing else during a TRIM.
+- No volume is given these clusters during the call. A first write that finds no other waits for its end, and so does the unload of the store. `free_clusters` does not move. The first write to a cluster that is there does not wait.
+- An inflate or a thick volume that needs nearly all that is free may be refused (`-ENOSPC`) during a call: ask again.
+- What is trimmed twice costs the time of the command, and nothing else. Nothing remembers what was trimmed: a call after a restart starts again from 0.
+- `-ENOTSUP`: the disk takes no unmap. `-EINVAL`: neither or both of `uuid` and `lvs_name`, or `max_clusters` 0. `-ENODEV`: no such store, or on its way out. `-EIO`: the drive failed a range; the clusters are free all the same. Go on from `start_cluster + max_clusters`.
+- On a tier, a band whose disk takes no unmap is passed over without a word: look at `driver_specific.uring.unmap` of each disk.
+
 ## Capacity and ENOSPC (patch 0009)
 
 A raid1 write to a **thin** member that is full returns NVMe `CAPACITY_EXCEEDED` to the host **without** failing the member: the write is NACKed and no leg is silently degraded away. **Divergence follows, by design**: both legs stay ONLINE but now disagree on that block. A NACKed write has indeterminate content, so this is correct block semantics, and the fork does **not** auto-reconverge. Treat that LBA as undefined until it is rewritten, and keep thin reservations symmetric across legs (placement-side) so the case stays rare. The raid counts it in `content_doubts` (below): it is for the control-plane to order the verify, and the repair, that settle it.

@@ -1,0 +1,577 @@
+diff --git a/include/spdk/blob.h b/include/spdk/blob.h
+index 83188cf..64709ce 100644
+--- a/include/spdk/blob.h
++++ b/include/spdk/blob.h
+@@ -490,6 +490,34 @@ uint64_t spdk_bs_get_io_unit_size(struct spdk_blob_store *bs);
+  */
+ uint64_t spdk_bs_free_cluster_count(struct spdk_blob_store *bs);
+ 
++/**
++ * Evariops 0305: completion of spdk_bs_trim_free().
++ *
++ * \param cb_arg Callback argument.
++ * \param next_cluster Where the next call starts; 0: there is nothing left to do.
++ * \param num_clusters How many clusters the device was told to forget.
++ * \param bserrno 0 on success, negative errno if the device failed one of them.
++ */
++typedef void (*spdk_bs_trim_free_complete)(void *cb_arg, uint64_t next_cluster, uint64_t num_clusters,
++		int bserrno);
++
++/**
++ * Evariops 0305: tell the device to forget free clusters: those that were given back while it was not
++ * told, or was not able to. One call takes a part of them, and the next one goes on from there. No
++ * blob is given these clusters meanwhile: an allocation that finds no other waits for the end of the
++ * call. A call never takes more than half of the free clusters.
++ *
++ * To be called on the metadata thread.
++ *
++ * \param bs blobstore.
++ * \param start_cluster First cluster to look at; 0 for the first call.
++ * \param max_clusters How many clusters to trim at most.
++ * \param cb_fn Called when the device is done with them.
++ * \param cb_arg Argument passed to function cb_fn.
++ */
++void spdk_bs_trim_free(struct spdk_blob_store *bs, uint64_t start_cluster, uint64_t max_clusters,
++		       spdk_bs_trim_free_complete cb_fn, void *cb_arg);
++
+ /**
+  * Get the total number of clusters accessible by user.
+  *
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index d4554d8..b3272b9 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -201,12 +201,23 @@ struct bs_freed_waiter {
+ 	TAILQ_ENTRY(bs_freed_waiter)	link;
+ };
+ 
++static void
++bs_wake_freed_waiters(struct spdk_blob_store *bs)
++{
++	struct bs_freed_waiter *waiter;
++
++	while ((waiter = TAILQ_FIRST(&bs->freed_waiters)) != NULL) {
++		TAILQ_REMOVE(&bs->freed_waiters, waiter, link);
++		spdk_thread_send_msg(waiter->thread, waiter->fn, waiter->arg);
++		free(waiter);
++	}
++}
++
+ static void
+ bs_freed_clusters_flushed(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+ 	struct spdk_blob_store *bs = cb_arg;
+ 	struct bs_freed_cluster *freed;
+-	struct bs_freed_waiter *waiter;
+ 
+ 	if (bserrno != 0) {
+ 		SPDK_ERRLOG("The clusters discarded last are out of use until the next load: the flush after "
+@@ -230,12 +241,7 @@ bs_freed_clusters_flushed(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	}
+ 	/* Before the waiters: one of them may be the unload, which ends with this channel. */
+ 	bs_sequence_finish(seq, bserrno);
+-
+-	while ((waiter = TAILQ_FIRST(&bs->freed_waiters)) != NULL) {
+-		TAILQ_REMOVE(&bs->freed_waiters, waiter, link);
+-		spdk_thread_send_msg(waiter->thread, waiter->fn, waiter->arg);
+-		free(waiter);
+-	}
++	bs_wake_freed_waiters(bs);
+ }
+ 
+ /* What was written is durable when cb_fn is called. A device without a flush has no cache. */
+@@ -8193,6 +8199,116 @@ spdk_bs_free_cluster_count(struct spdk_blob_store *bs)
+ 	return bs->num_free_clusters + bs->num_freed_clusters;
+ }
+ 
++/*
++ * Evariops 0305: a device that is never told of a cluster given back takes what it holds for data in
++ * use. The clusters are taken out of the pool while it is told: a blob that got one of them would
++ * have its first write forgotten. They count as given up (0102), so that an allocation without room
++ * waits, and that an unload does.
++ */
++#define BS_TRIM_FREE_RUNS	BLOB_CLEARS_AT_ONCE
++/* They are claimed one by one, under the lock that allocations take */
++#define BS_TRIM_FREE_MAX	8192
++
++struct bs_trim_free_ctx {
++	struct spdk_blob_store		*bs;
++	spdk_bs_trim_free_complete	cb_fn;
++	void				*cb_arg;
++	uint32_t			next_cluster;
++	uint32_t			num_clusters;
++	uint32_t			num_runs;
++	struct {
++		uint32_t		first;
++		uint32_t		count;
++	} runs[BS_TRIM_FREE_RUNS];
++};
++
++static void
++bs_trim_free_claim(struct bs_trim_free_ctx *ctx, uint32_t cluster, uint64_t max_clusters)
++{
++	struct spdk_blob_store *bs = ctx->bs;
++	uint32_t capacity = spdk_bit_pool_capacity(bs->used_clusters), count;
++
++	spdk_spin_lock(&bs->used_lock);
++	max_clusters = spdk_min(max_clusters, spdk_min(bs->num_free_clusters / 2, BS_TRIM_FREE_MAX));
++	while (ctx->num_clusters < max_clusters && ctx->num_runs < BS_TRIM_FREE_RUNS) {
++		cluster = cluster < capacity ?
++			  spdk_bit_pool_find_first_free_from(bs->used_clusters, cluster) : UINT32_MAX;
++		if (cluster == UINT32_MAX) {
++			break;
++		}
++		for (count = 0; ctx->num_clusters < max_clusters && cluster + count < capacity &&
++		     spdk_bit_pool_set_bit_allocated(bs->used_clusters, cluster + count) == 0; count++) {
++			ctx->num_clusters++;
++		}
++		ctx->runs[ctx->num_runs].first = cluster;
++		ctx->runs[ctx->num_runs++].count = count;
++		cluster += count;
++	}
++	if (max_clusters > 0 && cluster < capacity) {
++		ctx->next_cluster = spdk_bit_pool_find_first_free_from(bs->used_clusters, cluster);
++		ctx->next_cluster = ctx->next_cluster == UINT32_MAX ? 0 : ctx->next_cluster;
++	}
++	bs->num_free_clusters -= ctx->num_clusters;
++	bs->num_freed_clusters += ctx->num_clusters;
++	spdk_spin_unlock(&bs->used_lock);
++}
++
++static void
++bs_trim_free_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct bs_trim_free_ctx *ctx = cb_arg;
++	struct spdk_blob_store *bs = ctx->bs;
++	uint32_t i, j;
++
++	/* Whatever the device made of it: nobody reads them before they are written. */
++	spdk_spin_lock(&bs->used_lock);
++	for (i = 0; i < ctx->num_runs; i++) {
++		for (j = 0; j < ctx->runs[i].count; j++) {
++			bs_release_cluster(bs, ctx->runs[i].first + j);
++		}
++	}
++	bs->num_freed_clusters -= ctx->num_clusters;
++	spdk_spin_unlock(&bs->used_lock);
++
++	/* Before the waiters, as in bs_freed_clusters_flushed() */
++	bs_sequence_finish(seq, bserrno);
++	bs_wake_freed_waiters(bs);
++	ctx->cb_fn(ctx->cb_arg, ctx->next_cluster, ctx->num_clusters, bserrno);
++	free(ctx);
++}
++
++void
++spdk_bs_trim_free(struct spdk_blob_store *bs, uint64_t start_cluster, uint64_t max_clusters,
++		  spdk_bs_trim_free_complete cb_fn, void *cb_arg)
++{
++	struct spdk_bs_cpl cpl = { .type = SPDK_BS_CPL_TYPE_NONE };
++	struct bs_trim_free_ctx *ctx;
++	spdk_bs_sequence_t *seq;
++	spdk_bs_batch_t *batch;
++	uint32_t i;
++
++	assert(spdk_get_thread() == bs->md_thread);
++
++	ctx = calloc(1, sizeof(*ctx));
++	seq = ctx != NULL ? bs_sequence_start_bs(bs->md_channel, &cpl) : NULL;
++	if (seq == NULL) {
++		free(ctx);
++		cb_fn(cb_arg, start_cluster, 0, -ENOMEM);
++		return;
++	}
++	ctx->bs = bs;
++	ctx->cb_fn = cb_fn;
++	ctx->cb_arg = cb_arg;
++	bs_trim_free_claim(ctx, spdk_min(start_cluster, UINT32_MAX), max_clusters);
++
++	batch = bs_sequence_to_batch(seq, bs_trim_free_cpl, ctx);
++	for (i = 0; i < ctx->num_runs; i++) {
++		bs_batch_unmap_dev(batch, bs_cluster_to_lba(bs, ctx->runs[i].first),
++				   bs_cluster_to_lba(bs, ctx->runs[i].count));
++	}
++	bs_batch_close(batch);
++}
++
+ uint64_t
+ spdk_bs_total_data_cluster_count(struct spdk_blob_store *bs)
+ {
+diff --git a/lib/blob/spdk_blob.map b/lib/blob/spdk_blob.map
+index cc9b70d..9ab42f8 100644
+--- a/lib/blob/spdk_blob.map
++++ b/lib/blob/spdk_blob.map
+@@ -58,6 +58,7 @@
+ 	spdk_bs_blob_decouple_parent;
+ 	spdk_bs_blob_shallow_copy;
+ 	spdk_bs_blob_flat_copy;
++	spdk_bs_trim_free;
+ 	spdk_bs_blob_set_parent;
+ 	spdk_bs_blob_set_external_parent;
+ 	spdk_blob_open_opts_init;
+diff --git a/module/bdev/lvol/vbdev_lvol_ranges_rpc.c b/module/bdev/lvol/vbdev_lvol_ranges_rpc.c
+index b37cc53..e31bc76 100644
+--- a/module/bdev/lvol/vbdev_lvol_ranges_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_ranges_rpc.c
+@@ -109,3 +109,77 @@ cleanup:
+ }
+ SPDK_RPC_REGISTER("bdev_lvol_get_allocated_ranges", rpc_bdev_lvol_get_allocated_ranges,
+ 		  SPDK_RPC_RUNTIME)
++
++/* Evariops 0305 */
++#define RPC_TRIM_FREE_DEFAULT_MAX 1024
++
++struct rpc_lvol_trim_free {
++	char     *uuid;
++	char     *lvs_name;
++	uint64_t  start_cluster;
++	uint64_t  max_clusters;
++};
++
++static const struct spdk_json_object_decoder rpc_lvol_trim_free_decoders[] = {
++	{"uuid", offsetof(struct rpc_lvol_trim_free, uuid), spdk_json_decode_string, true},
++	{"lvs_name", offsetof(struct rpc_lvol_trim_free, lvs_name), spdk_json_decode_string, true},
++	{"start_cluster", offsetof(struct rpc_lvol_trim_free, start_cluster), spdk_json_decode_uint64, true},
++	{"max_clusters", offsetof(struct rpc_lvol_trim_free, max_clusters), spdk_json_decode_uint64, true},
++};
++
++static void
++rpc_bdev_lvol_trim_free_done(void *cb_arg, uint64_t next_cluster, uint64_t num_clusters, int bserrno)
++{
++	struct spdk_jsonrpc_request *request = cb_arg;
++	struct spdk_json_write_ctx *w;
++
++	if (bserrno != 0) {
++		spdk_jsonrpc_send_error_response(request, bserrno, spdk_strerror(-bserrno));
++		return;
++	}
++	w = spdk_jsonrpc_begin_result(request);
++	spdk_json_write_object_begin(w);
++	spdk_json_write_named_uint64(w, "trimmed_clusters", num_clusters);
++	spdk_json_write_named_uint64(w, "next_cluster", next_cluster);
++	spdk_json_write_object_end(w);
++	spdk_jsonrpc_end_result(request, w);
++}
++
++static void
++rpc_bdev_lvol_trim_free(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
++{
++	struct rpc_lvol_trim_free req = { .max_clusters = RPC_TRIM_FREE_DEFAULT_MAX };
++	struct spdk_lvol_store *lvs = NULL;
++	struct lvol_store_bdev *lvs_bdev;
++	int rc = 0;
++
++	if (spdk_json_decode_object(params, rpc_lvol_trim_free_decoders,
++				    SPDK_COUNTOF(rpc_lvol_trim_free_decoders), &req)) {
++		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
++						 "spdk_json_decode_object failed");
++		goto cleanup;
++	}
++	if ((req.uuid == NULL) == (req.lvs_name == NULL) || req.max_clusters == 0) {
++		rc = -EINVAL;
++	} else {
++		lvs = req.uuid != NULL ? vbdev_get_lvol_store_by_uuid(req.uuid) :
++		      vbdev_get_lvol_store_by_name(req.lvs_name);
++		/* None for a store on its way out */
++		lvs_bdev = lvs != NULL ? vbdev_get_lvs_bdev_by_lvs(lvs) : NULL;
++		if (lvs_bdev == NULL) {
++			rc = -ENODEV;
++		} else if (!spdk_bdev_io_type_supported(lvs_bdev->bdev, SPDK_BDEV_IO_TYPE_UNMAP)) {
++			rc = -ENOTSUP;
++		}
++	}
++	if (rc != 0) {
++		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
++		goto cleanup;
++	}
++	spdk_bs_trim_free(lvs->blobstore, req.start_cluster, req.max_clusters,
++			  rpc_bdev_lvol_trim_free_done, request);
++cleanup:
++	free(req.uuid);
++	free(req.lvs_name);
++}
++SPDK_RPC_REGISTER("bdev_lvol_trim_free", rpc_bdev_lvol_trim_free, SPDK_RPC_RUNTIME)
+diff --git a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+index decd69b..d25877d 100644
+--- a/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol_tier.c/vbdev_lvol_tier_ut.c
+@@ -146,6 +146,27 @@ vbdev_get_lvs_bdev_by_lvs(struct spdk_lvol_store *lvs)
+ 	return &g_lvs_bdev;
+ }
+ 
++struct spdk_lvol_store *
++vbdev_get_lvol_store_by_uuid(const char *uuid_str)
++{
++	return strcmp(uuid_str, "store") == 0 ? &g_lvs : NULL;
++}
++
++struct spdk_lvol_store *
++vbdev_get_lvol_store_by_name(const char *name)
++{
++	return strcmp(name, "lvs") == 0 ? &g_lvs : NULL;
++}
++
++static bool g_ut_no_unmap;
++
++bool
++spdk_bdev_io_type_supported(struct spdk_bdev *bdev, enum spdk_bdev_io_type io_type)
++{
++	CU_ASSERT(io_type == SPDK_BDEV_IO_TYPE_UNMAP);
++	return !g_ut_no_unmap;
++}
++
+ struct vbdev_tier *
+ vbdev_tier_get_by_name(const char *name)
+ {
+@@ -1261,6 +1282,41 @@ inflate_answers_after_each_step(void)
+ 	CU_ASSERT(!spdk_blob_is_thin_provisioned(g_blob));
+ }
+ 
++/* Evariops 0305: the free clusters are trimmed by steps, whatever the store is found by, and the volume
++ * keeps its own. */
++static void
++free_clusters_are_trimmed_by_steps(void)
++{
++	static struct spdk_jsonrpc_request req;
++	uint64_t next = 0, trimmed = 0, free_clusters;
++
++	CU_ASSERT(ut_host_write(0, UT_NUM_CLUSTERS * UT_CLUSTER_BLOCKS, 'A') == 0);
++	free_clusters = spdk_bs_free_cluster_count(g_bs);
++	do {
++		ut_rpc(&req, rpc_bdev_lvol_trim_free, "{\"uuid\":\"store\",\"start_cluster\":%" PRIu64
++		       ",\"max_clusters\":10}", next);
++		SPDK_CU_ASSERT_FATAL(req.done && req.error == 0);
++		CU_ASSERT(ut_result_u64(&req, "trimmed_clusters") <= 10);
++		trimmed += ut_result_u64(&req, "trimmed_clusters");
++		next = ut_result_u64(&req, "next_cluster");
++	} while (next != 0);
++	CU_ASSERT(trimmed == free_clusters);
++	CU_ASSERT(ut_host_verify(0, UT_NUM_CLUSTERS * UT_CLUSTER_BLOCKS, 'A') == 0);
++	ut_rpc(&req, rpc_bdev_lvol_trim_free, "{\"lvs_name\":\"%s\"}", "lvs");
++	CU_ASSERT(req.done && req.error == 0 && ut_result_u64(&req, "trimmed_clusters") > 0);
++
++	ut_rpc(&req, rpc_bdev_lvol_trim_free, "{\"lvs_name\":\"%s\"}", "none");
++	CU_ASSERT(req.done && req.error == -ENODEV);
++	ut_rpc(&req, rpc_bdev_lvol_trim_free, "{\"max_clusters\":%u}", 1);
++	CU_ASSERT(req.done && req.error == -EINVAL);
++	ut_rpc(&req, rpc_bdev_lvol_trim_free, "{\"lvs_name\":\"lvs\",\"max_clusters\":%u}", 0);
++	CU_ASSERT(req.done && req.error == -EINVAL);
++	g_ut_no_unmap = true;
++	ut_rpc(&req, rpc_bdev_lvol_trim_free, "{\"lvs_name\":\"%s\"}", "lvs");
++	CU_ASSERT(req.done && req.error == -ENOTSUP);
++	g_ut_no_unmap = false;
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -1283,6 +1339,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, relocate_without_memory_releases_the_volume);
+ 	CU_ADD_TEST(suite, remap_batch_refuses_a_cluster_named_twice);
+ 	CU_ADD_TEST(suite, inflate_answers_after_each_step);
++	CU_ADD_TEST(suite, free_clusters_are_trimmed_by_steps);
+ 
+ 	allocate_threads(2);
+ 	set_thread(0);
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index b972483..0f81c34 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -7139,6 +7139,189 @@ ut_count_clusters(struct spdk_blob *blob, struct spdk_io_channel *channel, uint3
+ 	return count;
+ }
+ 
++static struct {
++	uint32_t	calls;
++	uint64_t	next;
++	uint64_t	clusters;
++	int		rc;
++} g_ut_trimmed;
++
++static void
++ut_trimmed(void *cb_arg, uint64_t next_cluster, uint64_t num_clusters, int bserrno)
++{
++	g_ut_trimmed.calls++;
++	g_ut_trimmed.next = next_cluster;
++	g_ut_trimmed.clusters = num_clusters;
++	g_ut_trimmed.rc = bserrno;
++}
++
++/* Every byte of the cluster on the device */
++static bool
++ut_cluster_is(struct spdk_blob_store *bs, uint32_t cluster, uint8_t value)
++{
++	const uint8_t *at = &g_dev_buffer[bs_cluster_to_lba(bs, cluster) * DEV_BUFFER_BLOCKLEN];
++
++	return at[0] == value && memcmp(at, at + 1, bs->cluster_sz - 1) == 0;
++}
++
++/* Evariops 0305: the free clusters, and they alone, are given back to the device, by steps. Nobody gets
++ * one meanwhile: the write that finds no other waits for the end of the step, and so does an unload. */
++static void
++blob_trim_free(void)
++{
++	enum { CLUSTERS = 200, STEP = 100 };
++	struct spdk_blob_store *bs;
++	struct spdk_bs_dev *dev;
++	struct spdk_bs_opts bs_opts;
++	struct spdk_blob_opts opts;
++	struct spdk_blob *blob[2], *other;
++	struct spdk_io_channel *channel;
++	uint8_t page[BLOCKLEN];
++	uint64_t free_clusters, trimmed = 0, next = 0, held, i;
++	uint32_t c, last = 0;
++	int write_rc[2], b;
++
++	dev = init_dev();
++	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
++	bs_opts.cluster_sz = 64 * 1024;
++	spdk_bs_init(dev, &bs_opts, bs_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
++	bs = g_bs;
++	channel = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(channel != NULL);
++
++	/* Two volumes, a cluster each in turn; one is deleted, and the device does not hear of it. */
++	ut_spdk_blob_opts_init(&opts);
++	opts.thin_provision = true;
++	opts.num_clusters = CLUSTERS;
++	memset(page, 0x5a, sizeof(page));
++	for (b = 0; b < 2; b++) {
++		blob[b] = ut_blob_create_and_open(bs, &opts);
++	}
++	for (i = 0; i < CLUSTERS; i++) {
++		for (b = 0; b < 2; b++) {
++			spdk_blob_io_write(blob[b], channel, page, bs_cluster_to_io_unit(bs, i), 1,
++					   blob_op_complete, NULL);
++			poll_threads();
++			CU_ASSERT(g_bserrno == 0);
++		}
++	}
++	dev->unmap = ut_dev_clear_failing;
++	ut_blob_close_and_delete(bs, blob[0]);
++	free_clusters = spdk_bs_free_cluster_count(bs);
++	CU_ASSERT(free_clusters >= CLUSTERS + 2 * STEP);
++	for (c = 0; c < bs->total_clusters; c++) {
++		if (!spdk_bit_pool_is_allocated(bs->used_clusters, c)) {
++			memset(&g_dev_buffer[bs_cluster_to_lba(bs, c) * DEV_BUFFER_BLOCKLEN], 0xee, bs->cluster_sz);
++			last = c;
++		}
++	}
++
++	memset(&g_ut_unmaps, 0, sizeof(g_ut_unmaps));
++	dev->unmap = ut_dev_unmap_counted;
++	do {
++		g_ut_trimmed.calls = 0;
++		spdk_bs_trim_free(bs, next, STEP, ut_trimmed, NULL);
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++		poll_threads();
++		SPDK_CU_ASSERT_FATAL(g_ut_trimmed.calls == 1 && g_ut_trimmed.rc == 0);
++		SPDK_CU_ASSERT_FATAL(g_ut_trimmed.next == 0 || g_ut_trimmed.next > next);
++		CU_ASSERT(g_ut_trimmed.clusters > 0 && g_ut_trimmed.clusters <= STEP);
++		trimmed += g_ut_trimmed.clusters;
++		next = g_ut_trimmed.next;
++	} while (next != 0);
++	CU_ASSERT(trimmed == free_clusters);
++	CU_ASSERT(bs->num_free_clusters == free_clusters && bs->num_freed_clusters == 0);
++	CU_ASSERT(g_ut_unmaps.most <= BS_TRIM_FREE_RUNS + 1);
++	/* side by side, they are one range */
++	CU_ASSERT(g_ut_unmaps.asked < CLUSTERS + 10);
++	for (c = 0; c < bs->total_clusters; c++) {
++		CU_ASSERT(spdk_bit_pool_is_allocated(bs->used_clusters, c) || ut_cluster_is(bs, c, 0));
++	}
++	CU_ASSERT(ut_count_clusters(blob[1], channel, CLUSTERS, 0x5a) == CLUSTERS);
++
++	/* From the last one, and from after the end */
++	spdk_bs_trim_free(bs, last, STEP, ut_trimmed, NULL);
++	poll_threads();
++	CU_ASSERT(g_ut_trimmed.rc == 0 && g_ut_trimmed.clusters == 1 && g_ut_trimmed.next == 0);
++	spdk_bs_trim_free(bs, UINT64_MAX, STEP, ut_trimmed, NULL);
++	poll_threads();
++	CU_ASSERT(g_ut_trimmed.rc == 0 && g_ut_trimmed.clusters == 0 && g_ut_trimmed.next == 0);
++
++	/* The device fails it: said, and the clusters are free all the same */
++	dev->unmap = ut_dev_clear_failing;
++	spdk_bs_trim_free(bs, 0, STEP, ut_trimmed, NULL);
++	poll_threads();
++	CU_ASSERT(g_ut_trimmed.rc == -EIO);
++	CU_ASSERT(bs->num_free_clusters == free_clusters && bs->num_freed_clusters == 0);
++
++	/* A volume takes all but 5 clusters. A step has 2 of them, and it can have the 3 others: the write
++	 * after these waits. */
++	opts.num_clusters = free_clusters;
++	other = ut_blob_create_and_open(bs, &opts);
++	ut_fill_clusters(other, channel, free_clusters - 5, 0x77);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == 5);
++	dev->unmap = ut_dev_unmap_held;
++	g_ut_trimmed.calls = 0;
++	spdk_bs_trim_free(bs, 0, STEP, ut_trimmed, NULL);
++	poll_threads();
++	held = bs->num_freed_clusters;
++	CU_ASSERT(g_ut_trimmed.calls == 0 && held == 2 && bs->num_free_clusters == 3);
++	memset(page, 0x77, sizeof(page));
++	for (i = free_clusters - 5; i < free_clusters - 2; i++) {
++		spdk_blob_io_write(other, channel, page, bs_cluster_to_io_unit(bs, i), 1, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++	}
++	for (b = 0; b < 2; b++) {
++		write_rc[b] = -EINPROGRESS;
++		spdk_blob_io_write(other, channel, page, bs_cluster_to_io_unit(bs, i + b), 1, blob_op_complete,
++				   &write_rc[b]);
++	}
++	spdk_delay_us(BS_FREED_CLUSTERS_FLUSH_PERIOD_US);
++	poll_threads();
++	CU_ASSERT(write_rc[0] == -EINPROGRESS && write_rc[1] == -EINPROGRESS);
++	ut_release_held_unmaps();
++	CU_ASSERT(g_ut_trimmed.calls == 1 && g_ut_trimmed.rc == 0 && g_ut_trimmed.clusters == held);
++	CU_ASSERT(write_rc[0] == 0 && write_rc[1] == 0);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == 0);
++	CU_ASSERT(ut_count_clusters(other, channel, free_clusters, 0x77) == free_clusters);
++	CU_ASSERT(ut_count_clusters(blob[1], channel, CLUSTERS, 0x5a) == CLUSTERS);
++
++	/* A store that is full has nothing to give back. */
++	spdk_bs_trim_free(bs, 0, STEP, ut_trimmed, NULL);
++	poll_threads();
++	CU_ASSERT(g_ut_trimmed.calls == 2 && g_ut_trimmed.clusters == 0 && g_ut_trimmed.next == 0);
++
++	/* The unload waits for the step, and leaves what it had free on the media. */
++	dev->unmap = dev_unmap;
++	ut_blob_close_and_delete(bs, other);
++	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++	spdk_blob_close(blob[1], blob_op_complete, NULL);
++	spdk_bs_free_io_channel(channel);
++	poll_threads();
++	dev->unmap = ut_dev_unmap_held;
++	spdk_bs_trim_free(bs, 0, STEP, ut_trimmed, NULL);
++	g_bserrno = -EINPROGRESS;
++	spdk_bs_unload(bs, bs_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_ut_trimmed.calls == 2 && g_bserrno == -EINPROGRESS);
++	ut_release_held_unmaps();
++	CU_ASSERT(g_ut_trimmed.calls == 3 && g_bserrno == 0);
++	dev = init_dev();
++	spdk_bs_load(dev, &bs_opts, bs_op_with_handle_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
++	CU_ASSERT(spdk_bs_free_cluster_count(g_bs) == free_clusters);
++	spdk_bs_unload(g_bs, bs_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	g_bs = NULL;
++}
++
+ /*
+  * Evariops 0266: a volume shrinks again while the clusters of its first shrink are cleared. Those of
+  * the second one are its own on the media until its metadata is written again: another volume takes
+@@ -14877,6 +15060,7 @@ main(int argc, char **argv)
+ 		CU_ADD_TEST(suite_bs, blob_delete_with_unmaps_that_fail);
+ 		CU_ADD_TEST(suite, blob_delete_scattered);
+ 		CU_ADD_TEST(suite, blob_shrink_during_a_shrink);
++		CU_ADD_TEST(suite, blob_trim_free);
+ 		CU_ADD_TEST(suite_bs, blob_resizes_count_their_clusters);
+ 		CU_ADD_TEST(suite, blob_sync_during_its_snapshot);
+ 		CU_ADD_TEST(suite, blob_snapshot_during_a_resize);

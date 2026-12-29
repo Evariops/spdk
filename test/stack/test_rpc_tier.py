@@ -396,6 +396,54 @@ class Tier(ContractTest):
             self.rpc("bdev_lvol_delete", name=name)
         self.assertEqual(free_clusters(), free)
 
+    def test_trim_of_what_is_free(self):
+        """A disk that was full of something is given back all that no volume has, by steps, and keeps
+        what one has."""
+        old = self.disk("old", SIZE)
+        with open(old.path, "r+b") as f:
+            f.write(b"\xee" * SIZE)
+        self.rpc("bdev_aio_create", name="old", filename=old.path, block_size=BLOCK, fallocate=True)
+        uuid = self.rpc("bdev_lvol_create_lvstore", bdev_name="old", lvs_name="lvs", cluster_sz=MIB,
+                        clear_method="none")
+        self.rpc("bdev_lvol_create_lvstore", bdev_name="d0", lvs_name="deaf", cluster_sz=MIB)
+        self.rpc("bdev_lvol_create", lvol_name="v", size_in_mib=8, lvs_name="lvs",
+                 thin_provision=True)
+        nqn = "nqn.2026-12.io.evariops:v"
+        port = free_port()
+        export(self.tgt, port, nqn, "lvs/v")
+        vol = Volume(8 * MIB, self.rng)
+        vol.host = Host(port, nqn)
+        for c in range(0, 8, 2):
+            vol.write(c * CLUSTER_BLOCKS, CLUSTER_BLOCKS)
+
+        def held():
+            return os.stat(old.path).st_blocks * 512
+
+        def free():
+            return next(s for s in self.rpc("bdev_lvol_get_lvstores")
+                        if s["name"] == "lvs")["free_clusters"]
+        before, total = held(), free()
+        self.assertGreater(total, 40)
+        step = self.ask("bdev_lvol_trim_free", optional={"lvs_name": "lvs", "start_cluster": 0,
+                                                         "max_clusters": 10},
+                        refused=[(errno.EINVAL, {"lvs_name": None}), (errno.EINVAL, {"uuid": uuid}),
+                                 (errno.EINVAL, {"max_clusters": 0}),
+                                 (errno.ENODEV, {"lvs_name": "nobody"}),
+                                 # a disk that takes no unmap
+                                 (errno.ENOTSUP, {"lvs_name": "deaf"})])
+        self.assertEqual(step["trimmed_clusters"], 10)
+        trimmed = 10
+        while step["next_cluster"]:
+            vol.write(self.rng.randrange(4) * 2 * CLUSTER_BLOCKS, 9)
+            step = self.rpc("bdev_lvol_trim_free", uuid=uuid, start_cluster=step["next_cluster"],
+                            max_clusters=10)
+            self.assertLessEqual(step["trimmed_clusters"], 10)
+            trimmed += step["trimmed_clusters"]
+        self.assertEqual((trimmed, free()), (total, total))
+        self.assertLessEqual(held(), before - total * MIB)
+        vol.check(self)
+        vol.host.close()
+
     def test_layers_deleted_during_a_flat_copy(self):
         """A flat copy reads all the layers until its end. Those under the snapshot are deleted in the
         meantime, but for the one it stands on, and the copy is the snapshot as it was."""
