@@ -158,6 +158,8 @@ A cluster is unmapped when it is given up, once. What was given up while the dri
 
 A raid1 write to a **thin** member that is full returns NVMe `CAPACITY_EXCEEDED` to the host **without** failing the member: the write is NACKed and no leg is silently degraded away. **Divergence follows, by design**: both legs stay ONLINE but now disagree on that block. A NACKed write has indeterminate content, so this is correct block semantics, and the fork does **not** auto-reconverge. Treat that LBA as undefined until it is rewritten, and keep thin reservations symmetric across legs (placement-side) so the case stays rare. The raid counts it in `content_doubts` (below): it is for the control-plane to order the verify, and the repair, that settle it.
 
+A raid1 write that **every** member refuses with a reservation conflict returns NVMe `ASYMMETRIC_ACCESS_INACCESSIBLE` to the host, and fails no member: the volume has another writer (patch 0306). The raid stays until it is deleted. A member that refuses alone what another one took is failed.
+
 **The write-intent map needs room too** (0221). A thin member that has none for its map stays in the raid without it, as long as no other member lacks it: the map of the others tells what to compare. Once two members lack it, the first write to a region left alone is answered `CAPACITY_EXCEEDED`, wherever its own blocks are, and the raid says so once in its log. A write to a region that is on the map goes on, and the others do again once a member has room. A volume with clusters of 1 MiB or more has the one of the map since the raid was created, and its own copy after a snapshot (0222): this is left for a store that was full already when the snapshot was taken.
 
 ## Repair and rebuild

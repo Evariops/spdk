@@ -308,6 +308,96 @@ test_a_full_leg_without_a_command_for_zeroes(void)
 	check_full_leg(true, true);
 }
 
+/* Answers what the legs hold: those of refusing for a reservation of another host, and the others as
+ * they do. */
+static void
+answer_held(uint32_t refusing)
+{
+	struct ut_disk_io *io, *tmp;
+	struct spdk_bdev_io *bdev_io;
+	uint8_t i;
+
+	TAILQ_FOREACH_SAFE(io, &g_ut_held, link, tmp) {
+		bdev_io = spdk_bdev_io_from_ctx(io);
+		for (i = 0; bdev_io->bdev != &g_legs[i]->bdev; i++) {
+		}
+		if (refusing & (1u << i)) {
+			TAILQ_REMOVE(&g_ut_held, io, link);
+			g_legs[i]->held--;
+			spdk_bdev_io_complete_nvme_status(bdev_io, 0, SPDK_NVME_SCT_GENERIC,
+							  SPDK_NVME_SC_RESERVATION_CONFLICT);
+		}
+	}
+	for (i = 0; i < 3; i++) {
+		g_legs[i]->hold = false;
+		leg_release(g_legs[i]);
+	}
+	settle();
+}
+
+static int g_sct, g_sc;
+
+static void
+fenced_done(struct spdk_bdev_io *bdev_io, bool success, void *ctx)
+{
+	uint32_t cdw0;
+
+	spdk_bdev_io_get_nvme_status(bdev_io, &cdw0, &g_sct, &g_sc);
+	ut_host_done(bdev_io, success, ctx);
+}
+
+/* Another writer took the reservation of every leg: none of them is at fault, and all stay. A raid
+ * that put them out went, its namespace with it, and a host with no other path yet lost its
+ * filesystem. It is told that the path is not the one. */
+static void
+test_a_raid_that_was_fenced_keeps_its_legs(void)
+{
+	const enum spdk_bdev_io_type types[] = {
+		SPDK_BDEV_IO_TYPE_FLUSH, SPDK_BDEV_IO_TYPE_WRITE_ZEROES, SPDK_BDEV_IO_TYPE_UNMAP,
+	};
+	uint32_t i, leg;
+
+	bench_open_raid(3);
+	for (i = 0; i < SPDK_COUNTOF(types); i++) {
+		for (leg = 0; leg < 3; leg++) {
+			g_legs[leg]->hold = true;
+		}
+		g_sct = g_sc = -1;
+		g_host.outstanding++;
+		CU_ASSERT((types[i] == SPDK_BDEV_IO_TYPE_FLUSH ? spdk_bdev_flush_blocks :
+			   types[i] == SPDK_BDEV_IO_TYPE_UNMAP ? spdk_bdev_unmap_blocks :
+			   spdk_bdev_write_zeroes_blocks)(g_host.desc, g_host.ch, 0, DATA,
+							  fenced_done, &g_host) == 0);
+		settle();
+		CU_ASSERT(g_host.outstanding == 1);
+		answer_held(7);
+		CU_ASSERT(g_host.outstanding == 0 && g_host.last_status != 0);
+		CU_ASSERT(g_sct == SPDK_NVME_SCT_PATH &&
+			  g_sc == SPDK_NVME_SC_ASYMMETRIC_ACCESS_INACCESSIBLE);
+		CU_ASSERT(num_serving() == 3 && g_cbt.opened == 0);
+	}
+	/* it may write again: nothing was kept of the refusals */
+	CU_ASSERT(host_write(0, DATA, 0x33) == 0);
+	bench_close(9);
+}
+
+/* A leg that refuses alone what the others took has missed it, whatever its reason. */
+static void
+test_a_leg_that_refuses_alone_leaves(void)
+{
+	bench_open_raid(3);
+	g_legs[0]->hold = g_legs[1]->hold = g_legs[2]->hold = true;
+	start_write(4, 2, 0x22);
+	CU_ASSERT(g_host.outstanding == 1);
+	answer_held(1u << 1);
+	write_acknowledged(4, 2, 0x22);
+	/* the quiesce looks now and then whether the writes are over */
+	settle_for(10 * 1000);
+	CU_ASSERT(member(g_legs[1]) == NULL && num_serving() == 2);
+	CU_ASSERT(g_cbt.opened == 1);
+	bench_close(9);
+}
+
 /* The legs of a raid1 are told of zeroes, not sent them. They are data: a leg that fails them, or
  * that waits for its rebuild, is as with a write. */
 static void
@@ -1212,6 +1302,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_member_fails_while_it_is_removed);
 	CU_ADD_TEST(suite, test_a_full_leg_is_told_to_the_host);
 	CU_ADD_TEST(suite, test_a_full_leg_without_a_command_for_zeroes);
+	CU_ADD_TEST(suite, test_a_raid_that_was_fenced_keeps_its_legs);
+	CU_ADD_TEST(suite, test_a_leg_that_refuses_alone_leaves);
 	CU_ADD_TEST(suite, test_zeroes_reach_the_legs);
 	CU_ADD_TEST(suite, test_leg_that_takes_no_trim);
 	CU_ADD_TEST(suite, test_leg_that_took_no_trim_is_out);
