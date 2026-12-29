@@ -1,0 +1,159 @@
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 644f4ff..8a161b6 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -238,13 +238,25 @@ bs_freed_clusters_flushed(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	}
+ }
+ 
++/* What was written is durable when cb_fn is called. A device without a flush has no cache. */
++static void
++bs_flush_dev(spdk_bs_sequence_t *seq, struct spdk_blob_store *bs, spdk_bs_sequence_cpl cb_fn,
++	     void *cb_arg)
++{
++	spdk_bs_batch_t *batch = bs_sequence_to_batch(seq, cb_fn, cb_arg);
++
++	if (bs->dev->flush != NULL) {
++		bs_batch_flush_dev(batch);
++	}
++	bs_batch_close(batch);
++}
++
+ static void
+ bs_freed_clusters_drained(void *arg, int bserrno)
+ {
+ 	struct spdk_blob_store *bs = arg;
+ 	struct spdk_bs_cpl cpl = { .type = SPDK_BS_CPL_TYPE_NONE };
+ 	spdk_bs_sequence_t *seq;
+-	spdk_bs_batch_t *batch;
+ 
+ 	seq = bs_sequence_start_bs(bs->md_channel, &cpl);
+ 	if (seq == NULL) {
+@@ -252,11 +264,7 @@ bs_freed_clusters_drained(void *arg, int bserrno)
+ 		TAILQ_CONCAT(&bs->freed_clusters, &bs->flushing_clusters, link);
+ 		return;
+ 	}
+-	batch = bs_sequence_to_batch(seq, bs_freed_clusters_flushed, bs);
+-	if (bs->dev->flush != NULL) {
+-		bs_batch_flush_dev(batch);
+-	}
+-	bs_batch_close(batch);
++	bs_flush_dev(seq, bs, bs_freed_clusters_flushed, bs);
+ }
+ 
+ /*
+@@ -2874,12 +2882,7 @@ static void
+ blob_persist_flush(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx *ctx,
+ 		   spdk_bs_sequence_cpl next)
+ {
+-	spdk_bs_batch_t *batch = bs_sequence_to_batch(seq, next, ctx);
+-
+-	if (ctx->blob->bs->dev->flush != NULL) {
+-		bs_batch_flush_dev(batch);
+-	}
+-	bs_batch_close(batch);
++	bs_flush_dev(seq, ctx->blob->bs, next, ctx);
+ }
+ 
+ static void
+@@ -3485,6 +3488,24 @@ bs_mark_dirty_write_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	free(ctx);
+ }
+ 
++/*
++ * Evariops 0245: a store that says it is clean is loaded with the lists of what is in use as its
++ * last stop wrote them. It says so no more, durably, before the metadata these lists do not know of
++ * is written: with the power gone in between, the next load gave to others what a volume had just
++ * been given, or did not find the volume.
++ */
++static void
++bs_mark_dirty_written(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_bs_mark_dirty *ctx = cb_arg;
++
++	if (bserrno != 0) {
++		bs_mark_dirty_write_cpl(seq, ctx, bserrno);
++		return;
++	}
++	bs_flush_dev(seq, ctx->bs, bs_mark_dirty_write_cpl, ctx);
++}
++
+ static void bs_write_super(spdk_bs_sequence_t *seq, struct spdk_blob_store *bs,
+ 			   struct spdk_bs_super_block *super, spdk_bs_sequence_cpl cb_fn, void *cb_arg);
+ 
+@@ -3511,7 +3532,7 @@ bs_mark_dirty_write(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 		ctx->super->size = ctx->bs->dev->blockcnt * ctx->bs->dev->blocklen;
+ 	}
+ 
+-	bs_write_super(seq, ctx->bs, ctx->super, bs_mark_dirty_write_cpl, ctx);
++	bs_write_super(seq, ctx->bs, ctx->super, bs_mark_dirty_written, ctx);
+ }
+ 
+ static void
+@@ -7719,6 +7740,25 @@ bs_unload_write_super_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	bs_unload_finish(ctx, bserrno);
+ }
+ 
++/*
++ * Evariops 0245: the lists are durable, the super block may say that they are good. It need not be
++ * durable itself: without it the next load tells what is in use from the blobs.
++ */
++static void
++bs_unload_write_super(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_bs_load_ctx	*ctx = cb_arg;
++
++	if (bserrno != 0) {
++		bs_unload_finish(ctx, bserrno);
++		return;
++	}
++
++	ctx->super->clean = 1;
++
++	bs_write_super(seq, ctx->bs, ctx->super, bs_unload_write_super_cpl, ctx);
++}
++
+ static void
+ bs_unload_write_used_clusters_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+@@ -7732,9 +7772,7 @@ bs_unload_write_used_clusters_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bse
+ 		return;
+ 	}
+ 
+-	ctx->super->clean = 1;
+-
+-	bs_write_super(seq, ctx->bs, ctx->super, bs_unload_write_super_cpl, ctx);
++	bs_flush_dev(seq, ctx->bs, bs_unload_write_super, ctx);
+ }
+ 
+ static void
+@@ -13335,7 +13373,7 @@ bs_grow_live_done(struct spdk_bs_grow_ctx *ctx, int bserrno)
+ }
+ 
+ static void
+-bs_grow_live_super_write_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++bs_grow_live_super_durable(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {
+ 	struct spdk_bs_grow_ctx	*ctx = cb_arg;
+ 	struct spdk_blob_store *bs = ctx->bs;
+@@ -13382,6 +13420,20 @@ bs_grow_live_super_write_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ 	bs_grow_live_done(ctx, 0);
+ }
+ 
++static void
++bs_grow_live_super_write_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	struct spdk_bs_grow_ctx	*ctx = cb_arg;
++
++	if (bserrno != 0) {
++		bs_grow_live_done(ctx, bserrno);
++		return;
++	}
++	/* Evariops 0245: as bs_mark_dirty_written(), and before a blob has a cluster past the
++	 * former size, which no load would take. */
++	bs_flush_dev(seq, ctx->bs, bs_grow_live_super_durable, ctx);
++}
++
+ static void
+ bs_grow_live_load_super_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+ {

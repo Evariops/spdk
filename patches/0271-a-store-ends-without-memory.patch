@@ -1,0 +1,142 @@
+diff --git a/include/spdk_internal/lvolstore.h b/include/spdk_internal/lvolstore.h
+index aa5f068..ca964da 100644
+--- a/include/spdk_internal/lvolstore.h
++++ b/include/spdk_internal/lvolstore.h
+@@ -108,6 +108,8 @@ struct spdk_lvol_store {
+ 	spdk_bs_esnap_dev_create	esnap_bs_dev_create;
+ 	RB_HEAD(degraded_lvol_sets_tree, spdk_lvs_degraded_lvol_set)	degraded_lvol_sets_tree;
+ 	struct spdk_thread		*thread;
++	/* Evariops 0271: for its end, which may come when there is no memory */
++	struct spdk_lvs_destroy_req	*end_req;
+ };
+ 
+ struct spdk_lvol {
+diff --git a/lib/lvol/lvol.c b/lib/lvol/lvol.c
+index ffbd64d..575a18e 100644
+--- a/lib/lvol/lvol.c
++++ b/lib/lvol/lvol.c
+@@ -69,6 +69,11 @@ lvs_alloc(void)
+ 	if (lvs == NULL) {
+ 		return NULL;
+ 	}
++	lvs->end_req = calloc(1, sizeof(*lvs->end_req));
++	if (lvs->end_req == NULL) {
++		free(lvs);
++		return NULL;
++	}
+ 
+ 	TAILQ_INIT(&lvs->lvols);
+ 	TAILQ_INIT(&lvs->pending_lvols);
+@@ -92,6 +97,7 @@ lvs_free(struct spdk_lvol_store *lvs)
+ 
+ 	assert(RB_EMPTY(&lvs->degraded_lvol_sets_tree));
+ 
++	free(lvs->end_req);
+ 	free(lvs);
+ }
+ 
+@@ -858,7 +864,7 @@ spdk_lvs_rename(struct spdk_lvol_store *lvs, const char *new_name,
+ static void
+ _lvs_unload_cb(void *cb_arg, int lvserrno)
+ {
+-	struct spdk_lvs_req *lvs_req = cb_arg;
++	struct spdk_lvs_destroy_req *lvs_req = cb_arg;
+ 
+ 	SPDK_INFOLOG(lvol, "Lvol store unloaded\n");
+ 	assert(lvs_req->cb_fn != NULL);
+@@ -870,7 +876,7 @@ int
+ spdk_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
+ 		void *cb_arg)
+ {
+-	struct spdk_lvs_req *lvs_req;
++	struct spdk_lvs_destroy_req *lvs_req;
+ 	struct spdk_lvol *lvol, *tmp;
+ 
+ 	if (lvs == NULL) {
+@@ -896,12 +902,9 @@ spdk_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
+ 		lvol_free(lvol);
+ 	}
+ 
+-	lvs_req = calloc(1, sizeof(*lvs_req));
+-	if (!lvs_req) {
+-		SPDK_ERRLOG("Cannot alloc memory for lvol store request pointer\n");
+-		return -ENOMEM;
+-	}
+-
++	/* Evariops 0271: without memory for one, the volumes were freed and nobody called back */
++	lvs_req = lvs->end_req;
++	lvs->end_req = NULL;
+ 	lvs_req->cb_fn = cb_fn;
+ 	lvs_req->cb_arg = cb_arg;
+ 
+@@ -983,12 +986,8 @@ spdk_lvs_destroy(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
+ 		free(iter_lvol);
+ 	}
+ 
+-	lvs_req = calloc(1, sizeof(*lvs_req));
+-	if (!lvs_req) {
+-		SPDK_ERRLOG("Cannot alloc memory for lvol store request pointer\n");
+-		return -ENOMEM;
+-	}
+-
++	lvs_req = lvs->end_req;
++	lvs->end_req = NULL;
+ 	lvs_req->cb_fn = cb_fn;
+ 	lvs_req->cb_arg = cb_arg;
+ 	lvs_req->lvs = lvs;
+diff --git a/test/unit/lib/lvol/lvol.c/lvol_ut.c b/test/unit/lib/lvol/lvol.c/lvol_ut.c
+index 5ca086b..e658125 100644
+--- a/test/unit/lib/lvol/lvol.c/lvol_ut.c
++++ b/test/unit/lib/lvol/lvol.c/lvol_ut.c
+@@ -749,6 +749,43 @@ lvs_init_destroy_success(void)
+ 	g_lvol_store = NULL;
+ }
+ 
++/* Whoever ends a store is called back, though there is no memory left. */
++static void
++lvs_end_without_memory(void)
++{
++	struct lvol_ut_bs_dev dev;
++	struct spdk_lvs_opts opts;
++	int i, rc;
++
++	for (i = 0; i < 2; i++) {
++		init_dev(&dev);
++		spdk_lvs_opts_init(&opts);
++		snprintf(opts.name, sizeof(opts.name), "lvs");
++		rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
++		CU_ASSERT(rc == 0 && g_lvserrno == 0);
++		SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
++		spdk_lvol_create(g_lvol_store, "lvol", 10, false, LVOL_CLEAR_WITH_DEFAULT,
++				 lvol_op_with_handle_complete, NULL);
++		SPDK_CU_ASSERT_FATAL(g_lvserrno == 0 && g_lvol != NULL);
++		spdk_lvol_close(g_lvol, op_complete, NULL);
++		if (i == 1) {
++			spdk_lvol_destroy(g_lvol, op_complete, NULL);
++		}
++
++		g_lvserrno = -1;
++		MOCK_SET(calloc, NULL);
++		rc = i == 0 ? spdk_lvs_unload(g_lvol_store, op_complete, NULL) :
++		     spdk_lvs_destroy(g_lvol_store, op_complete, NULL);
++		MOCK_CLEAR(calloc);
++		CU_ASSERT(rc == 0 && g_lvserrno == 0);
++		CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
++		g_lvol_store = NULL;
++		if (i == 0) {
++			free_dev(&dev);
++		}
++	}
++}
++
+ static void
+ lvs_init_opts_success(void)
+ {
+@@ -3584,6 +3621,7 @@ main(int argc, char **argv)
+ 
+ 	CU_ADD_TEST(suite, lvs_init_unload_success);
+ 	CU_ADD_TEST(suite, lvs_init_destroy_success);
++	CU_ADD_TEST(suite, lvs_end_without_memory);
+ 	CU_ADD_TEST(suite, lvs_init_opts_success);
+ 	CU_ADD_TEST(suite, lvs_unload_lvs_is_null_fail);
+ 	CU_ADD_TEST(suite, lvs_names);

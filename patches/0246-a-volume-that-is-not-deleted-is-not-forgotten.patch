@@ -1,0 +1,322 @@
+diff --git a/include/spdk_internal/lvolstore.h b/include/spdk_internal/lvolstore.h
+index f302b8a..7efd8aa 100644
+--- a/include/spdk_internal/lvolstore.h
++++ b/include/spdk_internal/lvolstore.h
+@@ -118,6 +118,8 @@ struct spdk_lvol {
+ 	struct spdk_bdev		*bdev;
+ 	int				ref_count;
+ 	bool				action_in_progress;
++	/* Evariops 0246: closed, its blob still there: the deletion can be asked again */
++	bool				delete_failed;
+ 	/* Evariops 0151: the operations on the blob that keep the bdev open: a step of an inflate, a
+ 	 * relocation. A deletion waits for them. */
+ 	uint32_t			bdev_ops;
+diff --git a/lib/lvol/lvol.c b/lib/lvol/lvol.c
+index d42d818..c4253a3 100644
+--- a/lib/lvol/lvol.c
++++ b/lib/lvol/lvol.c
+@@ -986,16 +986,16 @@ lvol_close_blob_cb(void *cb_arg, int lvolerrno)
+ 	struct spdk_lvol_req *req = cb_arg;
+ 	struct spdk_lvol *lvol = req->lvol;
+ 
++	/* Evariops 0246: closed all the same (0091): the volume kept a blob that was freed. */
+ 	if (lvolerrno < 0) {
+-		SPDK_ERRLOG("Could not close blob on lvol\n");
+-		goto end;
++		SPDK_ERRLOG("lvol %s: closed, its metadata not written: %s\n", lvol->unique_id,
++			    spdk_strerror(-lvolerrno));
+ 	}
+ 
+ 	lvol->ref_count--;
+ 	lvol->blob = NULL;
+ 	SPDK_INFOLOG(lvol, "Lvol %s closed\n", lvol->unique_id);
+ 
+-end:
+ 	lvol->action_in_progress = false;
+ 	req->cb_fn(req->cb_arg, lvolerrno);
+ 	free(req);
+@@ -1017,14 +1017,23 @@ lvol_delete_blob_cb(void *cb_arg, int lvolerrno)
+ 	struct spdk_lvol *lvol = req->lvol;
+ 	struct spdk_lvol *clone_lvol = req->clone_lvol;
+ 
+-	if (lvolerrno < 0) {
+-		SPDK_ERRLOG("Could not remove blob on lvol gracefully - forced removal\n");
+-	} else {
+-		SPDK_INFOLOG(lvol, "Lvol %s deleted\n", lvol->unique_id);
++	/* Evariops 0246: the blob is there still: forgotten, the volume could not be asked to go
++	 * again before the next load, which has it back. One that is not there is deleted. */
++	if (lvolerrno < 0 && lvolerrno != -ENOENT) {
++		SPDK_ERRLOG("lvol %s: not deleted: %s\n", lvol->unique_id,
++			    spdk_strerror(-lvolerrno));
++		lvol->action_in_progress = false;
++		lvol->delete_failed = true;
++		/* closed, it waits for no external snapshot */
++		spdk_lvs_esnap_missing_remove(lvol);
++		req->cb_fn(req->cb_arg, lvolerrno);
++		free(req);
++		return;
+ 	}
++	SPDK_INFOLOG(lvol, "Lvol %s deleted\n", lvol->unique_id);
+ 
+ 	if (lvol->degraded_set != NULL) {
+-		if (clone_lvol != NULL) {
++		if (clone_lvol != NULL && clone_lvol->blob != NULL) {
+ 			/*
+ 			 * A degraded esnap clone that has a blob clone has been deleted. clone_lvol
+ 			 * becomes an esnap clone and needs to be associated with the
+@@ -1041,7 +1050,7 @@ lvol_delete_blob_cb(void *cb_arg, int lvolerrno)
+ 
+ 	TAILQ_REMOVE(&lvol->lvol_store->lvols, lvol, link);
+ 	lvol_free(lvol);
+-	req->cb_fn(req->cb_arg, lvolerrno);
++	req->cb_fn(req->cb_arg, 0);
+ 	free(req);
+ }
+ 
+@@ -1568,6 +1577,8 @@ spdk_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_
+ 		cb_fn(cb_arg, -EBUSY);
+ 		return;
+ 	}
++	/* until the blobstore is asked */
++	lvol->delete_failed = true;
+ 
+ 	req = calloc(1, sizeof(*req));
+ 	if (!req) {
+@@ -1594,6 +1605,7 @@ spdk_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_
+ 	}
+ 
+ 	lvol->action_in_progress = true;
++	lvol->delete_failed = false;
+ 
+ 	spdk_bs_delete_blob(bs, lvol->blob_id, lvol_delete_blob_cb, req);
+ }
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index 9d0da3f..8c6f290 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -512,6 +512,22 @@ _vbdev_lvs_remove_cb(void *cb_arg, int lvserrno)
+ 	free(req);
+ }
+ 
++/* From this one on, the first that is not closed */
++static struct spdk_lvol *
++_vbdev_lvs_open_lvol(struct spdk_lvol *lvol)
++{
++	while (lvol != NULL && lvol->ref_count == 0) {
++		lvol = TAILQ_NEXT(lvol, link);
++	}
++	return lvol;
++}
++
++static bool
++_vbdev_lvs_are_lvols_closed(struct spdk_lvol_store *lvs)
++{
++	return _vbdev_lvs_open_lvol(TAILQ_FIRST(&lvs->lvols)) == NULL;
++}
++
+ static void
+ _vbdev_lvs_remove_lvol_cb(void *cb_arg, int lvolerrno)
+ {
+@@ -523,36 +539,26 @@ _vbdev_lvs_remove_lvol_cb(void *cb_arg, int lvolerrno)
+ 		SPDK_DEBUGLOG(vbdev_lvol, "Lvol removed with errno %d\n", lvolerrno);
+ 	}
+ 
+-	if (TAILQ_EMPTY(&lvs->lvols)) {
++	if (_vbdev_lvs_are_lvols_closed(lvs)) {
+ 		spdk_lvs_destroy(lvs, _vbdev_lvs_remove_cb, lvs_bdev);
+ 		return;
+ 	}
+ 
+-	lvol = TAILQ_FIRST(&lvs->lvols);
+-	while (lvol != NULL) {
+-		if (spdk_lvol_deletable(lvol)) {
++	TAILQ_FOREACH(lvol, &lvs->lvols, link) {
++		if (lvolerrno == 0 && lvol->ref_count != 0 && spdk_lvol_deletable(lvol)) {
+ 			_vbdev_lvol_destroy(lvol, _vbdev_lvs_remove_lvol_cb, lvs_bdev);
+ 			return;
+ 		}
+-		lvol = TAILQ_NEXT(lvol, link);
+ 	}
+ 
+-	/* If no lvol is deletable, that means there is circular dependency. */
+-	SPDK_ERRLOG("Lvols left in lvs, but unable to delete.\n");
+-	assert(false);
+-}
+-
+-static bool
+-_vbdev_lvs_are_lvols_closed(struct spdk_lvol_store *lvs)
+-{
+-	struct spdk_lvol *lvol;
+-
+-	TAILQ_FOREACH(lvol, &lvs->lvols, link) {
+-		if (lvol->ref_count != 0) {
+-			return false;
+-		}
++	/* Evariops 0246: one could not be deleted, nor the snapshot it comes from. They need not
++	 * be: the others are closed, and the store goes with all it has. */
++	lvol = _vbdev_lvs_open_lvol(TAILQ_FIRST(&lvs->lvols));
++	if (lvol->bdev == NULL) {
++		spdk_lvol_close(lvol, _vbdev_lvs_remove_lvol_cb, lvs_bdev);
++		return;
+ 	}
+-	return true;
++	spdk_bdev_unregister(lvol->bdev, _vbdev_lvs_remove_lvol_cb, lvs_bdev);
+ }
+ 
+ static void
+@@ -619,7 +625,9 @@ _vbdev_lvs_remove(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void
+ 		_vbdev_lvs_remove_lvol_cb(lvs_bdev, 0);
+ 		return;
+ 	}
+-	TAILQ_FOREACH_SAFE(lvol, &lvs->lvols, link, tmp) {
++	/* Evariops 0246: the store may go with the last one that was open. */
++	for (lvol = _vbdev_lvs_open_lvol(TAILQ_FIRST(&lvs->lvols)); lvol != NULL; lvol = tmp) {
++		tmp = _vbdev_lvs_open_lvol(TAILQ_NEXT(lvol, link));
+ 		if (lvol->bdev == NULL) {
+ 			spdk_lvol_close(lvol, _vbdev_lvs_remove_bdev_unregistered_cb, lvs_bdev);
+ 			continue;
+@@ -751,6 +759,9 @@ _vbdev_lvol_unregister_cb(void *ctx, int lvolerrno)
+ 	struct lvol_bdev *lvol_bdev = ctx;
+ 	struct lvol_store_bdev *lvs_bdev = lvol_bdev->lvs_bdev;
+ 
++	/* Evariops 0229: the volume may outlive its bdev, as its blob is deleted */
++	lvol_bdev->lvol->bdev = NULL;
++
+ 	if (g_shutdown_started && _vbdev_lvs_are_lvols_closed(lvs_bdev->lvs)) {
+ 		/* Teardown initiation (see vbdev_lvs_tier_usage_unregister). */
+ 		vbdev_lvs_tier_usage_unregister(lvs_bdev);
+@@ -785,7 +796,8 @@ _vbdev_lvol_destroy_cb(void *cb_arg, int bdeverrno)
+ 	struct vbdev_lvol_destroy_ctx *ctx = cb_arg;
+ 	struct spdk_lvol *lvol = ctx->lvol;
+ 
+-	if (bdeverrno < 0) {
++	/* Evariops 0246: closed with an error, it lacks metadata that it is about to lose. */
++	if (bdeverrno < 0 && lvol->ref_count != 0) {
+ 		SPDK_INFOLOG(vbdev_lvol, "Could not unregister bdev during lvol (%s) destroy\n",
+ 			     lvol->unique_id);
+ 		ctx->cb_fn(ctx->cb_arg, bdeverrno);
+@@ -819,6 +831,17 @@ _vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *c
+ 		return;
+ 	}
+ 
++	/* Evariops 0246: closed by a deletion that failed, its blob is all that is left. */
++	if (lvol->delete_failed) {
++		spdk_lvol_destroy(lvol, cb_fn, cb_arg);
++		return;
++	}
++	if (lvol->ref_count == 0) {
++		/* It is being opened, or deleted. */
++		cb_fn(cb_arg, -EBUSY);
++		return;
++	}
++
+ 	ctx = calloc(1, sizeof(*ctx));
+ 	if (!ctx) {
+ 		cb_fn(cb_arg, -ENOMEM);
+diff --git a/module/bdev/lvol/vbdev_lvol_rpc.c b/module/bdev/lvol/vbdev_lvol_rpc.c
+index b8d9b79..813baf0 100644
+--- a/module/bdev/lvol/vbdev_lvol_rpc.c
++++ b/module/bdev/lvol/vbdev_lvol_rpc.c
+@@ -889,13 +889,20 @@ rpc_dump_lvol(struct spdk_json_write_ctx *w, struct spdk_lvol *lvol)
+ 	spdk_json_write_named_string_fmt(w, "alias", "%s/%s", lvs->name, lvol->name);
+ 	spdk_json_write_named_string(w, "uuid", lvol->uuid_str);
+ 	spdk_json_write_named_string(w, "name", lvol->name);
+-	spdk_json_write_named_bool(w, "is_thin_provisioned", spdk_blob_is_thin_provisioned(lvol->blob));
+-	spdk_json_write_named_bool(w, "is_snapshot", spdk_blob_is_snapshot(lvol->blob));
+-	spdk_json_write_named_bool(w, "is_clone", spdk_blob_is_clone(lvol->blob));
+-	spdk_json_write_named_bool(w, "is_esnap_clone", spdk_blob_is_esnap_clone(lvol->blob));
+-	spdk_json_write_named_bool(w, "is_degraded", spdk_blob_is_degraded(lvol->blob));
+-	spdk_json_write_named_uint64(w, "num_allocated_clusters",
+-				     spdk_blob_get_num_allocated_clusters(lvol->blob));
++	if (lvol->delete_failed) {
++		/* Evariops 0246: its blob is closed, and says nothing more. */
++		spdk_json_write_named_bool(w, "delete_failed", true);
++	} else {
++		spdk_json_write_named_bool(w, "is_thin_provisioned",
++					   spdk_blob_is_thin_provisioned(lvol->blob));
++		spdk_json_write_named_bool(w, "is_snapshot", spdk_blob_is_snapshot(lvol->blob));
++		spdk_json_write_named_bool(w, "is_clone", spdk_blob_is_clone(lvol->blob));
++		spdk_json_write_named_bool(w, "is_esnap_clone",
++					   spdk_blob_is_esnap_clone(lvol->blob));
++		spdk_json_write_named_bool(w, "is_degraded", spdk_blob_is_degraded(lvol->blob));
++		spdk_json_write_named_uint64(w, "num_allocated_clusters",
++					     spdk_blob_get_num_allocated_clusters(lvol->blob));
++	}
+ 
+ 	spdk_json_write_named_object_begin(w, "lvs");
+ 	spdk_json_write_named_string(w, "name", lvs->name);
+@@ -912,7 +919,7 @@ rpc_dump_lvols(struct spdk_json_write_ctx *w, struct lvol_store_bdev *lvs_bdev)
+ 	struct spdk_lvol *lvol;
+ 
+ 	TAILQ_FOREACH(lvol, &lvs->lvols, link) {
+-		if (lvol->ref_count == 0) {
++		if (lvol->ref_count == 0 && !lvol->delete_failed) {
+ 			continue;
+ 		}
+ 		rpc_dump_lvol(w, lvol);
+diff --git a/test/unit/lib/lvol/lvol.c/lvol_ut.c b/test/unit/lib/lvol/lvol.c/lvol_ut.c
+index 0bbc1f3..5ca086b 100644
+--- a/test/unit/lib/lvol/lvol.c/lvol_ut.c
++++ b/test/unit/lib/lvol/lvol.c/lvol_ut.c
+@@ -979,6 +979,7 @@ static void
+ lvol_destroy_fail(void)
+ {
+ 	struct lvol_ut_bs_dev dev;
++	struct spdk_lvol *lvol;
+ 	struct spdk_lvs_opts opts;
+ 	int rc = 0;
+ 
+@@ -1010,9 +1011,30 @@ lvol_destroy_fail(void)
+ 	spdk_lvol_close(g_lvol, op_complete, NULL);
+ 	CU_ASSERT(g_lvserrno == 0);
+ 
+-	g_remove_rc = -1;
++	/* Evariops 0246: it is there still, with its name, until a deletion succeeds. */
++	lvol = g_lvol;
++	g_remove_rc = -EIO;
++	spdk_lvol_destroy(lvol, op_complete, NULL);
++	CU_ASSERT(g_lvserrno == -EIO);
++	CU_ASSERT(TAILQ_FIRST(&g_lvol_store->lvols) == lvol);
++	CU_ASSERT(!lvol->action_in_progress);
++	CU_ASSERT(spdk_lvol_create(g_lvol_store, "lvol", 10, false, LVOL_CLEAR_WITH_DEFAULT,
++				   lvol_op_with_handle_complete, NULL) == -EEXIST);
++
++	g_remove_rc = 0;
++	spdk_lvol_destroy(lvol, op_complete, NULL);
++	CU_ASSERT(g_lvserrno == 0);
++	CU_ASSERT(TAILQ_EMPTY(&g_lvol_store->lvols));
++
++	/* One whose blob is not there is deleted. */
++	spdk_lvol_create(g_lvol_store, "lvol", 10, false, LVOL_CLEAR_WITH_DEFAULT,
++			 lvol_op_with_handle_complete, NULL);
++	CU_ASSERT(g_lvserrno == 0);
++	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
++	spdk_lvol_close(g_lvol, op_complete, NULL);
++	g_remove_rc = -ENOENT;
+ 	spdk_lvol_destroy(g_lvol, op_complete, NULL);
+-	CU_ASSERT(g_lvserrno != 0);
++	CU_ASSERT(g_lvserrno == 0);
+ 	CU_ASSERT(TAILQ_EMPTY(&g_lvol_store->lvols));
+ 	g_remove_rc = 0;
+ 
+@@ -1067,16 +1089,12 @@ lvol_close(void)
+ 	CU_ASSERT(lvol->action_in_progress == false);
+ 	lvol->ref_count = 1;
+ 
+-	/* Fail - blob close fails */
+-	lvol->blob->close_status = -1;
++	/* Fail - the metadata is not written. Evariops 0246: the blob is closed all the same. */
++	lvol->blob->close_status = -EIO;
+ 	spdk_lvol_close(lvol, op_complete, ut_cb_res_clear(&cb_res));
+-	CU_ASSERT(cb_res.err == -1);
++	CU_ASSERT(cb_res.err == -EIO);
+ 	CU_ASSERT(lvol->action_in_progress == false);
+-	lvol->blob->close_status = 0;
+-
+-	/* Success */
+-	spdk_lvol_close(lvol, op_complete, ut_cb_res_clear(&cb_res));
+-	CU_ASSERT(cb_res.err == 0);
++	CU_ASSERT(lvol->ref_count == 0 && lvol->blob == NULL);
+ 
+ 	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+ 	CU_ASSERT(rc == 0);

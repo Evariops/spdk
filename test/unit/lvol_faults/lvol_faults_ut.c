@@ -45,6 +45,7 @@ ut_fini_start_done(void)
 #include "../ut_faulty_disk.h"
 
 #include "blob/bdev/blob_bdev.c"
+#include "bdev/lvol/vbdev_lvol_rpc.c"
 #include "bdev/lvol/vbdev_lvol_tier_rpc.c"
 #include "bdev/lvol/vbdev_lvol_quiesce_rpc.c"
 #include "bdev/lvol/vbdev_lvol_inflate_rpc.c"
@@ -1271,6 +1272,99 @@ test_map_of_a_full_volume(void)
 	map_teardown(d);
 }
 
+/* ── Trims ─────────────────────────────────────────────────────────── */
+
+static uint32_t g_trimmed;
+
+static void
+trim_done(struct spdk_bdev_io *io, bool success, void *ctx)
+{
+	int sct, sc;
+
+	spdk_bdev_io_get_nvme_status(io, &g_trimmed, &sct, &sc);
+	ut_host_done(io, success, ctx);
+}
+
+/* The blocks of the volume read as c, but the three clusters in the middle, which read as trimmed */
+static bool
+volume_reads(struct ut_host *h, uint8_t c, uint8_t trimmed)
+{
+	uint64_t b;
+
+	if (ut_host_read(h, 0, 5 * 4) != 0) {
+		return false;
+	}
+	for (b = 0; b < 5 * 4; b++) {
+		if (!block_is(h->buf + b * UT_BLOCKLEN, b / 4 >= 1 && b / 4 <= 3 ? trimmed : c)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static uint32_t
+volume_trim(struct ut_host *h, uint64_t lba, uint64_t n)
+{
+	h->outstanding++;
+	h->last_status = -EINPROGRESS;
+	CU_ASSERT(spdk_bdev_unmap_blocks(h->desc, h->ch, lba, n, trim_done, h) == 0);
+	poll_some_time();
+	CU_ASSERT(h->last_status == 0);
+	return g_trimmed;
+}
+
+/* What a volume reads as after a trim does not hang on what its disk makes of one: zeroes where whole
+ * clusters were trimmed, or as before with a snapshot, and as before in what is left of a cluster. */
+static void
+test_trim(void)
+{
+	struct ut_host h = {};
+	struct ut_disk *d;
+	bool disk_trims;
+	uint64_t free_clusters;
+	int rc;
+
+	for (disk_trims = false;; disk_trims = true) {
+		d = map_setup(4000, 4, 5, true);
+		if (!disk_trims) {
+			d->bdev.io_type_supported &= ~(1u << SPDK_BDEV_IO_TYPE_UNMAP);
+		}
+		ut_host_open(&h, "lvs/v", true);
+		CU_ASSERT(ut_host_write(&h, 0, 5 * 4, 'a') == 0);
+		free_clusters = spdk_bs_free_cluster_count(store());
+		CU_ASSERT(volume_trim(&h, 1, 6) == SPDK_BDEV_UNMAP_KEPT);
+		CU_ASSERT(volume_reads(&h, 'a', 'a'));
+		CU_ASSERT(volume_trim(&h, 3, 14) == 4);
+		CU_ASSERT(volume_reads(&h, 'a', 0));
+		CU_ASSERT(spdk_bs_free_cluster_count(store()) == free_clusters + 3);
+
+		/* something holds the clusters of the volume */
+		CU_ASSERT(ut_host_write(&h, 0, 5 * 4, 'b') == 0);
+		CU_ASSERT(spdk_blob_relocate_begin(v_blob()) == 0);
+		CU_ASSERT(volume_trim(&h, 3, 14) == 4);
+		CU_ASSERT(volume_reads(&h, 'b', 0));
+		CU_ASSERT(spdk_bs_free_cluster_count(store()) == free_clusters);
+		spdk_blob_relocate_end(v_blob());
+
+		CU_ASSERT(ut_host_write(&h, 0, 5 * 4, 'c') == 0);
+		rc = -EINPROGRESS;
+		vbdev_lvol_create_snapshot(volume("lvs/v"), "s", lvol_made, &rc);
+		poll_some_time();
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(volume_trim(&h, 3, 14) == SPDK_BDEV_UNMAP_KEPT);
+		CU_ASSERT(volume_reads(&h, 'c', 'c'));
+		CU_ASSERT(ut_host_write(&h, 0, 5 * 4, 'd') == 0);
+		CU_ASSERT(volume_trim(&h, 3, 14) == SPDK_BDEV_UNMAP_KEPT);
+		CU_ASSERT(volume_reads(&h, 'd', 'd'));
+
+		ut_host_close(&h);
+		map_teardown(d);
+		if (disk_trims) {
+			break;
+		}
+	}
+}
+
 /* ── What the tier asks the store ──────────────────────────────────── */
 
 /* As bdev_tier_get_bands does it, UINT64_MAX when there is nobody to ask. */
@@ -1461,6 +1555,256 @@ test_deleted_under_an_rpc(void)
 	}
 }
 
+/* ── A disk that refuses the deletion of a volume ──────────────────── */
+
+/* A store is found again on a disk of 1 MiB at least, the default size of a cluster */
+#define PLAIN_CLUSTERS	16
+
+/* A store on one disk: v is a clone of its snapshot s, and w is beside them. */
+static void
+plain_setup(void)
+{
+	int rc = -EINPROGRESS;
+
+	ut_setup();
+	g_shutdown_started = false;
+	g_d[0] = ut_disk_create("d0", (PLAIN_CLUSTERS + 4) * CLUSTER);
+	ut_disk_faulty(g_d[0]);
+	make_store("d0", CLUSTER, 100);
+	g_base_free = spdk_bs_free_cluster_count(store());
+	make_volume("v", 2, false);
+	vbdev_lvol_create_snapshot(volume("lvs/v"), "s", lvol_made, &rc);
+	poll_some_time();
+	SPDK_CU_ASSERT_FATAL(rc == 0);
+	make_volume("w", 1, false);
+}
+
+static void
+plain_teardown(void)
+{
+	int rc = -EINPROGRESS;
+
+	if (vbdev_lvol_store_first() != NULL) {
+		vbdev_lvs_unload(vbdev_lvol_store_first()->lvs, rc_done, &rc);
+		poll_some_time();
+		CU_ASSERT(rc == 0);
+	}
+	CU_ASSERT(vbdev_lvol_store_first() == NULL);
+	ut_disk_free(g_d[0]);
+	ut_teardown();
+}
+
+/* The volumes the store lists, and those of them whose deletion failed */
+static void
+check_listed(uint32_t num, uint32_t num_failed)
+{
+	rpc_start(&g_req, rpc_bdev_lvol_get_lvols, "{\"lvs_name\":\"lvs\"}");
+	CU_ASSERT(answer_count(&g_req, "alias") == num);
+	CU_ASSERT(answer_count(&g_req, "delete_failed") == num_failed);
+	CU_ASSERT(answer_count(&g_req, "is_snapshot") == num - num_failed);
+	CU_ASSERT(rpc_end(&g_req) == 0);
+}
+
+static int
+delete_volume(const char *name)
+{
+	rpc_start(&g_req, rpc_bdev_lvol_delete, "{\"name\":\"lvs/%s\"}", name);
+	poll_some_time();
+	return rpc_end(&g_req);
+}
+
+/* The volume stays, without a bdev, until it can be deleted: asked again by the same name. Its
+ * snapshot, asked for meanwhile, goes or stays likewise. */
+static bool g_dirty;
+
+static void
+run_delete(void)
+{
+	int rc, rc_snapshot;
+
+	plain_setup();
+	if (g_dirty) {
+		/* a write of its metadata failed: the close has it to do again */
+		v_blob()->state = SPDK_BLOB_STATE_DIRTY;
+	}
+	ut_faults_on();
+	rc = delete_volume("v");
+	ut_faults_off();
+	poll_some_time();
+	CU_ASSERT(rc == 0 || ut_fault_fired());
+	CU_ASSERT(spdk_bdev_get_by_name("lvs/v") == NULL);
+	check_listed(rc == 0 ? 2 : 3, rc != 0);
+	rc_snapshot = delete_volume("s");
+	CU_ASSERT(rc_snapshot == 0 || rc != 0);
+	check_listed(1 + (rc != 0) + (rc_snapshot != 0), (rc != 0) + (rc_snapshot != 0));
+	CU_ASSERT(delete_volume("v") == (rc != 0 ? 0 : -ENODEV));
+	CU_ASSERT(delete_volume("s") == (rc_snapshot != 0 ? 0 : -ENODEV));
+	check_listed(1, 0);
+	make_volume("v", 1, false);
+	plain_teardown();
+}
+
+/* The store goes, or is unloaded, with a volume that could not be deleted. */
+static bool g_unloaded;
+
+static void
+run_delete_store(void)
+{
+	struct spdk_lvol_store *lvs;
+	int rc = -EINPROGRESS;
+
+	plain_setup();
+	lvs = vbdev_lvol_store_first()->lvs;
+	ut_faults_on();
+	if (g_unloaded) {
+		(void)delete_volume("w");
+		vbdev_lvs_unload(lvs, rc_done, &rc);
+	} else {
+		vbdev_lvs_destruct(lvs, rc_done, &rc);
+	}
+	poll_some_time();
+	ut_faults_off();
+	poll_some_time();
+	CU_ASSERT(rc == 0 || (rc != -EINPROGRESS && ut_fault_fired()));
+	CU_ASSERT(spdk_bdev_get_by_name("lvs/v") == NULL && spdk_bdev_get_by_name("lvs/w") == NULL);
+	plain_teardown();
+}
+
+static void
+test_delete_refused(void)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		g_dirty = i;
+		printf("delete: %" PRIu64 " faults\n", ut_each_fault(run_delete));
+	}
+	g_unloaded = false;
+	printf("delete the store: %" PRIu64 " faults\n", ut_each_fault(run_delete_store));
+	g_unloaded = true;
+	printf("delete, unload: %" PRIu64 " faults\n", ut_each_fault(run_delete_store));
+}
+
+/* ── A store that goes under a deletion ────────────────────────────── */
+
+enum way_to_go { DESTROYED, UNLOADED, DISK_PULLED, STOPPED, NUM_WAYS };
+
+/* After spdk_bdev_finish(): what the disk holds is all that the next target has. */
+static void
+target_starts_again(void)
+{
+	bool iobuf_done = false;
+	int rc = -EINPROGRESS;
+
+	g_shutdown_started = false;
+	spdk_iobuf_finish(ut_flag_done, &iobuf_done);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(iobuf_done && spdk_iobuf_initialize() == 0);
+	spdk_bdev_initialize(ut_bdev_init_done, &rc);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(rc == 0);
+}
+
+/* A deletion, or two, is under way for this many steps when the store goes. The store waits for it:
+ * the deletion succeeds, and what the disk holds is what it holds without a race. Returns whether
+ * the deletion was over. */
+static bool
+store_goes(enum way_to_go way, bool alone, bool two, int steps)
+{
+	const struct spdk_bs_super_block *super;
+	int rc = -EINPROGRESS, rc_v = -EINPROGRESS, rc_w = -EINPROGRESS, i;
+	bool stopped = false, over;
+
+	plain_setup();
+	if (alone) {
+		CU_ASSERT(delete_volume("s") == 0 && delete_volume("w") == 0);
+	}
+	vbdev_lvol_destroy(volume("lvs/v"), rc_done, &rc_v);
+	if (two) {
+		vbdev_lvol_destroy(volume("lvs/w"), rc_done, &rc_w);
+	}
+	for (i = 0; i < steps; i++) {
+		poll_thread_times(0, 1);
+		poll_thread_times(1, 1);
+	}
+	over = rc_v != -EINPROGRESS && (!two || rc_w != -EINPROGRESS);
+
+	switch (way) {
+	case DESTROYED:
+		vbdev_lvs_destruct(vbdev_lvol_store_first()->lvs, rc_done, &rc);
+		break;
+	case UNLOADED:
+		vbdev_lvs_unload(vbdev_lvol_store_first()->lvs, rc_done, &rc);
+		break;
+	case DISK_PULLED:
+		spdk_bdev_unregister(&g_d[0]->bdev, rc_done, &rc);
+		break;
+	default:
+		spdk_bdev_finish(ut_flag_done, &stopped);
+		break;
+	}
+	poll_some_time();
+	CU_ASSERT(rc_v == 0 && (!two || rc_w == 0));
+	CU_ASSERT(vbdev_lvol_store_first() == NULL);
+	super = (const struct spdk_bs_super_block *)g_d[0]->data;
+	CU_ASSERT(way == DESTROYED || super->clean == 1);
+	CU_ASSERT(rc == 0 || way == STOPPED);
+	if (way == STOPPED) {
+		SPDK_CU_ASSERT_FATAL(stopped);
+		target_starts_again();
+	}
+	if (way == DESTROYED || way == UNLOADED) {
+		ut_disk_unplug(g_d[0]);
+	} else {
+		spdk_io_device_unregister(g_d[0], NULL);
+		poll_threads();
+	}
+	ut_disk_plug(g_d[0]);
+	ut_disk_faulty(g_d[0]);
+	poll_some_time();
+	CU_ASSERT(spdk_bdev_get_by_name("lvs/v") == NULL);
+	if (way == DESTROYED) {
+		CU_ASSERT(vbdev_lvol_store_first() == NULL);
+	} else {
+		SPDK_CU_ASSERT_FATAL(vbdev_lvol_store_first() != NULL);
+		CU_ASSERT((spdk_bdev_get_by_name("lvs/s") == NULL) == alone);
+		CU_ASSERT((spdk_bdev_get_by_name("lvs/w") == NULL) == (alone || two));
+		CU_ASSERT(spdk_bs_free_cluster_count(store()) ==
+			  g_base_free - (alone ? 0 : 2) - (alone || two ? 0 : 1));
+	}
+	plain_teardown();
+	return over;
+}
+
+static void
+test_store_goes_under_a_deletion(void)
+{
+	static const char *const ways[] = { "destroyed", "unloaded", "unplugged", "stopped" };
+	static const char *const what[] = { "a deletion", "that of its only volume", "two" };
+	const char *only = getenv("UT_ACT");
+	unsigned int failures;
+	enum way_to_go way;
+	int volumes, steps;
+	bool over;
+
+	for (way = 0; way < NUM_WAYS; way++) {
+		for (volumes = 0; volumes < 3; volumes++) {
+			if (only != NULL && atoi(only) != 10 * way + volumes) {
+				continue;
+			}
+			for (steps = 0, over = false; !over; steps++) {
+				failures = CU_get_number_of_failures();
+				over = store_goes(way, volumes == 1, volumes == 2, steps);
+				if (CU_get_number_of_failures() != failures) {
+					printf("\n  the store is %s at the step %d of %s\n", ways[way],
+					       steps, what[volumes]);
+				}
+			}
+			CU_ASSERT(steps > 3);
+		}
+	}
+}
+
 static void
 test_no_site_missed(void)
 {
@@ -1483,9 +1827,12 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_map);
 	CU_ADD_TEST(suite, test_map_of_a_sparse_volume);
 	CU_ADD_TEST(suite, test_map_of_a_full_volume);
+	CU_ADD_TEST(suite, test_trim);
 	CU_ADD_TEST(suite, test_band_usage);
 	CU_ADD_TEST(suite, test_band_usage_needs_whole_clusters);
 	CU_ADD_TEST(suite, test_deleted_under_an_rpc);
+	CU_ADD_TEST(suite, test_delete_refused);
+	CU_ADD_TEST(suite, test_store_goes_under_a_deletion);
 	CU_ADD_TEST(suite, test_acts);
 	CU_ADD_TEST(suite, test_flush);
 	CU_ADD_TEST(suite, test_no_site_missed);
