@@ -1133,6 +1133,32 @@ expect_trim(int rc)
 	may_be(UNITS, UNITS, rc == 0 ? "0" : "a0", "a0");
 }
 
+static uint64_t g_trim_next;
+
+static void
+trim_free_done(void *cb_arg, uint64_t next_cluster, uint64_t num_clusters, int bserrno)
+{
+	g_trim_next = next_cluster;
+	g_bserrno = bserrno;
+}
+
+/* The device forgets all that is nobody's, two clusters at a time: no volume has anything to tell. */
+static int
+act_trim_free(void)
+{
+	uint64_t free_clusters = spdk_bs_free_cluster_count(g_bs);
+	int rc;
+
+	g_trim_next = 0;
+	do {
+		g_bserrno = 1;
+		spdk_bs_trim_free(g_bs, g_trim_next, 2, trim_free_done, NULL);
+		rc = wait_done();
+	} while (rc == 0 && g_trim_next != 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(g_bs) == free_clusters);
+	return rc;
+}
+
 static int
 act_trim_lost(void)
 {
@@ -1236,6 +1262,8 @@ static const struct act g_acts[] = {
 	{ "delete the snapshot of a grown volume", prepare_grown_clone, act_delete_snapshot, NULL },
 	{ "trim", NULL, act_trim, expect_trim },
 	{ "lost, trimmed", prepare_lost, act_trim_lost, expect_trim_lost },
+	{ "trim of what is free", NULL, act_trim_free, NULL },
+	{ "trim of what is free, beside a clone", prepare_far_clone, act_trim_free, NULL },
 };
 
 static const struct act *g_act;

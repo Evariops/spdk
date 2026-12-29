@@ -759,15 +759,7 @@ test_module_init(void)
 static void
 test_every_site_failed(void)
 {
-	static const struct ut_fault_excuse excuses[] = {
-		{
-			"SPDK_POLLER_REGISTER(raid_bdev_process_continue_poll,",
-			"upstream's, unchanged: the diff has it moved, for what was added around it"
-		},
-		{ NULL, NULL },
-	};
-
-	CU_ASSERT(ut_faults_missed(excuses) == 0);
+	CU_ASSERT(ut_faults_missed(NULL) == 0);
 }
 
 int
